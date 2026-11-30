@@ -1,0 +1,153 @@
+import express from 'express';
+import QRCode from 'qrcode';
+import { createHmac, createHash, timingSafeEqual, randomBytes } from 'node:crypto';
+import { mkdir, readFile, writeFile, readdir, unlink } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
+const TOKEN = /^[a-f0-9]{64}$/;
+const SESSION_AGE = 30 * 24 * 60 * 60 * 1000;
+const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+const digest = value => createHash('sha256').update(value).digest();
+const equal = (a, b) => timingSafeEqual(digest(String(a)), digest(String(b)));
+
+export async function createApp({ dataDir, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false }) {
+  if (!pin || pin.length < 6) throw new Error('BOOTH_PIN must have at least 6 characters.');
+  if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new Error('PHOTO_TTL_HOURS must be positive.');
+  let publicOrigin = '';
+  if (publicUrl) {
+    const parsed = new URL(publicUrl);
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.pathname !== '/' || parsed.search || parsed.hash || parsed.username || parsed.password) throw new Error('PUBLIC_URL must be an HTTP(S) origin without a path or credentials.');
+    if (parsed.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) throw new Error('PUBLIC_URL must use HTTPS outside localhost.');
+    publicOrigin = parsed.origin;
+  }
+  const photosDir = path.join(dataDir, 'photos');
+  await mkdir(photosDir, { recursive: true, mode: 0o700 });
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', trustProxy ? 1 : false);
+  app.use((req, res, next) => {
+    res.set({
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'X-Frame-Options': 'DENY',
+      'Permissions-Policy': 'camera=(self), microphone=(), geolocation=()',
+      'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    });
+    if (req.path.startsWith('/api/') || req.path.startsWith('/p/')) res.set('Cache-Control', 'no-store, private');
+    next();
+  });
+  const originFor = req => publicOrigin || `${req.protocol}://${req.get('host')}`;
+  function sameOrigin(req, res, next) {
+    if (req.get('origin') !== originFor(req)) return res.status(403).json({ error: '접속 주소가 일치하지 않아요. 운영 주소로 다시 접속해 주세요.' });
+    next();
+  }
+  const sign = payload => createHmac('sha256', secret).update(payload).digest('hex');
+  function cookieValue(req) {
+    return req.headers.cookie?.split(';').map(item => item.trim()).find(item => item.startsWith('booth_session='))?.slice(14) || '';
+  }
+  function authenticated(req) {
+    const cookie = cookieValue(req);
+    const parts = cookie.split('.');
+    if (parts.length !== 3 || !/^\d+$/.test(parts[0]) || !/^[a-f0-9]{32}$/.test(parts[1])) return false;
+    const expires = Number(parts[0]);
+    return expires > Date.now() && expires <= Date.now() + SESSION_AGE + 10000 && equal(sign(`${parts[0]}.${parts[1]}`), parts[2]);
+  }
+  function requireBooth(req, res, next) {
+    if (!authenticated(req)) return res.status(401).json({ error: '촬영 기기 연결이 필요해요. 운영 설정에서 PIN을 입력해 주세요.' });
+    next();
+  }
+  const attempts = new Map();
+  function rateLimit(scope, max, windowMs) {
+    return (req, res, next) => {
+      const key = `${scope}:${req.ip}`;
+      const now = Date.now();
+      if (attempts.size > 5000) for (const [k, record] of attempts) if (record.until <= now) attempts.delete(k);
+      let record = attempts.get(key);
+      if (!record || record.until <= now) { record = { count: 0, until: now + windowMs }; attempts.set(key, record); }
+      record.count++;
+      if (record.count > max) {
+        res.set('Retry-After', String(Math.ceil((record.until - now) / 1000)));
+        return res.status(429).json({ error: '잠시 후 다시 시도해 주세요.' });
+      }
+      next();
+    };
+  }
+  app.get('/api/session', (req, res) => res.json({ paired: authenticated(req), ttlHours: ttlMs / 3600000, publicUrl: publicOrigin || null }));
+  app.post('/api/pair', sameOrigin, rateLimit('pair', 12, 15 * 60000), express.json({ limit: '2kb' }), (req, res) => {
+    if (typeof req.body?.pin !== 'string' || !equal(req.body.pin, pin)) return res.status(401).json({ error: '운영 PIN이 맞지 않아요.' });
+    const payload = `${Date.now() + SESSION_AGE}.${randomBytes(16).toString('hex')}`;
+    res.cookie('booth_session', `${payload}.${sign(payload)}`, { httpOnly: true, secure: originFor(req).startsWith('https:'), sameSite: 'strict', maxAge: SESSION_AGE, path: '/' });
+    res.json({ paired: true });
+  });
+  app.post('/api/unpair', sameOrigin, (req, res) => {
+    res.clearCookie('booth_session', { httpOnly: true, secure: originFor(req).startsWith('https:'), sameSite: 'strict', path: '/' });
+    res.json({ paired: false });
+  });
+  const metadataPath = id => path.join(photosDir, `${id}.json`);
+  const imagePath = id => path.join(photosDir, `${id}.png`);
+  async function removePhoto(id) {
+    await Promise.all([unlink(metadataPath(id)).catch(error => { if (error.code !== 'ENOENT') throw error; }), unlink(imagePath(id)).catch(error => { if (error.code !== 'ENOENT') throw error; })]);
+  }
+  async function metadata(id) {
+    if (!TOKEN.test(id)) return null;
+    try {
+      const meta = JSON.parse(await readFile(metadataPath(id), 'utf8'));
+      if (meta.expiresAt <= Date.now()) { await removePhoto(id); return null; }
+      return meta;
+    } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+  }
+  app.post('/api/photos', sameOrigin, requireBooth, rateLimit('upload', 180, 3600000), express.raw({ type: 'image/png', limit: '12mb', inflate: false }), async (req, res) => {
+    const bytes = req.body;
+    const requestId = req.get('x-upload-id') || '';
+    if (!/^[a-zA-Z0-9-]{16,80}$/.test(requestId)) return res.status(400).json({ error: '사진 전송 번호가 올바르지 않아요.' });
+    if (!Buffer.isBuffer(bytes) || bytes.length < 57 || !bytes.subarray(0, 8).equals(pngSignature) || bytes.toString('ascii', 12, 16) !== 'IHDR' || bytes.toString('ascii', bytes.length - 8, bytes.length - 4) !== 'IEND') return res.status(400).json({ error: 'PNG 사진 파일만 보낼 수 있어요.' });
+    const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
+    if (![600, 1200].includes(width) || height !== 1800) return res.status(400).json({ error: '사진 크기가 올바르지 않아요.' });
+    // Same upload retry + same paired device resolves to the same unguessable URL.
+    const id = createHmac('sha256', secret).update(`${cookieValue(req)}:${requestId}`).digest('hex');
+    let meta = await metadata(id);
+    if (!meta) {
+      meta = { createdAt: Date.now(), expiresAt: Date.now() + ttlMs, width, height };
+      await writeFile(imagePath(id), bytes, { mode: 0o600 });
+      await writeFile(metadataPath(id), JSON.stringify(meta), { mode: 0o600 });
+    }
+    const url = `${originFor(req)}/p/${id}`;
+    const qr = await QRCode.toDataURL(url, { width: 360, margin: 4, errorCorrectionLevel: 'M', color: { dark: '#111111', light: '#ffffff' } });
+    res.status(201).json({ url, qr, expiresAt: meta.expiresAt });
+  });
+  app.get('/api/photos/:id', async (req, res) => {
+    const meta = await metadata(req.params.id);
+    if (!meta) return res.status(404).json({ error: '사진이 만료되었거나 주소가 올바르지 않아요.' });
+    res.json({ ...meta, imageUrl: `/p/${req.params.id}/image` });
+  });
+  app.get('/p/:id/image', async (req, res) => {
+    const meta = await metadata(req.params.id);
+    if (!meta) return res.status(404).type('text').send('사진이 만료되었거나 주소가 올바르지 않아요.');
+    res.type('png');
+    res.set('Content-Disposition', req.query.download === '1' ? 'attachment; filename="our-four-moments.png"' : 'inline; filename="our-four-moments.png"');
+    // DATA_DIR can live in a hidden checkout-local directory; token validation
+    // above prevents arbitrary path access even when this exact file is allowed.
+    res.sendFile(imagePath(req.params.id), { dotfiles: 'allow' });
+  });
+  app.get('/p/:id', (req, res) => res.sendFile(path.join(PUBLIC_DIR, 'pickup.html')));
+  app.get('/healthz', (_req, res) => res.json({ ok: true }));
+  app.use(express.static(PUBLIC_DIR, { etag: true, maxAge: 0, setHeaders(res, filename) { if (filename.endsWith('sw.js')) res.set('Cache-Control', 'no-cache'); } }));
+  app.use('/api', (_req, res) => res.status(404).json({ error: '요청한 기능을 찾지 못했어요.' }));
+  app.use((_req, res) => res.status(404).type('text').send('페이지를 찾지 못했어요.'));
+  app.use((error, _req, res, _next) => {
+    if (res.headersSent) return _next(error);
+    if (error.status === 404 || error.code === 'ENOENT') return res.status(404).json({ error: '사진이나 페이지를 찾지 못했어요.' });
+    if (error.type === 'entity.too.large') return res.status(413).json({ error: '사진 용량이 너무 커요. 최대 12MB까지 전송할 수 있어요.' });
+    if (error instanceof SyntaxError || error.status === 400) return res.status(400).json({ error: '요청 형식이 올바르지 않아요.' });
+    console.error('Photo booth request failed:', error.code || error.name);
+    res.status(500).json({ error: '사진 서버에 문제가 생겼어요. 잠시 후 다시 시도해 주세요.' });
+  });
+  async function cleanup() {
+    for (const file of await readdir(photosDir)) {
+      if (file.endsWith('.json') && TOKEN.test(file.slice(0, -5))) await metadata(file.slice(0, -5));
+    }
+  }
+  return { app, cleanup };
+}

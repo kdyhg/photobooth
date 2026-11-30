@@ -1,0 +1,32 @@
+services:
+  booth:
+    build: ..
+    restart: unless-stopped
+    environment:
+      PUBLIC_URL: https://${BOOTH_DOMAIN:?Set BOOTH_DOMAIN to your real domain}
+      BOOTH_PIN: ${BOOTH_PIN:?Set a private BOOTH_PIN of at least 6 characters}
+      DATA_DIR: /app/data
+      PHOTO_TTL_HOURS: ${PHOTO_TTL_HOURS:-24}
+      TRUST_PROXY: "1"
+    volumes:
+      - photos:/app/data
+    # Do not expose the Node port; only the trusted reverse proxy can access it.
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      BOOTH_DOMAIN: ${BOOTH_DOMAIN:?Set BOOTH_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - booth
+volumes:
+  photos:
+  caddy_data:
+  caddy_config:

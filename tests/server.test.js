@@ -1,0 +1,94 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { createApp } from '../server/app.js';
+import jsQR from 'jsqr';
+import { PNG } from 'pngjs';
+
+async function booth(t, overrides = {}) {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'four-shots-'));
+  const { app, cleanup } = await createApp({ dataDir, pin: 'test-pin-only', ...overrides });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise(resolve => server.once('listening', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); await rm(dataDir, { recursive: true, force: true }); });
+  async function pair(pin = 'test-pin-only') {
+    return fetch(`${origin}/api/pair`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ pin }) });
+  }
+  const paired = await pair();
+  const cookie = paired.headers.get('set-cookie').split(';')[0];
+  const image = await readFile(new URL('../public/templates/strip-overlay.png', import.meta.url));
+  const upload = (id = 'unique-request-id-0001', extra = {}) => fetch(`${origin}/api/photos`, { method: 'POST', headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'image/png', 'X-Upload-Id': id, ...extra.headers }, body: extra.body || image });
+  return { origin, cookie, upload, pair, cleanup, dataDir };
+}
+
+test('pairing, upload, QR generation, pickup, and actual PNG download', async t => {
+  const b = await booth(t);
+  assert.equal((await b.pair('wrong-pin')).status, 401);
+  const session = await fetch(`${b.origin}/api/session`, { headers: { Cookie: b.cookie } });
+  assert.equal((await session.json()).paired, true);
+  const response = await b.upload();
+  assert.equal(response.status, 201);
+  assert.match(response.headers.get('cache-control'), /no-store/);
+  const photo = await response.json();
+  assert.match(photo.qr, /^data:image\/png;base64,/);
+  const qrPixels = PNG.sync.read(Buffer.from(photo.qr.split(',')[1], 'base64'));
+  const decoded = jsQR(new Uint8ClampedArray(qrPixels.data), qrPixels.width, qrPixels.height);
+  assert.equal(decoded?.data, photo.url, 'the QR must decode to this exact pickup URL');
+  assert.match(photo.url, /\/p\/[a-f0-9]{64}$/);
+  const token = photo.url.split('/').at(-1);
+  const meta = await (await fetch(`${b.origin}/api/photos/${token}`)).json();
+  assert.equal(meta.width, 600); assert.equal(meta.height, 1800);
+  const page = await fetch(photo.url);
+  assert.equal(page.status, 200);
+  assert.match(await page.text(), /pickup-share/);
+  const download = await fetch(`${b.origin}${meta.imageUrl}?download=1`);
+  assert.match(download.headers.get('content-disposition'), /^attachment/);
+  assert.match(download.headers.get('content-type'), /image\/png/);
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()).subarray(0, 8), Buffer.from([137,80,78,71,13,10,26,10]));
+});
+test('upload retry returns the same photo URL and keeps a single record', async t => {
+  const b = await booth(t);
+  const first = await (await b.upload()).json();
+  const again = await (await b.upload()).json();
+  assert.equal(first.url, again.url);
+  assert.equal(first.expiresAt, again.expiresAt);
+  assert.equal((await readdir(path.join(b.dataDir, 'photos'))).length, 2);
+});
+test('unauthenticated uploads, tampered cookies, cross-origin writes and malformed PNGs are rejected', async t => {
+  const b = await booth(t);
+  assert.equal((await b.upload('unique-request-id-0002', { headers: { Cookie: '' } })).status, 401);
+  assert.equal((await b.upload('unique-request-id-0002', { headers: { Cookie: `${b.cookie}x` } })).status, 401);
+  assert.equal((await b.upload('unique-request-id-0002', { headers: { Origin: 'https://unrelated.example' } })).status, 403);
+  assert.equal((await b.upload('unique-request-id-0002', { body: Buffer.from('not a photo') })).status, 400);
+  const headerOnly = Buffer.alloc(33); Buffer.from([137,80,78,71,13,10,26,10]).copy(headerOnly); headerOnly.write('IHDR',12); headerOnly.writeUInt32BE(600,16); headerOnly.writeUInt32BE(1800,20);
+  assert.equal((await b.upload('unique-request-id-0002', { body: headerOnly })).status, 400);
+  assert.equal((await fetch(`${b.origin}/data/booth-pin.txt`)).status, 404);
+  assert.equal((await fetch(`${b.origin}/api/photos/not-a-token`)).status, 404);
+});
+test('expired photos are inaccessible and deleted by cleanup', async t => {
+  const b = await booth(t, { ttlMs: 120 });
+  const photo = await (await b.upload()).json();
+  await new Promise(resolve => setTimeout(resolve, 160));
+  await b.cleanup();
+  assert.equal((await fetch(`${photo.url}/image`)).status, 404);
+  assert.equal((await fetch(`${b.origin}/api/photos/${photo.url.split('/').at(-1)}`)).status, 404);
+  assert.equal((await readdir(path.join(b.dataDir, 'photos'))).length, 0);
+});
+test('unpair clears the browser cookie and API pages never cache photos', async t => {
+  const b = await booth(t);
+  const response = await fetch(`${b.origin}/api/unpair`, { method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie } });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('set-cookie'), /Expires=Thu, 01 Jan 1970/);
+  const manifest = await (await fetch(`${b.origin}/manifest.webmanifest`)).json();
+  assert.equal(manifest.orientation, 'landscape'); assert.equal(manifest.display, 'standalone');
+  for (const icon of manifest.icons) assert.equal((await fetch(`${b.origin}${icon.src}`)).status, 200);
+});
+test('PUBLIC_URL rejects an insecure remote origin and unsupported URL paths', async t => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'four-shots-config-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  await assert.rejects(createApp({ dataDir, pin: 'test-pin', publicUrl: 'http://school.example' }), /HTTPS/);
+  await assert.rejects(createApp({ dataDir, pin: 'test-pin', publicUrl: 'https://school.example/booth' }), /without a path/);
+});

@@ -1,0 +1,26 @@
+{
+  "name": "school-photobooth",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "iPad landscape photo booth with four-shot layouts and private QR pickup",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server/index.js",
+    "dev": "node --watch --env-file-if-exists=.env server/index.js",
+    "assets": "node scripts/generate-assets.mjs",
+    "test": "node --test tests/server.test.js",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "jsqr": "^1.4.0",
+    "pngjs": "^7.0.0"
+  }
+}
