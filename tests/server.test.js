@@ -4,6 +4,7 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../server/app.js';
+import { fileStorage } from '../server/storage.js';
 import jsQR from 'jsqr';
 import { PNG } from 'pngjs';
 
@@ -45,7 +46,7 @@ test('pairing, upload, QR generation, pickup, and actual PNG download', async t 
   assert.equal(page.status, 200);
   assert.match(await page.text(), /pickup-share/);
   const download = await fetch(`${b.origin}${meta.imageUrl}?download=1`);
-  assert.match(download.headers.get('content-disposition'), /^attachment/);
+  assert.match(download.headers.get('content-disposition'), /^attachment; filename="our-four-moments-\d{8}-\d{4}\.png"$/);
   assert.match(download.headers.get('content-type'), /image\/png/);
   assert.deepEqual(Buffer.from(await download.arrayBuffer()).subarray(0, 8), Buffer.from([137,80,78,71,13,10,26,10]));
 });
@@ -76,7 +77,7 @@ test('silent video joins the same QR, supports Safari byte ranges and expires wi
   assert.deepEqual(Buffer.from(await partial.arrayBuffer()),movie.subarray(8,24));
   assert.equal((await fetch(`${b.origin}${meta.videoUrl}`,{headers:{Range:'bytes=200-'}})).status,416);
   const download = await fetch(`${b.origin}${meta.videoUrl}?download=1`);
-  assert.match(download.headers.get('content-disposition'),/^attachment/);
+  assert.match(download.headers.get('content-disposition'),/^attachment; filename="photobooth-timelapse-\d{8}-\d{4}\.mp4"$/);
   assert.match(download.headers.get('content-type'),/video\/mp4/);
   await new Promise(resolve => setTimeout(resolve,2050)); await b.cleanup();
   assert.equal((await fetch(`${b.origin}${meta.videoUrl}`)).status,404);
@@ -136,6 +137,7 @@ test('direct Blob upload completion and a fresh instance preserve the paired ses
     readMetadata: async id => records.get(id) || null,
     readImage: async id => images.get(id) || null,
     readVideo: async id => movies.get(id) || null,
+    removeVideo: async id => movies.delete(id),
     sendVideo: async (id,_type,_request,response) => response.send(movies.get(id)),
     saveMetadata: async (id, meta) => records.set(id, meta),
     remove: async id => { images.delete(id); records.delete(id); },
@@ -155,12 +157,15 @@ test('direct Blob upload completion and a fresh instance preserve the paired ses
   const complete = await fetch(`${first.origin}/api/photos/complete`, { method: 'POST', headers, body: JSON.stringify({ uploadId }) });
   assert.equal(complete.status, 201);
   const photo = await complete.json();
+  records.set(id,{...records.get(id),createdAt:Date.parse('2026-11-30T16:30:00Z')});
   const second = await booth(t, shared);
   const session = await (await fetch(`${second.origin}/api/session`, { headers: { Cookie: first.cookie } })).json();
   assert.equal(session.paired, true); assert.equal(session.uploadMode, 'blob');
   const meta = await (await fetch(`${second.origin}/api/photos/${id}`)).json();
   assert.equal(meta.width, 1200); assert.equal(meta.height, 1800);
-  assert.equal((await fetch(`${second.origin}/p/${id}/image`)).status, 200);
+  const imageDownload = await fetch(`${second.origin}/p/${id}/image`);
+  assert.equal(imageDownload.status, 200);
+  assert.equal(imageDownload.headers.get('content-disposition'),'inline; filename="our-four-moments-20261201-0130.png"');
   const retry = await (await fetch(`${first.origin}/api/photos/prepare`, { method: 'POST', headers, body: JSON.stringify({ uploadId }) })).json();
   assert.equal(retry.existing.url, photo.url);
   const unauthenticated = await fetch(`${first.origin}/api/photos/prepare`, { method: 'POST', headers: { Origin: first.origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ uploadId }) });
@@ -168,11 +173,26 @@ test('direct Blob upload completion and a fresh instance preserve the paired ses
   const movieBody = JSON.stringify({uploadId,contentType:'video/mp4'});
   const prepareMovie = await fetch(`${first.origin}/api/videos/prepare`,{method:'POST',headers,body:movieBody});
   assert.equal(prepareMovie.status,200); assert.equal((await prepareMovie.json()).pathname,`photos/${id}.mp4`);
+  const original = {...records.get(id)};
+  movies.set(id,Buffer.from('invalid movie'));
+  assert.equal((await fetch(`${first.origin}/api/videos/complete`,{method:'POST',headers,body:movieBody})).status,400);
+  assert.equal(movies.has(id),false); assert.equal(images.has(id),true);
+  assert.deepEqual(records.get(id),original);
   const bytes = Buffer.alloc(128); bytes.write('ftyp',4); movies.set(id,bytes);
   const completedMovie = await fetch(`${first.origin}/api/videos/complete`,{method:'POST',headers,body:movieBody});
   assert.equal(completedMovie.status,201);
   const sharedMovie = await (await fetch(`${second.origin}/api/photos/${id}`)).json();
   assert.equal(sharedMovie.videoStatus,'ready'); assert.equal(sharedMovie.videoUrl,`/p/${id}/video`);
   const video = await fetch(`${second.origin}${sharedMovie.videoUrl}`);
+  assert.equal(video.headers.get('content-disposition'),'inline; filename="photobooth-timelapse-20261201-0130.mp4"');
   assert.deepEqual(Buffer.from(await video.arrayBuffer()),bytes);
+});
+
+test('file storage removes only the selected video and tolerates an already removed file',async t=>{
+  const b=await booth(t), storage=await fileStorage(b.dataDir), id='b'.repeat(64);
+  await storage.save(id,Buffer.from('photo'),{createdAt:1});
+  await storage.saveVideo(id,Buffer.from('mp4'),'video/mp4'); await storage.saveVideo(id,Buffer.from('webm'),'video/webm');
+  await storage.removeVideo(id,'video/mp4'); await storage.removeVideo(id,'video/mp4');
+  assert.deepEqual((await readdir(path.join(b.dataDir,'photos'))).sort(),[`${id}.json`,`${id}.png`,`${id}.webm`].sort());
+  assert.deepEqual(await storage.readMetadata(id),{createdAt:1});
 });

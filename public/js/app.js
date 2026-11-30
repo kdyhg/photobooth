@@ -10,11 +10,12 @@ import './viewport.js';
 
 const $ = selector => document.querySelector(selector);
 const CLOSE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
-const defaults = { school: '', logo: null, customFrames: [], countdown: 5, mirror: true };
+const defaults = { school: '', logo: null, customFrames: [], countdown: 5, mirror: true, fillLight: false };
 let settings = { ...defaults }, draft;
 let session = { paired: false, ttlHours: 24, publicUrl: null };
 let screen = 'welcome', designStep = 1, capturing = false, run = 0, previewVersion = 0;
 let preparing = false, readyForCapture = false;
+let previewTimer, idleTimer, idleDeadline = 0, shutterBuffer;
 let resultBlob, resultObjectUrl, uploadId, uploaded = false, uploading = false, toastTimer, audioContext, hero;
 let timelapse, videoBlob, videoExpected = false, videoProcessing = false, videoUploading = false, videoUploaded = false, videoFailed = false;
 let videoSkipped = false, revealing = false, photoError = '', videoError = '';
@@ -40,6 +41,7 @@ function showScreen(next) {
   });
   hero?.setActive(next === 'welcome' && !$('#settings-dialog').open);
   $('#settings-open').disabled = preparing || capturing || next === 'processing';
+  syncIdle();
 }
 function config(shots = []) {
   return { layout: state.layout, themeId: state.themeId, message: state.message, school: settings.school, logo: settings.logo, customFrame: settings.customFrames.find(frame => frame.id === state.customId), capturedAt: state.capturedAt || Date.now(), shots };
@@ -115,6 +117,43 @@ function unlockAudio() {
     const source = audioContext.createBufferSource(); source.buffer = audioContext.createBuffer(1,1,22050); source.connect(audioContext.destination); source.start();
   } catch { /* Unsupported audio must never block the photo booth. */ }
 }
+function playTone(freq, duration, volume = .045) {
+  try {
+    if (!audioContext || audioContext.state !== 'running') return;
+    const tone = audioContext.createOscillator(), gain = audioContext.createGain(), now = audioContext.currentTime;
+    tone.type = 'sine'; tone.frequency.value = freq;
+    gain.gain.setValueAtTime(.0001,now); gain.gain.exponentialRampToValueAtTime(volume,now+.008);
+    gain.gain.exponentialRampToValueAtTime(.0001,now+duration);
+    tone.connect(gain); gain.connect(audioContext.destination); tone.start(now); tone.stop(now+duration);
+    tone.onended = () => { tone.disconnect(); gain.disconnect(); };
+  } catch { /* Audio never gates a capture. */ }
+}
+function playShutterSound() {
+  try {
+    if (!audioContext || audioContext.state !== 'running') return;
+    shutterBuffer ||= audioContext.createBuffer(1,Math.ceil(audioContext.sampleRate*.08),audioContext.sampleRate);
+    const data = shutterBuffer.getChannelData(0);
+    for (let i=0;i<data.length;i++) data[i] = (Math.random()*2-1)*(1-i/data.length);
+    const source = audioContext.createBufferSource(), gain = audioContext.createGain(), now = audioContext.currentTime;
+    source.buffer = shutterBuffer; gain.gain.setValueAtTime(.045,now); gain.gain.exponentialRampToValueAtTime(.0001,now+.08);
+    source.connect(gain); gain.connect(audioContext.destination); source.start(now); source.stop(now+.08);
+    source.onended = () => { source.disconnect(); gain.disconnect(); };
+    playTone(1320,.08,.025);
+  } catch { /* Optional local shutter sound. */ }
+}
+function idleEligible() {
+  return !preparing && !capturing && !document.querySelector('dialog[open]') && (screen === 'design' || (screen === 'camera' && readyForCapture));
+}
+function syncIdle(reset = true) {
+  clearTimeout(idleTimer);
+  if (!idleEligible()) { idleDeadline = 0; delete document.body.dataset.idleExpiresAt; return; }
+  if (reset || !idleDeadline) idleDeadline = Date.now()+120000;
+  document.body.dataset.idleExpiresAt = String(idleDeadline);
+  const remaining = idleDeadline-Date.now();
+  if (remaining <= 0) { resetSession(); return; }
+  idleTimer = setTimeout(() => { if (idleEligible()) resetSession(); },remaining);
+}
+for (const name of ['pointerdown','keydown','input']) document.addEventListener(name,()=>syncIdle(),{passive:true});
 function beginWelcome() {
   unlockAudio();
   warmCamera().catch(() => {});
@@ -135,8 +174,10 @@ document.querySelectorAll('[data-layout]').forEach(button => button.addEventList
 }));
 function updateMessage() {
   const field = $('#message'); if (characterCount(field.value) > 20) field.value = truncate(field.value,20);
-  state.message = field.value; $('#message-count').textContent = `${characterCount(field.value)} / 20`; updatePreview();
+  state.message = field.value; $('#message-count').textContent = `${characterCount(field.value)} / 20`;
+  clearTimeout(previewTimer); previewTimer = setTimeout(updatePreview,60);
 }
+document.querySelectorAll('.message-presets button').forEach(button=>button.addEventListener('click',()=>{ $('#message').value=button.textContent; updateMessage(); }));
 $('#message').addEventListener('input', event => { if (!event.isComposing) updateMessage(); });
 $('#message').addEventListener('compositionend', updateMessage);
 $('#message').addEventListener('keydown', event => {
@@ -158,6 +199,9 @@ function resetCaptureUI() {
   $('#camera-placeholder').hidden = false;
   $('#filter-controls').hidden = true; $('#capture-start').hidden = true; $('#capture-controls').hidden = true;
   $('#capture-label').hidden = true;
+  $('#capture-abort').hidden = true; $('#capture-freeze').hidden = true;
+  $('#capture-freeze').width = 0;
+  document.querySelectorAll('.shot-dots i').forEach(dot=>delete dot.dataset.active);
 }
 function renderFilters(enabled = true) {
   $('#filter-options').replaceChildren(...FILTERS.map(filter => {
@@ -176,12 +220,18 @@ function renderFilters(enabled = true) {
   }));
 }
 function cameraFailure(error) {
+  $('#scene-transition').classList.remove('active'); $('#scene-transition').style.removeProperty('transition-duration');
+  capturing = false; timelapse?.cancel(); timelapse = null;
+  state.shots.forEach(shot=>shot.width=0); state.shots=[];
+  $('#settings-open').disabled = false;
   document.body.dataset.captureState = 'error';
   readyForCapture = false; $('#capture-start').hidden = true; $('#filter-controls').hidden = true;
   $('#capture-controls').hidden = false; $('#capture-label').hidden = true; $('#countdown').textContent = '';
   $('#camera-placeholder').hidden = true; $('#camera-error').textContent = error.message; $('#camera-error').hidden = false;
   $('#camera-intro').hidden = true; $('#camera-window').classList.remove('is-intro');
   $('#camera-retry').hidden = false; $('#camera-back').hidden = false;
+  $('#capture-abort').hidden = true; $('#capture-freeze').hidden = true; $('#capture-freeze').width = 0;
+  syncIdle();
   fitCameraPreview();
 }
 async function prepareCapture() {
@@ -212,24 +262,29 @@ async function prepareCapture() {
     readyForCapture = true;
     fitCameraPreview();
   } catch (error) { if (screen === 'camera') cameraFailure(error); else toast(error.message); }
-  finally { preparing = false; $('#settings-open').disabled = capturing || screen === 'processing'; $('#scene-transition').classList.remove('active'); }
+  finally { preparing = false; syncIdle(); $('#settings-open').disabled = capturing || screen === 'processing'; $('#scene-transition').classList.remove('active'); }
 }
 async function beginCapture() {
   if (capturing || preparing || !readyForCapture) return;
   readyForCapture = false;
+  unlockAudio();
+  const id = ++run;
   timelapse?.cancel(); timelapse = null;
   videoBlob = null; videoExpected = videoProcessing = videoUploading = videoUploaded = videoFailed = false;
   videoSkipped = revealing = false; photoError = videoError = '';
   $('#processing-error').hidden = true; $('#processing-back').hidden = true;
   capturing = true; $('#settings-open').disabled = true; state.shots = []; state.capturedAt = null;
-  document.body.dataset.captureState = 'intro'; $('#capture-controls').hidden = true;
-  $('#filter-controls').hidden = true; $('#capture-start').hidden = true; $('#camera-back').hidden = true;
-  fitCameraPreview();
+  syncIdle();
   try {
-    const id = ++run;
+    $('#scene-transition').style.transitionDuration = '180ms'; $('#scene-transition').classList.add('active');
+    await delay(180); ensureRun(id);
+    document.body.dataset.captureState = 'intro'; $('#capture-controls').hidden = true;
+    $('#filter-controls').hidden = true; $('#capture-start').hidden = true; $('#camera-back').hidden = true;
+    $('#capture-abort').hidden = false; fitCameraPreview();
     const frame = $('#camera-window');
     ensureRun(id); frame.classList.add('is-intro');
     $('#camera-intro').hidden = false; $('#camera-intro').dataset.startedAt = String(performance.now());
+    $('#scene-transition').classList.remove('active');
     await delay(2000); ensureRun(id);
     $('#camera-intro').hidden = true; frame.classList.remove('is-intro');
     document.body.dataset.captureState = 'capturing'; $('#capture-label').hidden = false;
@@ -237,17 +292,23 @@ async function beginCapture() {
     videoExpected = !!timelapse;
     for (let i = 0; i < 4; i++) {
       timelapse?.beginShot(i);
-      $('#capture-label').textContent = `${i+1} / 4`;
+      $('#capture-progress').textContent = `${i+1} / 4`;
+      document.querySelectorAll('.shot-dots i').forEach((dot,index)=>dot.dataset.active=String(index<=i));
       $('#countdown').dataset.shot = String(i+1);
       for (let n = 5; n > 0; n--) {
-        ensureRun(id); $('#countdown').textContent = String(n); await delay(1000);
+        ensureRun(id); $('#countdown').textContent = String(n);
+        playTone(n>=4?660:880,n>=4?.07:.09); await delay(1000);
       }
       ensureRun(id); $('#countdown').textContent = '';
       if (i === 0) state.capturedAt = Date.now();
       const shot = capture(video, geometry(state.layout).ratio, settings.mirror); state.shots.push(shot);
-      timelapse?.endShot();
+      playShutterSound(); await timelapse?.endShot(shot); ensureRun(id);
       $('#flash').classList.remove('active'); void $('#flash').offsetWidth; $('#flash').classList.add('active');
       await delay(150);
+      ensureRun(id);
+      const freeze = $('#capture-freeze'); freeze.width = shot.width; freeze.height = shot.height;
+      freeze.getContext('2d').drawImage(shot,0,0); freeze.hidden = false;
+      await delay(700); ensureRun(id); freeze.hidden = true; freeze.width = 0;
     }
     ensureRun(id);
     uploadId = crypto.randomUUID(); const movieId = uploadId;
@@ -277,6 +338,7 @@ async function beginCapture() {
     $('#upload-retry').hidden = true;
     state.shots = []; await uploadResult();
   } catch (error) {
+    if (id !== run && !(screen === 'processing' && run === id+1)) return;
     timelapse?.cancel(); timelapse = null; videoProcessing = false;
     if (screen === 'camera') state.shots.forEach(shot => { shot.width = 0; });
     state.shots = []; $('#countdown').textContent = ''; $('#camera-intro').hidden = true; $('#camera-window').classList.remove('is-intro');
@@ -285,8 +347,36 @@ async function beginCapture() {
       uploadId = null; photoError = error.message; renderProcessingError();
       $('#upload-retry').hidden = true; $('#photo-only').hidden = true; $('#processing-back').hidden = false;
     } else toast(error.message);
-  } finally { capturing = false; $('#settings-open').disabled = screen === 'processing'; $('#scene-transition').classList.remove('active'); }
+  } finally {
+    if (id === run || (screen === 'processing' && run === id+1)) {
+      capturing = false; syncIdle(); $('#settings-open').disabled = screen === 'processing';
+      $('#scene-transition').classList.remove('active'); $('#scene-transition').style.removeProperty('transition-duration');
+    }
+  }
 }
+async function abortCapture() {
+  if (screen !== 'camera' || !capturing) return;
+  ++run; capturing = false; readyForCapture = false;
+  timelapse?.cancel(); timelapse = null;
+  state.shots.forEach(shot=>shot.width=0); state.shots=[];
+  $('#capture-freeze').hidden=true; $('#capture-freeze').width=0;
+  $('#scene-transition').classList.remove('active'); $('#scene-transition').style.removeProperty('transition-duration');
+  await prepareCapture();
+}
+$('#capture-abort').addEventListener('click',abortCapture);
+document.addEventListener('keydown',event=>{
+  if (event.isComposing || event.keyCode===229 || event.repeat || event.target.closest?.('input,select,textarea,[contenteditable="true"]') || document.querySelector('dialog[open]')) return;
+  if (screen !== 'camera') return;
+  if (capturing && event.key==='Escape') { event.preventDefault(); abortCapture(); }
+  else if (readyForCapture && [' ','Enter','ArrowLeft','ArrowRight'].includes(event.key)) {
+    event.preventDefault();
+    if (event.key===' ' || event.key==='Enter') beginCapture();
+    else {
+      const index=FILTERS.findIndex(filter=>filter.id===state.filterId), next=(index+(event.key==='ArrowRight'?1:-1)+FILTERS.length)%FILTERS.length;
+      $('#filter-options').querySelector(`[data-filter="${FILTERS[next].id}"]`)?.click();
+    }
+  }
+});
 $('#design-next').addEventListener('click',prepareCapture);
 $('#camera-retry').addEventListener('click',prepareCapture);
 $('#capture-start').addEventListener('click',beginCapture);
@@ -335,7 +425,10 @@ async function revealResultWhenReady() {
   revealing = true; const expectedId = uploadId;
   $('#processing-error').hidden = true; processing.complete();
   await delay(400);
-  if (uploadId === expectedId && screen === 'processing') showScreen('result');
+  if (uploadId === expectedId && screen === 'processing') {
+    $('#result-ready-note').textContent = videoExpected && !videoSkipped ? '사진과 타임랩스 영상이 함께 준비됐어요.' : '사진이 준비됐어요.';
+    showScreen('result');
+  }
 }
 async function uploadMovie() {
   if (!uploaded || !videoExpected || !videoBlob || videoProcessing || videoUploading || videoUploaded || videoSkipped || screen !== 'processing') return;
@@ -382,6 +475,7 @@ $('#next-team').addEventListener('click', () => {
   resetSession();
 });
 function resetSession() {
+  clearTimeout(previewTimer); clearTimeout(idleTimer); idleDeadline=0;
   readyForCapture = false;
   if ($('#frame-guide-dialog').open) $('#frame-guide-dialog').close();
   if ($('#settings-dialog').open) $('#settings-dialog').close();
@@ -392,12 +486,14 @@ function resetSession() {
   resultBlob = null; uploadId = null; uploaded = false;
   if (resultObjectUrl) URL.revokeObjectURL(resultObjectUrl); resultObjectUrl = null;
   $('#result-image').removeAttribute('src'); $('#qr-image').removeAttribute('src'); $('#next-team').disabled = false;
+  $('#capture-freeze').hidden=true; $('#capture-freeze').width=0; $('#capture-abort').hidden=true;
   $('#message').value = ''; $('#message-count').textContent = '0 / 20';
   showScreen('welcome');
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && capturing) run++;
   if (!document.hidden && screen === 'camera') keepAwake();
+  if (!document.hidden) syncIdle(false);
 });
 window.addEventListener('offline', () => toast('인터넷 연결이 끊겼어요. 촬영 결과는 유지돼요.'));
 window.addEventListener('beforeunload', event => { if (capturing || screen === 'processing') { event.preventDefault(); event.returnValue = ''; } });
@@ -407,10 +503,13 @@ function settingsTab(tab) {
   document.querySelectorAll('[data-settings-panel]').forEach(panel => { panel.hidden = panel.dataset.settingsPanel !== tab; });
 }
 document.querySelectorAll('[data-settings-tab]').forEach(button => button.addEventListener('click', () => settingsTab(button.dataset.settingsTab)));
-$('#settings-dialog').addEventListener('close', () => hero?.setActive(screen === 'welcome'));
+$('#settings-dialog').addEventListener('close', () => { hero?.setActive(screen === 'welcome'); syncIdle(); });
+$('#frame-guide-dialog').addEventListener('close',()=>syncIdle());
+$('#result-extend').addEventListener('click',()=>resultSession.extend());
 
 // Operator settings are device-local. Pairing grants upload access with an HttpOnly cookie.
 function refreshPairUI() {
+  $('.unpaired-dot').hidden = session.paired;
   $('#pair-status').textContent = session.paired ? '이 기기는 촬영 부스로 연결되어 있어요.' : '서버의 운영 PIN을 입력하면 사진 전송을 사용할 수 있어요.';
   $('#booth-pin').hidden = session.paired; $('#pair-button').hidden = session.paired; $('#unpair-button').hidden = !session.paired;
 }
@@ -436,6 +535,7 @@ function openSettings() {
   draft = structuredClone(settings);
   $('#setting-school').value = draft.school;
   $('#setting-mirror').value = String(draft.mirror);
+  $('#setting-fill-light').value = String(!!draft.fillLight);
   $('#booth-pin').value = '';
   $('#settings-error').hidden = true; $('#pair-error').hidden = true;
   $('#setting-logo').value = ''; $('#setting-frame').value = '';
@@ -443,6 +543,7 @@ function openSettings() {
   settingsTab('connection');
   hero?.setActive(false);
   $('#settings-dialog').showModal();
+  syncIdle();
   $('#settings-title').focus({preventScroll:true});
   refreshSession().catch(error => { $('#pair-status').textContent = error.message; });
 }
@@ -520,9 +621,10 @@ $('#settings-form').addEventListener('submit', async event => {
   event.preventDefault();
   // Enter in the PIN field pairs, rather than silently closing the form.
   if (document.activeElement === $('#booth-pin')) { $('#pair-button').click(); return; }
-  const next = { ...draft, school: $('#setting-school').value.trim().replace(/^haegang high school$/i,'Haegang High School'), countdown: 5, mirror: $('#setting-mirror').value === 'true' };
+  const next = { ...draft, school: $('#setting-school').value.trim().replace(/^haegang high school$/i,'Haegang High School'), countdown: 5, mirror: $('#setting-mirror').value === 'true', fillLight: $('#setting-fill-light').value === 'true' };
   try {
     await writeSettings(next); settings = next;
+    document.body.dataset.fillLight = String(!!settings.fillLight);
     if (!settings.customFrames.some(item => item.id === state.customId)) state.customId = null;
     applyBranding(); renderFrames();
     if (screen === 'design') updatePreview();
@@ -534,10 +636,38 @@ $('#settings-form').addEventListener('submit', async event => {
 try { settings = { ...defaults, ...await readSettings() }; }
 catch { toast('기기 저장 공간을 사용할 수 없어 기본 설정으로 시작해요.'); }
 settings.school = String(settings.school || '').replace(/^haegang high school$/i,'Haegang High School');
+document.body.dataset.fillLight = String(!!settings.fillLight);
 applyBranding();
 try { await refreshSession(); }
 catch { toast('사진 서버에 연결하지 못했어요. 운영 설정을 확인해 주세요.'); }
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+
+$('#app-update').addEventListener('click',async()=>{
+  const button=$('#app-update'); button.disabled=true;
+  try {
+    if ('serviceWorker' in navigator) {
+      const registration=await navigator.serviceWorker.getRegistration();
+      if (registration) {
+        await registration.update();
+        const installing=registration.installing;
+        if (installing && !['installed','redundant'].includes(installing.state)) await new Promise(resolve=>{
+          const timer=setTimeout(done,15000);
+          function done(){clearTimeout(timer);installing.removeEventListener('statechange',changed);resolve();}
+          function changed(){if(['installed','redundant'].includes(installing.state))done();}
+          installing.addEventListener('statechange',changed); changed();
+        });
+        if (installing && !['installed','activated','redundant'].includes(installing.state) && !registration.waiting) throw new Error('Update is still installing');
+        if (registration.waiting) await new Promise(resolve=>{
+          const timer=setTimeout(done,5000);
+          function done(){clearTimeout(timer);navigator.serviceWorker.removeEventListener('controllerchange',done);resolve();}
+          navigator.serviceWorker.addEventListener('controllerchange',done);
+          registration.waiting.postMessage({type:'SKIP_WAITING'});
+        });
+      }
+    }
+    location.reload();
+  } catch { toast('앱을 최신화하지 못했어요. 인터넷 연결을 확인해 주세요.'); button.disabled=false; }
+});
 
 hero = createHero(document.querySelector('#hero-stage'));
 hero.setActive(screen === 'welcome');

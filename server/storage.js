@@ -32,6 +32,7 @@ export async function fileStorage(dataDir) {
     },
     async saveMetadata(id, metadata) { await writeFile(filename(id, 'json'), JSON.stringify(metadata), { mode: 0o600 }); },
     async saveVideo(id, bytes, type) { await writeFile(filename(id,videoExtension(type)),bytes,{mode:0o600}); },
+    async removeVideo(id,type) { await unlink(filename(id,videoExtension(type))).catch(error=>{if(error.code!=='ENOENT')throw error;}); },
     async sendVideo(id, type, request, response) { sendVideoBytes(await readFile(filename(id,videoExtension(type))),request,response); },
     async remove(id) {
       await Promise.all(['png', 'json', 'mp4', 'webm'].map(extension => unlink(filename(id, extension)).catch(error => { if (error.code !== 'ENOENT') throw error; })));
@@ -72,6 +73,7 @@ export async function blobStorage({ token = process.env.BLOB_READ_WRITE_TOKEN, t
     },
     async saveMetadata(id, metadata) { await put(filename(id, 'json'), JSON.stringify(metadata), { ...options, contentType: 'application/json' }); },
     async saveVideo(id,bytes,type) { await put(filename(id,videoExtension(type)),bytes,{...options,contentType:type}); },
+    async removeVideo(id,type) { await del(filename(id,videoExtension(type)),{token}); },
     async sendVideo(id,type,request,response) {
       const bytes = await this.readVideo(id,type);
       if (!bytes) return response.status(404).end();

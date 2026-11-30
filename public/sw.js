@@ -1,5 +1,6 @@
-const CACHE = 'four-shots-shell-v8';
-const SHELL = ['/', '/index.html', '/styles.css', '/js/app.js', '/js/camera.js', '/js/camera-effects.js', '/js/compositor.js', '/js/storage.js', '/js/hero3d.js', '/js/timelapse.js', '/js/processing.js', '/js/result-session.js', '/js/viewport.js', '/js/vendor/three.js', '/js/blob-upload.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
+const CACHE = 'four-shots-shell-v9';
+const SHELL = ['/', '/index.html', '/styles.css', '/js/app.js', '/js/camera.js', '/js/camera-effects.js', '/js/compositor.js', '/js/storage.js', '/js/hero3d.js', '/js/timelapse.js', '/js/processing.js', '/js/result-session.js', '/js/viewport.js', '/js/vendor/three.js', '/js/blob-upload.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png', '/templates/strip-frame.svg', '/templates/grid-frame.svg'];
+self.addEventListener('message',event=>{if(event.data?.type==='SKIP_WAITING')self.skipWaiting();});
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(async cache => {
     await cache.addAll([...SHELL, '/fonts/noto-serif-kr.css', '/fonts/manifest.json']);
@@ -10,7 +11,7 @@ self.addEventListener('install', event => {
   // An updated worker waits until the old booth session is closed.
 });
 self.addEventListener('activate', event => {
-  event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key !== CACHE).map(key => caches.delete(key)))));
+  event.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(key => key !== CACHE).map(key => caches.delete(key)))).then(()=>self.clients.claim()));
 });
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);

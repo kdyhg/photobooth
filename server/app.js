@@ -11,6 +11,11 @@ const SESSION_AGE = 30 * 24 * 60 * 60 * 1000;
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const digest = value => createHash('sha256').update(value).digest();
 const equal = (a, b) => timingSafeEqual(digest(String(a)), digest(String(b)));
+function downloadStamp(createdAt) {
+  const parts = new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Seoul',year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(new Date(createdAt));
+  const part = type=>parts.find(item=>item.type===type).value;
+  return `${part('year')}${part('month')}${part('day')}-${part('hour')}${part('minute')}`;
+}
 
 export async function createApp({ dataDir, storage, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false }) {
   if (!pin || pin.length < 6) throw new Error('BOOTH_PIN must have at least 6 characters.');
@@ -161,7 +166,8 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     });
     app.post('/api/videos/complete',sameOrigin,requireBooth,express.json({limit:'2kb'}),async (req,res) => {
       const {id,meta} = await ownedPhoto(req), type = videoType(req.body?.contentType);
-      const bytes = await storage.readVideo(id,type); validateVideo(bytes,type);
+      const bytes = await storage.readVideo(id,type);
+      try { validateVideo(bytes,type); } catch (error) { await storage.removeVideo(id,type); throw error; }
       await storage.saveMetadata(id,{...meta,videoStatus:'ready',videoContentType:type});
       res.status(201).json({ready:true});
     });
@@ -199,14 +205,14 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     const meta = await metadata(req.params.id);
     if (!meta || meta.videoStatus !== 'ready') return res.status(404).end();
     const type = meta.videoContentType, extension = type === 'video/mp4' ? 'mp4' : 'webm';
-    res.type(type).set('Content-Disposition',`${req.query.download === '1' ? 'attachment' : 'inline'}; filename="photobooth-timelapse.${extension}"`);
+    res.type(type).set('Content-Disposition',`${req.query.download === '1' ? 'attachment' : 'inline'}; filename="photobooth-timelapse-${downloadStamp(meta.createdAt)}.${extension}"`);
     await storage.sendVideo(req.params.id,type,req,res);
   });
   app.get('/p/:id/image', async (req, res) => {
     const meta = await metadata(req.params.id);
     if (!meta) return res.status(404).type('text').send('사진이 만료되었거나 주소가 올바르지 않아요.');
     res.type('png');
-    res.set('Content-Disposition', req.query.download === '1' ? 'attachment; filename="our-four-moments.png"' : 'inline; filename="our-four-moments.png"');
+    res.set('Content-Disposition', `${req.query.download === '1' ? 'attachment' : 'inline'}; filename="our-four-moments-${downloadStamp(meta.createdAt)}.png"`);
     await storage.sendImage(req.params.id, res);
   });
   app.get('/p/:id', (req, res) => res.sendFile(path.join(PUBLIC_DIR, 'pickup.html')));

@@ -8,7 +8,8 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   reporter: [['list']],
-  use: { baseURL: 'http://localhost:3210', viewport: { width: 1180, height: 820 }, hasTouch: true, screenshot: 'only-on-failure', trace: 'retain-on-failure' },
+  // API fault injection must reach page.route, even after an app worker claims clients.
+  use: { baseURL: 'http://localhost:3210', viewport: { width: 1180, height: 820 }, hasTouch: true, serviceWorkers: 'block', screenshot: 'only-on-failure', trace: 'retain-on-failure' },
   projects: browsers.map(({name,port})=>({name,use:{browserName:name,baseURL:`http://localhost:${port}`}})),
   webServer: browsers.map(({name,port})=>({ command: 'node server/index.js', url: `http://localhost:${port}/healthz`, reuseExistingServer: false, env: { PORT: String(port), HOST: '127.0.0.1', DATA_DIR: `./.test-data/${name}`, BOOTH_PIN: 'automated-test-pin', PUBLIC_URL: '', PHOTO_TTL_HOURS: '24', TRUST_PROXY: '0' }, timeout: 20000 }))
 });

@@ -15,10 +15,16 @@ export function startTimelapse(video, ratio, mirror) {
   const { fps, shotSeconds, speed, repeats } = VIDEO_TIMING;
   const clips = Array.from({ length: 4 }, () => []), cache = [null,null,null,null], urls = new Set();
   const width = Math.floor(Math.min(480, 480 * ratio) / 2) * 2;
+  const reusableCanvas = document.createElement('canvas');
   let cancelled = false, timer, activeShot = -1, shotStarted = 0, sampling = false;
   let recorder, encoderStream;
+  function closeImage(entry) {
+    if (!entry) return;
+    if (typeof entry.image.close === 'function') entry.image.close(); else entry.image.removeAttribute('src');
+    if (entry.url) { URL.revokeObjectURL(entry.url); urls.delete(entry.url); }
+  }
   function clearImages() {
-    cache.forEach((entry,index) => { entry?.image.removeAttribute('src'); cache[index] = null; });
+    cache.forEach((entry,index) => { closeImage(entry); cache[index] = null; });
     urls.forEach(url => URL.revokeObjectURL(url)); urls.clear();
   }
   async function sample() {
@@ -26,27 +32,33 @@ export function startTimelapse(video, ratio, mirror) {
     const shot = activeShot, time = Math.min(shotSeconds, (performance.now() - shotStarted) / 1000);
     if (clips[shot].length >= fps * shotSeconds + 2) return;
     sampling = true;
-    let canvas;
     try {
-      canvas = capture(video, ratio, mirror, width);
-      const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', .8));
+      capture(video, ratio, mirror, width, reusableCanvas);
+      const blob = await new Promise(resolve => reusableCanvas.toBlob(resolve, 'image/jpeg', .8));
       if (blob && !cancelled) clips[shot].push({ time, blob });
     } catch { /* Keep a preceding frame if a single sample is unavailable. */ }
-    finally { if (canvas) canvas.width = 0; sampling = false; }
+    finally { sampling = false; }
   }
   function beginShot(index) {
     clearInterval(timer); activeShot = index; shotStarted = performance.now();
     sample(); timer = setInterval(sample, 1000 / fps);
   }
-  function endShot() { clearInterval(timer); sample(); activeShot = -1; }
+  async function endShot(finalShotCanvas) {
+    clearInterval(timer); const shot = activeShot; activeShot = -1;
+    while (sampling) await new Promise(resolve => setTimeout(resolve, 5));
+    if (cancelled || shot < 0 || !finalShotCanvas) return;
+    const blob = await new Promise(resolve => finalShotCanvas.toBlob(resolve,'image/jpeg',.8));
+    if (blob && !cancelled) clips[shot].push({time:shotSeconds,blob});
+  }
   function cancel() {
     cancelled = true; clearInterval(timer); activeShot = -1;
     clips.forEach(clip => { clip.length = 0; }); clearImages();
     if (recorder?.state === 'recording') recorder.stop();
     encoderStream?.getTracks().forEach(track => track.stop());
+    reusableCanvas.width = 0;
   }
   async function finish(config, onProgress = () => {}) {
-    endShot();
+    await endShot();
     let base, finalPaper, canvas;
     const chunks = [];
     try {
@@ -65,12 +77,21 @@ export function startTimelapse(video, ratio, mirror) {
         previousTime = sourceTime;
         const images = await Promise.all(clips.map(async (clip,index) => {
           while (positions[index] + 1 < clip.length && clip[positions[index] + 1].time <= sourceTime) positions[index]++;
+          // The last encoded sample in each repeat is the exact still capture.
+          if (sourceTime >= shotSeconds-speed/fps-1e-6) positions[index] = clip.length-1;
           if (cache[index]?.position === positions[index]) return cache[index].image;
-          if (cache[index]) {
-            cache[index].image.removeAttribute('src'); URL.revokeObjectURL(cache[index].url); urls.delete(cache[index].url);
+          closeImage(cache[index]); cache[index] = null;
+          const blob = clip[positions[index]].blob;
+          let image, url;
+          if (typeof createImageBitmap === 'function') {
+            try { image = await createImageBitmap(blob); } catch { /* Older Safari decoders use Image below. */ }
           }
-          const url = URL.createObjectURL(clip[positions[index]].blob), image = new Image(); urls.add(url);
-          cache[index] = { position: positions[index], image, url }; image.src = url; await image.decode();
+          if (!image) {
+            url = URL.createObjectURL(blob); image = new Image(); urls.add(url); image.src = url;
+            try { await image.decode(); } catch (error) { URL.revokeObjectURL(url); urls.delete(url); throw error; }
+          }
+          if (cancelled) { closeImage({image,url}); throw new Error('영상 만들기가 중단됐어요.'); }
+          cache[index] = { position: positions[index], image, url };
           return image;
         }));
         if (cancelled) throw new Error('영상 만들기가 중단됐어요.');
@@ -108,12 +129,14 @@ export function startTimelapse(video, ratio, mirror) {
       if (blob.size < 32) throw new Error('영상을 만들지 못했어요.');
       return blob;
     } finally {
+      cancelled = true;
       if (recorder?.state === 'recording') recorder.stop();
       encoderStream?.getTracks().forEach(track => track.stop());
       clearImages(); chunks.length = 0; clips.forEach(clip => { clip.length = 0; });
       if (canvas) canvas.width = 0;
       if (base) base.width = 0;
       if (finalPaper) finalPaper.width = 0;
+      reusableCanvas.width = 0;
     }
   }
   return { beginShot, endShot, finish, cancel };

@@ -1,16 +1,23 @@
 export const FILTERS = [
-  { id: 'natural', name: '내추럴', exposure: .03, contrast: .98, saturation: .95, gain: [1, .99, 1.03], lift: .02 },
-  { id: 'peach', name: '피치 클리어', exposure: .07, contrast: .95, saturation: .92, gain: [1.03, .98, 1.04], lift: .05 },
-  { id: 'warm', name: '필름 웜', exposure: .02, contrast: .93, saturation: .88, gain: [1.05, 1.01, .93], lift: .07 },
-  { id: 'mono', name: '모노 느와르', exposure: .03, contrast: 1.18, saturation: 0, gain: [1, 1, 1], lift: .02, weights: [.35, .55, .10] }
+  { id: 'natural', name: '내추럴', exposure: .03, contrast: .98, saturation: .95, gain: [1, .99, 1.03], lift: .02, grain: 0, vignette: 0 },
+  { id: 'peach', name: '피치 클리어', exposure: .07, contrast: .95, saturation: .92, gain: [1.03, .98, 1.04], lift: .05, grain: 0, vignette: 0 },
+  { id: 'cool', name: '쿨톤', exposure: .04, contrast: .97, saturation: .92, gain: [.96, .99, 1.07], lift: .03, grain: 0, vignette: 0 },
+  { id: 'iphone6s', name: '아이폰 6s', exposure: .02, contrast: .91, saturation: .80, gain: [.98, 1, 1.03], lift: .06, grain: .025, vignette: .08 },
+  { id: 'vintage', name: '빈티지', exposure: .01, contrast: .88, saturation: .82, gain: [1.06, 1.02, .90], lift: .10, grain: .045, vignette: .18 },
+  { id: 'mono', name: '모노 느와르', exposure: .03, contrast: 1.18, saturation: 0, gain: [1, 1, 1], lift: .02, weights: [.35, .55, .10], grain: 0, vignette: 0 }
 ];
 
 const VERTEX = `attribute vec2 position; varying vec2 uv;
 void main() { uv = position * .5 + .5; gl_Position = vec4(position, 0., 1.); }`;
-const FRAGMENT = `precision mediump float;
+const FRAGMENT = `#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
 uniform sampler2D camera; uniform vec4 crop; uniform float mirror;
 uniform vec3 gain; uniform float exposure; uniform float lift;
 uniform float contrast; uniform float saturation; uniform vec3 weights;
+uniform float grain; uniform float vignette; uniform float seed;
 varying vec2 uv;
 void main() {
   vec2 point = vec2(mix(uv.x, 1. - uv.x, mirror), uv.y);
@@ -20,6 +27,8 @@ void main() {
   color += lift * (1. - color) * (1. - color);
   color = (color - .5) * contrast + .5;
   color = mix(vec3(dot(color, weights)), color, saturation);
+  if (vignette > 0.0) { float d = distance(uv, vec2(0.5)); color *= 1.0 - smoothstep(0.32, 0.88, d) * vignette; }
+  if (grain > 0.0) { float n = fract(sin(dot(uv * 1000.0 + seed, vec2(12.9898, 78.233))) * 43758.5453) - 0.5; color += n * grain; }
   gl_FragColor = vec4(clamp(color, 0., 1.), 1.);
 }`;
 
@@ -78,6 +87,8 @@ export function createCameraEffects(video, canvas, { ratio, mirror, filterId = '
     gl.uniform1f(uniforms.lift, preset.lift); gl.uniform1f(uniforms.contrast, preset.contrast);
     gl.uniform1f(uniforms.saturation, preset.saturation);
     gl.uniform3fv(uniforms.weights, preset.weights || [.2126, .7152, .0722]);
+    gl.uniform1f(uniforms.grain, preset.grain); gl.uniform1f(uniforms.vignette, preset.vignette);
+    gl.uniform1f(uniforms.seed, (frames % 997) * .13);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     canvas.dataset.frames = String(++frames);
   }
@@ -110,7 +121,7 @@ export function createCameraEffects(video, canvas, { ratio, mirror, filterId = '
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,1,-1,-1,1,1,1]), gl.STATIC_DRAW);
     const position = gl.getAttribLocation(program, 'position');
     gl.enableVertexAttribArray(position); gl.vertexAttribPointer(position, 2, gl.FLOAT, false, 0, 0);
-    for (const name of ['camera','crop','mirror','gain','exposure','lift','contrast','saturation','weights']) uniforms[name] = gl.getUniformLocation(program, name);
+    for (const name of ['camera','crop','mirror','gain','exposure','lift','contrast','saturation','weights','grain','vignette','seed']) uniforms[name] = gl.getUniformLocation(program, name);
     texture = gl.createTexture(); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
@@ -128,9 +139,10 @@ export function createCameraEffects(video, canvas, { ratio, mirror, filterId = '
       preset = FILTERS.find(item => item.id === id) || FILTERS[0];
       canvas.dataset.filter = preset.id; draw();
     },
-    snapshot(width = 1000) {
+    snapshot(width = 1000, targetCanvas = null) {
       draw();
-      const copy = document.createElement('canvas'); copy.width = width; copy.height = Math.round(width / ratio);
+      const copy = targetCanvas || document.createElement('canvas'), height = Math.round(width / ratio);
+      if (copy.width !== width || copy.height !== height) { copy.width = width; copy.height = height; }
       copy.getContext('2d').drawImage(canvas, 0, 0, copy.width, copy.height);
       return copy;
     },

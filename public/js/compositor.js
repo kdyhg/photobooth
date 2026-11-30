@@ -17,13 +17,21 @@ export function geometry(layout) {
   const photoHeight = (footerTop - margin - gap * (rows - 1)) / rows;
   return { width, height, footerTop, margin, gap, photoWidth, photoHeight, ratio: photoWidth / photoHeight, columns, rows };
 }
+const imageCache = new Map();
 export function loadImage(src) {
-  return new Promise((resolve, reject) => {
+  if (imageCache.has(src)) {
+    const image = imageCache.get(src); imageCache.delete(src); imageCache.set(src,image); return image;
+  }
+  const pending = new Promise((resolve, reject) => {
     const image = new Image();
     image.onload = () => resolve(image);
     image.onerror = () => reject(new Error('이미지를 읽지 못했어요. PNG·JPG·WebP 파일인지 확인해 주세요.'));
     image.src = src;
   });
+  imageCache.set(src,pending);
+  if (imageCache.size > 20) imageCache.delete(imageCache.keys().next().value);
+  pending.catch(() => { if (imageCache.get(src) === pending) imageCache.delete(src); });
+  return pending;
 }
 function cover(ctx, image, x, y, width, height) {
   const iw = image.videoWidth || image.naturalWidth || image.width;
@@ -47,10 +55,14 @@ export function drawCaptureDate(ctx, { layout, capturedAt = Date.now() }, scale 
   ctx.font = `400 ${size}px 'JetBrains Mono', 'SF Mono', Menlo, 'Courier New', monospace`;
   ctx.textAlign = 'right'; ctx.textBaseline = 'bottom';
   // Sample the actual footer, including an uploaded custom frame.
-  const sampleX = Math.max(0, Math.floor((x - ctx.measureText(text).width / 2) * scale));
-  const sampleY = Math.max(0, Math.floor((y - size / 2) * scale));
-  const pixel = ctx.getImageData(sampleX, sampleY, 1, 1).data;
-  ctx.fillStyle = pixel[0] * .2126 + pixel[1] * .7152 + pixel[2] * .0722 < 128 ? '#ffffff' : '#000000';
+  const textWidth = ctx.measureText(text).width, centerX = x - textWidth/2, centerY = y-size/2;
+  const luminance = [[0,0],[-textWidth*.3,0],[textWidth*.3,0],[0,-size*.3],[0,size*.3]].reduce((sum,[dx,dy]) => {
+    const sx = Math.max(0,Math.min(ctx.canvas.width-1,Math.floor((centerX+dx)*scale)));
+    const sy = Math.max(0,Math.min(ctx.canvas.height-1,Math.floor((centerY+dy)*scale)));
+    const pixel = ctx.getImageData(sx,sy,1,1).data;
+    return sum + pixel[0]*.2126 + pixel[1]*.7152 + pixel[2]*.0722;
+  },0)/5;
+  ctx.fillStyle = luminance < 128 ? '#ffffff' : '#000000';
   ctx.globalAlpha = .65; ctx.fillText(text, x, y); ctx.restore();
 }
 export async function compose({ layout, themeId, customFrame, message = '', school = '', logo, shots = [], capturedAt = Date.now(), includeDate = true }, canvas) {
@@ -81,8 +93,7 @@ export async function compose({ layout, themeId, customFrame, message = '', scho
   const text = message.trim();
   if (text) {
     fitText(ctx, text, g.width - g.margin * 2 - 16, layout === 'strip' ? 34 : 44, 18);
-    // 1640 is also the optical center of the empty 1480–1800 footer.
-    ctx.fillText(text, center, 1640, g.width - g.margin * 2);
+    ctx.fillText(text, center, 1628, g.width - g.margin * 2);
   }
   if (school.trim()) {
     ctx.save(); ctx.globalAlpha = .68;

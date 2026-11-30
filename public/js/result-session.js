@@ -31,17 +31,26 @@ export const RESULT_SETS = [
 export function createResultSession(onExpire) {
   const title = document.querySelector('#result-greeting');
   const notice = document.querySelector('#result-timeout');
+  const readyNote = document.querySelector('#result-ready-note');
   let cycle, fade, warning, timeout, deadline = 0;
   function stop() {
     clearInterval(cycle); clearTimeout(fade); clearTimeout(warning); clearTimeout(timeout);
-    deadline = 0; notice.hidden = true; title.classList.remove('is-leaving');
+    deadline = 0; notice.hidden = true; readyNote.hidden = false; title.classList.remove('is-leaving');
     delete document.querySelector('#result-screen').dataset.expiresAt;
   }
   function checkDeadline() {
     if (!deadline) return;
     const remaining = deadline - Date.now();
     if (remaining <= 0) { stop(); onExpire(); }
-    else if (remaining <= 10000) notice.hidden = false;
+    else { notice.hidden = remaining > 10000; readyNote.hidden = !notice.hidden; }
+  }
+  function schedule() {
+    clearTimeout(warning); clearTimeout(timeout);
+    document.querySelector('#result-screen').dataset.expiresAt = String(deadline);
+    checkDeadline();
+    if (!deadline) return;
+    warning = setTimeout(checkDeadline,Math.max(0,deadline-Date.now()-10000));
+    timeout = setTimeout(checkDeadline,Math.max(0,deadline-Date.now()));
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDeadline(); });
   return {
@@ -55,8 +64,11 @@ export function createResultSession(onExpire) {
         title.classList.add('is-leaving');
         fade = setTimeout(() => { title.textContent = messages[++index % messages.length]; title.classList.remove('is-leaving'); }, 550);
       }, 4500);
-      warning = setTimeout(checkDeadline, 50000);
-      timeout = setTimeout(checkDeadline, 60000);
+      schedule();
+    },
+    extend(ms = 30000) {
+      if (!deadline || !Number.isFinite(ms) || ms <= 0) return;
+      deadline = Math.max(deadline,Date.now())+ms; schedule();
     },
     stop
   };

@@ -1,6 +1,6 @@
 # 검증 기록
 
-최신 결과는 문서 마지막의 ‘촬영 집중 레이아웃과 UI 위계’ 절을 참고합니다. 아래 초기 버전 기록과 구분합니다.
+최신 결과는 문서 마지막의 ‘v1.5 현장 운영·필터·자원 최적화’ 절을 참고합니다. 아래 초기 버전 기록과 구분합니다.
 
 환경: Windows, Node.js 24.22.1, Playwright 1.65.1. 브라우저 대상은 Chromium 159와 WebKit 27.2입니다. 로컬 테스트 서버는 `http://localhost:3210`에서 실행했습니다.
 
@@ -165,3 +165,22 @@ Windows Playwright WebKit의 실제 카메라·녹화 API는 제공되지 않으
 화면 캡처: [시작](evidence/welcome.png), [필터 대기](evidence/live-filters-compact.png), [인트로](evidence/camera-intro.png), [촬영](evidence/camera.png), [문구 위치](evidence/wizard-message.png), [현상 진행](evidence/processing.png), [완성·QR](evidence/result.png), [초기화 경고](evidence/result-warning.png), [모바일 사진·영상](evidence/mobile-pickup.png). 테스트와 캡처에는 실제 학생 사진을 사용하지 않았습니다.
 
 실제 iPadOS 홈 화면 모드에서 장시간 카메라 성능·발열과 iPhone 사진 앱 저장 메뉴는 실기기로 검증하지 못했습니다. Windows WebKit의 미디어 API 대체 경로와 실제 아이패드 하드웨어 검증을 구분합니다.
+
+## v1.5 현장 운영·필터·자원 최적화
+
+타임랩스 정책 `Object.freeze({ fps: 30, shotSeconds: 5, speed: 1.5, repeats: 4 })`와 서버 CSP를 유지했습니다. 추가 패키지·외부 폰트·오디오 CDN 없이 로컬 WebGL·Web Audio·SVG를 사용합니다. `npm test`의 서버 테스트 **10개가 통과**했습니다.
+
+최종 `npm run test:e2e`는 **42개 모두 통과**했습니다(Chromium 21개 + WebKit 21개). 마지막 전체 실행의 Playwright 완료 기록은 `status: passed`, `failedTests: []`입니다. 촬영·합성·영상 인코딩·전송 재시도·QR·수령 다운로드와 신규 운영 동작을 함께 검사했습니다.
+
+- 여섯 필터의 연산·그레인 허용 오차·비네팅·미러링을 검사합니다. 동일 프레임의 텍스처 중복 업로드를 생략하면서 drawArrays를 유지하고, 재사용 캔버스에서도 검정 프레임이 생기지 않는지 확인합니다. 로고·프레임 LRU 캐시의 중복 디코딩 방지와 20개 초과 시 정리도 검사합니다.
+- 비프/셔터의 로컬 오실레이터 주파수, 촬영 후 700ms 정지 화면, 네 도트, 보조광의 저장·복원을 검사합니다. 키보드와 버튼으로 중단한 이전 비동기 촬영이 새 필터 대기를 덮어쓰지 않는지도 확인합니다. 이 정지 구간은 각 영상 클립을 닫은 뒤 표시합니다.
+- QR 안내/앰버 경고 교체, 30초 연장에 따른 경고·만료 재예약, 꾸미기·필터 대기의 120초 무입력 초기화와 조작에 따른 갱신, 모달에서의 중지, 초기화 후 프리뷰/GPU 해제를 검사합니다. 원본 활성 카메라 트랙 재사용 정책은 유지합니다.
+- 사진/영상 탭의 상호 배타적 표시, 공유 준비 중 고정 버튼과 준비 후 활성화, 지원 기기의 공유 저장 우선순위, KST 저장 기한, 재조회 시 기존 사진 Object URL 해제를 확인합니다. 실제 iOS 공유 메뉴 호출은 자동화된 canShare/share 대체로 검사합니다.
+- 서버 테스트는 KST 날짜 경계를 포함한 다운로드 파일명과 비정상 Blob 영상만 삭제하는 처리를 확인합니다. 사진·메타데이터와 다른 확장자의 영상이 보존되고, 파일 방식의 중복 삭제도 안전합니다.
+- 앱 최신화는 등록 확인→update→대기 워커 SKIP_WAITING→controllerchange→새로고침 순서를 검사합니다. 캐시 v9의 두 프레임 가이드와 메시지 처리도 확인합니다. 전송 실패 주입을 사용하는 일반 브라우저 테스트는 서비스 워커를 차단하고, 최신화는 대체 registration으로 별도 검사합니다.
+
+별도로 실제 MP4 파일을 재생해 **13.300733초·480×1440**을 확인했습니다. 마지막 영상 프레임과 다운스케일한 PNG의 평균 채널 차이는 **1.94/255**였습니다. 최종 스틸을 클립 끝에 주입하지만 JPEG/영상 압축을 거치므로 픽셀이 비트 단위로 같다는 의미는 아닙니다.
+
+최신 화면: [6종 필터](evidence/live-filters-compact.png), [추천 문구](evidence/wizard-message.png), [보조광·정지 프리뷰](evidence/capture-fill-light.png), [QR 경고·연장](evidence/result-warning.png), [운영 설정](evidence/operator-settings.png), [사진 탭](evidence/mobile-pickup.png), [영상 탭](evidence/mobile-video.png).
+
+실제 iPadOS의 장시간 30fps·발열·오디오 출력과 iPhone 사진 앱 저장은 실기기 확인이 필요합니다. Windows WebKit에서 제공되지 않는 카메라/인코더 경로는 테스트 프레임과 사진 제공 대체 경로로 검사하며, 실제 영상 인코딩·무음·4회 반복·다운로드는 Chromium에서 확인합니다.

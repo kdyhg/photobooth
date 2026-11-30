@@ -73,12 +73,13 @@ export async function keepAwake() {
     } catch { /* Optional on older iPads. */ }
   }
 }
-export function capture(video, ratio, mirror, width = 1000) {
+export function capture(video, ratio, mirror, width = 1000, targetCanvas = null) {
   if (!isCameraLive(video)) throw new Error('카메라 연결이 끊겼어요. 다시 연결하고 촬영해 주세요.');
-  if (effects && effectsVideo === video) return effects.snapshot(width);
-  const canvas = document.createElement('canvas');
-  canvas.width = width; canvas.height = Math.round(width / ratio);
+  if (effects && effectsVideo === video) return effects.snapshot(width, targetCanvas);
+  const canvas = targetCanvas || document.createElement('canvas'), height = Math.round(width / ratio);
+  if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
   const ctx = canvas.getContext('2d');
+  ctx.setTransform(1,0,0,1,0,0);
   const sourceRatio = video.videoWidth / video.videoHeight;
   let sw = video.videoWidth, sh = video.videoHeight;
   if (sourceRatio > ratio) sw = sh * ratio; else sh = sw / ratio;
