@@ -1,4 +1,6 @@
+import { createCameraEffects } from './camera-effects.js';
 let stream;
+let effects, effectsVideo;
 let pending;
 let wakeLock;
 
@@ -47,8 +49,20 @@ export async function startCamera(video) {
 
 // Detaching a preview saves rendering work without stopping its reusable tracks.
 export function detachCamera(video) {
+  releaseCameraEffects();
   video.pause(); video.srcObject = null;
   wakeLock?.release().catch(() => {}); wakeLock = null;
+}
+export function prepareCameraEffects(video, canvas, options) {
+  releaseCameraEffects();
+  effects = createCameraEffects(video, canvas, options); effectsVideo = video;
+  canvas.hidden = !effects;
+  video.closest('.camera-window')?.classList.toggle('has-effects', !!effects);
+  return !!effects;
+}
+export function setCameraFilter(id) { effects?.setFilter(id); }
+export function releaseCameraEffects() {
+  effects?.dispose(); effects = null; effectsVideo = null;
 }
 export function isCameraLive(video) { return streamIsLive() && video.videoWidth > 0 && video.readyState >= 2 && !video.paused; }
 export async function keepAwake() {
@@ -61,6 +75,7 @@ export async function keepAwake() {
 }
 export function capture(video, ratio, mirror, width = 1000) {
   if (!isCameraLive(video)) throw new Error('카메라 연결이 끊겼어요. 다시 연결하고 촬영해 주세요.');
+  if (effects && effectsVideo === video) return effects.snapshot(width);
   const canvas = document.createElement('canvas');
   canvas.width = width; canvas.height = Math.round(width / ratio);
   const ctx = canvas.getContext('2d');

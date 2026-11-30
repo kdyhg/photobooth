@@ -1,7 +1,7 @@
 export const DEFAULT_MESSAGE = '';
 export const THEMES = [
   { id: 'white', name: '클래식 화이트', bg: '#f7f6f1', ink: '#252522', photo: '#d8d8d2', accent: '#7a7f71' },
-  { id: 'black', name: '클래식 블랙', bg: '#202020', ink: '#f9f8f2', photo: '#484946', accent: '#bfc6b0' },
+  { id: 'black', name: '클래식 블랙', bg: '#050505', ink: '#f9f8f2', photo: '#484946', accent: '#bfc6b0' },
   { id: 'sage', name: '그린 데이', bg: '#dce3cf', ink: '#334232', photo: '#b7c3ad', accent: '#4c6142' },
   { id: 'rose', name: '핑크 메모리', bg: '#f0dce0', ink: '#6b3e4a', photo: '#d9bfc6', accent: '#aa667d' }
 ];
@@ -36,7 +36,24 @@ function fitText(ctx, text, maxWidth, maxSize, minSize) {
   do { ctx.font = `500 ${size}px "Apple SD Gothic Neo", "Malgun Gothic", sans-serif`; if (ctx.measureText(text).width <= maxWidth) break; size -= 1; } while (size > minSize);
   return size;
 }
-export async function compose({ layout, themeId, customFrame, message = '', school = '', logo, shots = [] }, canvas) {
+export function formatCaptureDate(value = Date.now()) {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(value));
+  return ['year','month','day'].map(type => parts.find(part => part.type === type).value).join('.');
+}
+export function drawCaptureDate(ctx, { layout, capturedAt = Date.now() }, scale = 1) {
+  const g = geometry(layout), size = layout === 'strip' ? 18 : 22;
+  const x = g.width - g.margin, y = g.height - g.margin, text = formatCaptureDate(capturedAt);
+  ctx.save();
+  ctx.font = `400 ${size}px 'JetBrains Mono', 'SF Mono', Menlo, 'Courier New', monospace`;
+  ctx.textAlign = 'right'; ctx.textBaseline = 'bottom';
+  // Sample the actual footer, including an uploaded custom frame.
+  const sampleX = Math.max(0, Math.floor((x - ctx.measureText(text).width / 2) * scale));
+  const sampleY = Math.max(0, Math.floor((y - size / 2) * scale));
+  const pixel = ctx.getImageData(sampleX, sampleY, 1, 1).data;
+  ctx.fillStyle = pixel[0] * .2126 + pixel[1] * .7152 + pixel[2] * .0722 < 128 ? '#ffffff' : '#000000';
+  ctx.globalAlpha = .65; ctx.fillText(text, x, y); ctx.restore();
+}
+export async function compose({ layout, themeId, customFrame, message = '', school = '', logo, shots = [], capturedAt = Date.now(), includeDate = true }, canvas) {
   const g = geometry(layout);
   const theme = THEMES.find(item => item.id === themeId) || THEMES[0];
   canvas.width = g.width; canvas.height = g.height;
@@ -64,16 +81,17 @@ export async function compose({ layout, themeId, customFrame, message = '', scho
   const text = message.trim();
   if (text) {
     fitText(ctx, text, g.width - g.margin * 2 - 16, layout === 'strip' ? 34 : 44, 18);
-    ctx.fillText(text, center, 1610, g.width - g.margin * 2);
+    ctx.fillText(text, center, 1605, g.width - g.margin * 2);
   }
   if (school.trim()) {
     fitText(ctx, school.trim(), g.width - g.margin * 2 - 16, layout === 'strip' ? 21 : 27, 14);
-    ctx.fillText(school.trim(), center, 1674, g.width - g.margin * 2);
+    ctx.fillText(school.trim(), center, text ? 1648 : 1605, g.width - g.margin * 2);
   }
   if (customFrame) {
     const overlay = await loadImage(customFrame.data);
     ctx.drawImage(overlay, 0, 0, g.width, g.height);
   }
+  if (includeDate) drawCaptureDate(ctx, { layout, capturedAt });
   return canvas;
 }
 export function toBlob(canvas) {

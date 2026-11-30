@@ -4,15 +4,17 @@ import path from 'node:path';
 async function syntheticCamera(page, { denied = false } = {}) {
   await page.addInitScript(({ denied }) => {
     window.__recordingAudioTracks = [];
+    window.__recordingFrameRates = [];
     if (window.MediaRecorder) {
       const Recorder = window.MediaRecorder;
       window.MediaRecorder = class extends Recorder {
-        constructor(stream,options) { super(stream,options); window.__recordingAudioTracks.push(stream.getAudioTracks().length); }
+        constructor(stream,options) { super(stream,options); window.__recordingAudioTracks.push(stream.getAudioTracks().length); window.__recordingFrameRates.push(stream.getVideoTracks()[0].getSettings().frameRate); }
       };
     }
     window.__cameraCalls = 0; window.__stoppedTracks = 0; window.__denyCamera = denied;
-    if (!navigator.mediaDevices) Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{}});
-    Object.defineProperty(navigator.mediaDevices,'getUserMedia',{configurable:true,value:async constraints => {
+    const mediaDevices = navigator.mediaDevices || {};
+    Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:mediaDevices});
+    Object.defineProperty(mediaDevices,'getUserMedia',{configurable:true,value:async constraints => {
       window.__cameraCalls++; window.__cameraConstraints = constraints;
       if (window.__denyCamera) throw new DOMException('Test permission denied','NotAllowedError');
       const canvas = document.createElement('canvas'); canvas.width = 1280; canvas.height = 720;
@@ -21,6 +23,8 @@ async function syntheticCamera(page, { denied = false } = {}) {
         const shot = Number(document.querySelector('#countdown')?.dataset.shot || 0);
         ctx.fillStyle = '#788292'; ctx.fillRect(0,0,1280,720); ctx.fillStyle = ['#cbd3df','#a43e45','#3b6cb8','#4d986a','#cf9d45'][shot]; ctx.fillRect(160,80,960,560);
         ctx.fillStyle = '#273242'; ctx.font = '70px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('TEST CAMERA',640,330);
+        ctx.fillStyle = '#ffffff'; ctx.fillRect(300+(frame%53)*10,450,60,120);
+        ctx.fillStyle = '#273242';
         ctx.font = '30px sans-serif'; ctx.fillText(`FRAME ${frame++}`,640,405);
       }
       paint(); setInterval(paint,100);
@@ -81,6 +85,11 @@ async function design(page, layout = 'strip', frame = '클래식 화이트') {
   await page.locator('#shape-next').click();
   await page.getByRole('button',{name:frame,exact:true}).click();
   await page.locator('#frame-next').click();
+}
+async function chooseCamera(page) {
+  await page.locator('#design-next').click();
+  await expect(page.locator('#capture-start')).toBeVisible();
+  await expect(page.locator('#filter-controls')).toBeVisible();
 }
 async function noOverflow(page) {
   expect(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight + 1 && document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
@@ -181,16 +190,21 @@ test('four fixed countdowns produce a framed four-pane movie and reveal QR only 
   const movieGate = new Promise(resolve => { releaseVideo = resolve; });
   await page.route('**/api/videos',async route => { await movieGate; await route.continue(); });
   const clickAt = Date.now(); await page.locator('#design-next').click();
+  await expect(page.locator('#capture-start')).toBeVisible();
+  await expect(page.locator('#camera-intro')).toBeHidden();
+  expect(Date.now()-clickAt).toBeGreaterThanOrEqual(280);
+  await page.locator('#capture-start').click();
   await expect(page.locator('#camera-intro')).toBeVisible();
   await expect(page.locator('#hero-stage')).toHaveAttribute('data-render-state',/paused|unavailable/);
   expect(Date.now()-clickAt).toBeGreaterThanOrEqual(280);
   expect(await page.locator('#camera-video').evaluate(el => getComputedStyle(el).filter)).toBe('blur(16px)');
-  await expect(page.locator('#capture-start')).toHaveCount(0);
+  await expect(page.locator('#capture-start')).toBeHidden();
   await page.screenshot({path:info.outputPath('05-camera-intro.png')});
   await expect(page.locator('#countdown')).toHaveText('5');
   await expect(page.locator('#camera-intro')).toBeHidden();
   await page.screenshot({path:info.outputPath('06-camera-countdown.png')});
   await expect(page.locator('#processing-screen')).toBeVisible({timeout:28000});
+  if (await page.locator('#camera-filtered').getAttribute('data-filter')) await expect(page.locator('#camera-filtered')).toHaveAttribute('data-render-state','disposed');
   await expect(page.locator('#result-screen')).toBeHidden(); await expect(page.locator('#qr-image')).toBeHidden();
   await expect(page.locator('#processing-progress')).toBeVisible();
   expect(Number(await page.locator('#processing-progress').getAttribute('aria-valuenow'))).toBeLessThan(100);
@@ -222,7 +236,7 @@ test('four fixed countdowns produce a framed four-pane movie and reveal QR only 
     expect(Number(await page.locator('#processing-progress').getAttribute('aria-valuenow'))).toBeLessThan(100);
   }
   releaseVideo();
-  await expect(page.locator('#result-screen')).toBeVisible({timeout:15000});
+  await expect(page.locator('#result-screen')).toBeVisible({timeout:25000});
   await expect(page.locator('#processing-percent')).toHaveText('100%');
   await expect(page.locator('#qr-image')).toBeVisible(); await expect(page.locator('#qr-placeholder')).toBeHidden();
   await noOverflow(page); await page.screenshot({path:info.outputPath('07-result-qr.png')});
@@ -231,7 +245,10 @@ test('four fixed countdowns produce a framed four-pane movie and reveal QR only 
   const [download] = await Promise.all([phone.waitForEvent('download'),phone.locator('#pickup-download').click()]);
   expect(download.suggestedFilename()).toMatch(/\.png$/);
   await expect(page.locator('#local-download')).toHaveCount(0);
-  await expect(page.locator('#result-greeting')).toHaveText('행복한 하루 되세요 !',{timeout:7000});
+  const resultSet = await page.evaluate(async () => {
+    const {RESULT_SETS} = await import('/js/result-session.js'); return RESULT_SETS[Number(document.querySelector('#result-screen').dataset.messageSet)];
+  });
+  expect(resultSet).toContain(await page.locator('#result-greeting').textContent());
   if (await canRecord(page)) {
     await expect(phone.locator('#pickup-video')).toBeVisible({timeout:10000});
     const clip = phone.locator('#pickup-video');
@@ -250,19 +267,32 @@ test('four fixed countdowns produce a framed four-pane movie and reveal QR only 
       }
       return video.duration;
     });
-    expect(duration).toBeGreaterThanOrEqual(5); expect(duration).toBeLessThan(7);
+    expect(duration).toBeGreaterThan(12.8); expect(duration).toBeLessThan(14.5);
     const content = await clip.evaluate(async video => {
       await video.play(); video.pause(); video.currentTime = 1;
       await new Promise(resolve => video.addEventListener('seeked',resolve,{once:true}));
       const canvas = document.createElement('canvas'); canvas.width = video.videoWidth; canvas.height = video.videoHeight;
       const ctx = canvas.getContext('2d'); ctx.drawImage(video,0,0);
       const {geometry} = await import('/js/compositor.js'), g = geometry('strip'), scale = canvas.width/g.width;
-      return {size:[canvas.width,canvas.height],colors:Array.from({length:4},(_,i) => Array.from(ctx.getImageData(Math.round((g.margin+g.photoWidth*.2)*scale),Math.round((g.margin+i*(g.photoHeight+g.gap)+g.photoHeight*.15)*scale),1,1).data).slice(0,3))};
+      const colors = Array.from({length:4},(_,i) => Array.from(ctx.getImageData(Math.round((g.margin+g.photoWidth*.2)*scale),Math.round((g.margin+i*(g.photoHeight+g.gap)+g.photoHeight*.15)*scale),1,1).data).slice(0,3));
+      async function frame(time) { await new Promise(resolve=>{video.onseeked=resolve;video.currentTime=time;});ctx.drawImage(video,0,0);return ctx.getImageData(0,0,canvas.width,canvas.height).data; }
+      function different(a,b) { let count=0;for(let i=0;i<a.length;i+=4)if(Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2])>100)count++;return count; }
+      const reference = await frame(.7), repeats = [];
+      for(let repeat=1;repeat<4;repeat++) repeats.push(different(reference,await frame(.7+repeat*5/1.5)));
+      const motion = different(reference,await frame(1.6));
+      return {size:[canvas.width,canvas.height],colors,repeats,motion};
     });
     expect(content.size).toEqual([480,1440]);
-    const colors = [[164,62,69],[59,108,184],[77,152,106],[207,157,69]];
+    const colors = [[164,62,69],[59,108,184],[77,152,106],[207,157,69]].map(rgb => {
+      let c = rgb.map((value,index) => value/255 * [1,.99,1.03][index] + .03);
+      c = c.map(value => ((value+.02*(1-value)*(1-value))-.5)*.98+.5);
+      const gray = c[0]*.2126+c[1]*.7152+c[2]*.0722;
+      return c.map(value => Math.min(1,Math.max(0,gray+(value-gray)*.95))*255);
+    });
     content.colors.forEach((rgb,index) => rgb.forEach((value,channel) => expect(Math.abs(value-colors[index][channel])).toBeLessThan(18)));
+    content.repeats.forEach(pixels=>expect(pixels).toBeLessThan(4000)); expect(content.motion).toBeGreaterThan(4000);
     expect(await page.evaluate(() => window.__recordingAudioTracks)).toEqual([0]);
+    expect(await page.evaluate(() => window.__recordingFrameRates)).toEqual([30]);
     expect(await clip.evaluate(video => video.muted)).toBe(true);
     const [movie] = await Promise.all([phone.waitForEvent('download'),phone.locator('#pickup-video-download').click()]);
     expect(movie.suggestedFilename()).toMatch(/\.(mp4|webm)$/);
@@ -270,6 +300,37 @@ test('four fixed countdowns produce a framed four-pane movie and reveal QR only 
   } else await expect(phone.locator('#pickup-video-section')).toBeHidden();
   await phone.close(); await page.locator('#next-team').click(); await expect(page.locator('#welcome-screen')).toBeVisible();
   expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0); expect(errors).toEqual([]);
+});
+
+test('live filter selection waits for start and fits landscape iPads without changing the camera crop',async ({page},info) => {
+  await syntheticCamera(page); await pair(page); await design(page); await chooseCamera(page);
+  await expect(page.locator('#countdown')).toHaveText(''); await expect(page.locator('#camera-intro')).toBeHidden();
+  const available = await page.locator('#camera-filtered').getAttribute('data-render-state') === 'active';
+  for (const size of [{width:1180,height:820},{width:1024,height:768},{width:932,height:600}]) {
+    await page.setViewportSize(size);
+    await expect(page.locator('#capture-start')).toBeInViewport({ratio:1});
+    await expect(page.locator('#filter-options')).toBeInViewport({ratio:1}); await noOverflow(page);
+    const box = await page.locator('#camera-window').boundingBox();
+    const ratio = await page.evaluate(async () => (await import('/js/compositor.js')).geometry('strip').ratio);
+    expect(box.width/box.height).toBeCloseTo(ratio,2);
+  }
+  if (available) {
+    for (const id of ['natural','peach','warm','mono']) {
+      await page.locator(`#filter-options [data-filter="${id}"]`).click();
+      await expect(page.locator('#camera-filtered')).toHaveAttribute('data-filter',id);
+      await expect(page.locator(`#filter-options [data-filter="${id}"]`)).toHaveAttribute('aria-pressed','true');
+    }
+    const pixel = await page.evaluate(async () => {
+      const {capture} = await import('/js/camera.js'), {geometry} = await import('/js/compositor.js');
+      const canvas = capture(document.querySelector('#camera-video'),geometry('strip').ratio,true,100);
+      return Array.from(canvas.getContext('2d').getImageData(20,10,1,1).data).slice(0,3);
+    });
+    expect(Math.abs(pixel[0]-pixel[1])).toBeLessThanOrEqual(1); expect(Math.abs(pixel[1]-pixel[2])).toBeLessThanOrEqual(1);
+  }
+  await page.screenshot({path:info.outputPath('live-filters.png')});
+  await page.locator('#camera-back').click(); await expect(page.locator('[data-design-step="3"]')).toBeVisible();
+  if (available) await expect(page.locator('#camera-filtered')).toHaveAttribute('data-render-state','disposed');
+  expect(await page.evaluate(()=>window.__stoppedTracks)).toBe(0);
 });
 
 test('grid capture keeps its frame and recovers photo and movie upload before revealing results',async ({page},info) => {
@@ -283,12 +344,12 @@ test('grid capture keeps its frame and recovers photo and movie upload before re
   await design(page,'grid','grid-overlay'); await page.locator('#message').fill('우리 반의 한 장');
   await page.route('**/api/photos',route => route.abort('failed'),{times:1});
   await page.route('**/api/videos',route => route.abort('failed'),{times:1});
-  await page.locator('#design-next').click(); await expect(page.locator('#upload-retry')).toBeVisible({timeout:30000});
+  await chooseCamera(page); await page.locator('#capture-start').click(); await expect(page.locator('#upload-retry')).toBeVisible({timeout:30000});
   expect(await page.locator('#result-image').evaluate(img => [img.naturalWidth,img.naturalHeight])).toEqual([1200,1800]);
   await expect(page.locator('#result-screen')).toBeHidden();
   await page.locator('#upload-retry').click();
   if (await canRecord(page)) {
-    await expect(page.locator('#video-retry')).toBeVisible({timeout:15000});
+    await expect(page.locator('#video-retry')).toBeVisible({timeout:25000});
     await expect(page.locator('#qr-image')).toBeHidden();
     await page.locator('#video-retry').click();
   }
@@ -297,7 +358,7 @@ test('grid capture keeps its frame and recovers photo and movie upload before re
   await page.screenshot({path:info.outputPath('08-grid-result.png')});
   await page.locator('#next-team').click(); await expect(page.locator('#welcome-screen')).toBeVisible();
   await design(page); await expect(page.locator('#message')).toHaveValue('');
-  await page.locator('#design-next').click(); await expect(page.locator('#camera-intro')).toBeVisible();
+  await chooseCamera(page); await page.locator('#capture-start').click(); await expect(page.locator('#camera-intro')).toBeVisible();
   expect(await page.evaluate(() => window.__cameraCalls)).toBe(1); expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0);
 });
 
@@ -341,7 +402,7 @@ test('invisible settings needs five consecutive taps and blank fields never prin
     finally { CanvasRenderingContext2D.prototype.fillText = native; }
     return text;
   });
-  expect(printed).toEqual([]);
+  expect(printed).toHaveLength(1); expect(printed[0]).toMatch(/^\d{4}\.\d{2}\.\d{2}$/);
   expect(await page.locator('meta[name="viewport"]').getAttribute('content')).toContain('user-scalable=no');
   expect(await page.evaluate(() => {
     const event = new Event('gesturestart',{cancelable:true}); document.dispatchEvent(event); return event.defaultPrevented;
@@ -356,7 +417,7 @@ test('denied camera permission shows recovery and only a dead track causes a new
   await expect(page.locator('#camera-error')).toContainText('카메라 접근을 허용'); await expect(page.locator('#camera-retry')).toBeVisible();
   await page.locator('#camera-back').click(); await expect(page.locator('#message')).toHaveValue('메시지 유지');
   await page.evaluate(() => { window.__denyCamera = false; });
-  await page.locator('#design-next').click(); await expect(page.locator('#camera-intro')).toBeVisible();
+  await chooseCamera(page); await page.locator('#capture-start').click(); await expect(page.locator('#camera-intro')).toBeVisible();
   expect(await page.evaluate(() => window.__cameraCalls)).toBe(3);
   expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0);
 });
@@ -371,6 +432,7 @@ test('no-WebGL fallback stays usable and settings never trigger first-touch audi
   await welcome(page); await page.waitForFunction(() => window.__cameraCalls === 1);
   await page.evaluate(() => window.__disconnectCamera());
   await page.locator('#shape-next').click(); await page.locator('#frame-next').click(); await page.locator('#design-next').click();
+  await expect(page.locator('#capture-start')).toBeVisible(); await page.locator('#capture-start').click();
   await expect(page.locator('#camera-intro')).toBeVisible();
   expect(await page.evaluate(() => window.__cameraCalls)).toBe(2); expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0);
   expect(errors).toEqual([]);
