@@ -1,4 +1,4 @@
-export const DEFAULT_MESSAGE = '함께라서 더 좋은 오늘';
+export const DEFAULT_MESSAGE = '';
 export const THEMES = [
   { id: 'white', name: '클래식 화이트', bg: '#f7f6f1', ink: '#252522', photo: '#d8d8d2', accent: '#7a7f71' },
   { id: 'black', name: '클래식 블랙', bg: '#202020', ink: '#f9f8f2', photo: '#484946', accent: '#bfc6b0' },
@@ -36,7 +36,7 @@ function fitText(ctx, text, maxWidth, maxSize, minSize) {
   do { ctx.font = `500 ${size}px "Apple SD Gothic Neo", "Malgun Gothic", sans-serif`; if (ctx.measureText(text).width <= maxWidth) break; size -= 1; } while (size > minSize);
   return size;
 }
-export async function compose({ layout, themeId, customFrame, message, school, logo, shots = [] }, canvas) {
+export async function compose({ layout, themeId, customFrame, message = '', school = '', logo, shots = [] }, canvas) {
   const g = geometry(layout);
   const theme = THEMES.find(item => item.id === themeId) || THEMES[0];
   canvas.width = g.width; canvas.height = g.height;
@@ -60,21 +60,16 @@ export async function compose({ layout, themeId, customFrame, message, school, l
     const scale = Math.min(maxWidth / image.naturalWidth, maxHeight / image.naturalHeight);
     const w = image.naturalWidth * scale, h = image.naturalHeight * scale;
     ctx.drawImage(image, center - w / 2, 1528 - h / 2, w, h);
-  } else {
-    ctx.font = `${layout === 'strip' ? 24 : 30}px Georgia, serif`;
-    ctx.fillText('our moments.', center, 1528);
   }
-  const text = message.trim() || DEFAULT_MESSAGE;
-  fitText(ctx, text, g.width - g.margin * 2 - 16, layout === 'strip' ? 34 : 44, 18);
-  ctx.fillText(text, center, 1610, g.width - g.margin * 2);
+  const text = message.trim();
+  if (text) {
+    fitText(ctx, text, g.width - g.margin * 2 - 16, layout === 'strip' ? 34 : 44, 18);
+    ctx.fillText(text, center, 1610, g.width - g.margin * 2);
+  }
   if (school.trim()) {
     fitText(ctx, school.trim(), g.width - g.margin * 2 - 16, layout === 'strip' ? 21 : 27, 14);
     ctx.fillText(school.trim(), center, 1674, g.width - g.margin * 2);
   }
-  ctx.globalAlpha = .65;
-  ctx.font = `${layout === 'strip' ? 15 : 19}px Georgia, serif`;
-  ctx.fillText('FOUR SHOTS. ONE GOOD MEMORY.', center, 1743);
-  ctx.globalAlpha = 1;
   if (customFrame) {
     const overlay = await loadImage(customFrame.data);
     ctx.drawImage(overlay, 0, 0, g.width, g.height);

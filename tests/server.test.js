@@ -57,6 +57,31 @@ test('upload retry returns the same photo URL and keeps a single record', async 
   assert.equal(first.expiresAt, again.expiresAt);
   assert.equal((await readdir(path.join(b.dataDir, 'photos'))).length, 2);
 });
+test('silent video joins the same QR, supports Safari byte ranges and expires with its photo',async t => {
+  const b = await booth(t,{ttlMs:2000});
+  const uploadId = 'video-session-upload-0001';
+  const photo = await (await b.upload(uploadId,{headers:{'X-Expect-Video':'1'}})).json();
+  const id = photo.url.split('/').at(-1), metaUrl = `${b.origin}/api/photos/${id}`;
+  assert.equal((await (await fetch(metaUrl)).json()).videoStatus,'pending');
+  // Minimal container signature; the browser suite supplies a genuinely encoded movie.
+  const movie = Buffer.alloc(128); movie.write('ftyp',4); movie.write('isom',8);
+  const headers = {Origin:b.origin,Cookie:b.cookie,'Content-Type':'video/mp4','X-Upload-Id':uploadId};
+  assert.equal((await fetch(`${b.origin}/api/videos`,{method:'POST',headers:{...headers,Cookie:''},body:movie})).status,401);
+  assert.equal((await fetch(`${b.origin}/api/videos`,{method:'POST',headers:{...headers,'X-Upload-Id':'different-upload-id-0001'},body:movie})).status,404);
+  assert.equal((await fetch(`${b.origin}/api/videos`,{method:'POST',headers,body:Buffer.from('not a movie')})).status,400);
+  for (let retry=0;retry<2;retry++) assert.equal((await fetch(`${b.origin}/api/videos`,{method:'POST',headers,body:movie})).status,201);
+  const meta = await (await fetch(metaUrl)).json(); assert.equal(meta.videoStatus,'ready');
+  const partial = await fetch(`${b.origin}${meta.videoUrl}`,{headers:{Range:'bytes=8-23'}});
+  assert.equal(partial.status,206); assert.equal(partial.headers.get('content-range'),'bytes 8-23/128');
+  assert.deepEqual(Buffer.from(await partial.arrayBuffer()),movie.subarray(8,24));
+  assert.equal((await fetch(`${b.origin}${meta.videoUrl}`,{headers:{Range:'bytes=200-'}})).status,416);
+  const download = await fetch(`${b.origin}${meta.videoUrl}?download=1`);
+  assert.match(download.headers.get('content-disposition'),/^attachment/);
+  assert.match(download.headers.get('content-type'),/video\/mp4/);
+  await new Promise(resolve => setTimeout(resolve,2050)); await b.cleanup();
+  assert.equal((await fetch(`${b.origin}${meta.videoUrl}`)).status,404);
+  assert.equal((await readdir(path.join(b.dataDir,'photos'))).length,0);
+});
 test('unauthenticated uploads, tampered cookies, cross-origin writes and malformed PNGs are rejected', async t => {
   const b = await booth(t);
   assert.equal((await b.upload('unique-request-id-0002', { headers: { Cookie: '' } })).status, 401);
@@ -103,12 +128,15 @@ test('HTTPS reverse proxy and a production alias can pair without an origin mism
 });
 
 test('direct Blob upload completion and a fresh instance preserve the paired session and photo', async t => {
-  const images = new Map(), records = new Map();
+  const images = new Map(), records = new Map(), movies = new Map();
   const storage = {
     mode: 'blob', token: 'not-a-real-token', ttlDays: 1,
     imagePath: id => `photos/${id}.png`,
+    videoPath: id => `photos/${id}.mp4`,
     readMetadata: async id => records.get(id) || null,
     readImage: async id => images.get(id) || null,
+    readVideo: async id => movies.get(id) || null,
+    sendVideo: async (id,_type,_request,response) => response.send(movies.get(id)),
     saveMetadata: async (id, meta) => records.set(id, meta),
     remove: async id => { images.delete(id); records.delete(id); },
     sendImage: async (id, response) => response.send(images.get(id)),
@@ -137,4 +165,14 @@ test('direct Blob upload completion and a fresh instance preserve the paired ses
   assert.equal(retry.existing.url, photo.url);
   const unauthenticated = await fetch(`${first.origin}/api/photos/prepare`, { method: 'POST', headers: { Origin: first.origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ uploadId }) });
   assert.equal(unauthenticated.status, 401);
+  const movieBody = JSON.stringify({uploadId,contentType:'video/mp4'});
+  const prepareMovie = await fetch(`${first.origin}/api/videos/prepare`,{method:'POST',headers,body:movieBody});
+  assert.equal(prepareMovie.status,200); assert.equal((await prepareMovie.json()).pathname,`photos/${id}.mp4`);
+  const bytes = Buffer.alloc(128); bytes.write('ftyp',4); movies.set(id,bytes);
+  const completedMovie = await fetch(`${first.origin}/api/videos/complete`,{method:'POST',headers,body:movieBody});
+  assert.equal(completedMovie.status,201);
+  const sharedMovie = await (await fetch(`${second.origin}/api/photos/${id}`)).json();
+  assert.equal(sharedMovie.videoStatus,'ready'); assert.equal(sharedMovie.videoUrl,`/p/${id}/video`);
+  const video = await fetch(`${second.origin}${sharedMovie.videoUrl}`);
+  assert.deepEqual(Buffer.from(await video.arrayBuffer()),bytes);
 });

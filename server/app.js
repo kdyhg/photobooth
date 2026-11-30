@@ -104,7 +104,22 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
   async function photoResponse(req, id, meta) {
     const url = `${originFor(req)}/p/${id}`;
     const qr = await QRCode.toDataURL(url, { width: 360, margin: 4, errorCorrectionLevel: 'M', color: { dark: '#111111', light: '#ffffff' } });
-    return { url, qr, expiresAt: meta.expiresAt };
+    return { url, qr, expiresAt: meta.expiresAt, videoStatus: meta.videoStatus || 'none' };
+  }
+  function videoType(type) {
+    if (!['video/mp4','video/webm'].includes(type)) throw Object.assign(new Error('지원하지 않는 영상 형식이에요.'),{status:400});
+    return type;
+  }
+  function validateVideo(bytes,type) {
+    const valid = Buffer.isBuffer(bytes) && bytes.length >= 32 && bytes.length <= 12*1024*1024 &&
+      (type === 'video/mp4' ? bytes.toString('ascii',4,8) === 'ftyp' : bytes.subarray(0,4).equals(Buffer.from([0x1a,0x45,0xdf,0xa3])));
+    if (!valid) throw Object.assign(new Error('영상 파일이 올바르지 않아요.'),{status:400});
+  }
+  async function ownedPhoto(req) {
+    const id = uploadKey(req,req.body?.uploadId || req.get('x-upload-id'));
+    const meta = await metadata(id);
+    if (!meta) throw Object.assign(new Error('연결할 사진을 찾지 못했어요.'),{status:404});
+    return {id,meta};
   }
   if (storage.mode === 'blob') {
     app.post('/api/photos/prepare', sameOrigin, requireBooth, express.json({ limit: '2kb' }), async (req, res) => {
@@ -117,9 +132,12 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
       const { handleUpload } = await import('@vercel/blob/client');
       const result = await handleUpload({ request: req, body: req.body, token: storage.token,
         onBeforeGenerateToken: async (pathname, payload) => {
-          const id = uploadKey(req, JSON.parse(payload || '{}').uploadId);
-          if (pathname !== storage.imagePath(id)) throw new Error('사진 전송 경로가 올바르지 않아요.');
-          return { allowedContentTypes: ['image/png'], maximumSizeInBytes: 12 * 1024 * 1024, validUntil: Date.now() + 5 * 60000, addRandomSuffix: false, allowOverwrite: true, cacheControlMaxAge: 60, ttlDays: storage.ttlDays };
+          const data = JSON.parse(payload || '{}');
+          const id = uploadKey(req,data.uploadId);
+          const isVideo = data.kind === 'video', type = isVideo ? videoType(data.contentType) : 'image/png';
+          if (isVideo && !await metadata(id)) throw new Error('연결할 사진을 찾지 못했어요.');
+          if (pathname !== (isVideo ? storage.videoPath(id,type) : storage.imagePath(id))) throw new Error('전송 경로가 올바르지 않아요.');
+          return { allowedContentTypes: [type], maximumSizeInBytes: 12 * 1024 * 1024, validUntil: Date.now() + 5 * 60000, addRandomSuffix: false, allowOverwrite: true, cacheControlMaxAge: 60, ttlDays: storage.ttlDays };
         }
       });
       res.json(result);
@@ -132,10 +150,20 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
         if (!bytes) return res.status(409).json({ error: '사진 전송이 아직 끝나지 않았어요. 다시 시도해 주세요.' });
         let dimensions;
         try { dimensions = pngDimensions(bytes); } catch (error) { await storage.remove(id); throw error; }
-        meta = { createdAt: Date.now(), expiresAt: Date.now() + ttlMs, ...dimensions };
+        meta = { createdAt: Date.now(), expiresAt: Date.now() + ttlMs, ...dimensions, videoStatus: req.body?.expectVideo ? 'pending' : 'none' };
         await storage.saveMetadata(id, meta);
       }
       res.status(201).json(await photoResponse(req, id, meta));
+    });
+    app.post('/api/videos/prepare',sameOrigin,requireBooth,express.json({limit:'2kb'}),async (req,res) => {
+      const {id,meta} = await ownedPhoto(req), type = videoType(req.body?.contentType);
+      res.json({pathname:storage.videoPath(id,type),existing:meta.videoStatus === 'ready'});
+    });
+    app.post('/api/videos/complete',sameOrigin,requireBooth,express.json({limit:'2kb'}),async (req,res) => {
+      const {id,meta} = await ownedPhoto(req), type = videoType(req.body?.contentType);
+      const bytes = await storage.readVideo(id,type); validateVideo(bytes,type);
+      await storage.saveMetadata(id,{...meta,videoStatus:'ready',videoContentType:type});
+      res.status(201).json({ready:true});
     });
   }
   app.post('/api/photos', sameOrigin, requireBooth, rateLimit('upload', 180, 3600000), express.raw({ type: 'image/png', limit: '12mb', inflate: false }), async (req, res) => {
@@ -145,15 +173,34 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     const id = uploadKey(req, req.get('x-upload-id'));
     let meta = await metadata(id);
     if (!meta) {
-      meta = { createdAt: Date.now(), expiresAt: Date.now() + ttlMs, width, height };
+      meta = { createdAt: Date.now(), expiresAt: Date.now() + ttlMs, width, height, videoStatus: req.get('x-expect-video') === '1' ? 'pending' : 'none' };
       await storage.save(id, bytes, meta);
     }
     res.status(201).json(await photoResponse(req, id, meta));
   });
+  app.post('/api/videos',sameOrigin,requireBooth,rateLimit('video-upload',180,3600000),express.raw({type:['video/mp4','video/webm'],limit:'12mb',inflate:false}),async (req,res) => {
+    const {id,meta} = await ownedPhoto(req), type = videoType(req.get('content-type')?.split(';')[0]);
+    validateVideo(req.body,type);
+    await storage.saveVideo(id,req.body,type);
+    await storage.saveMetadata(id,{...meta,videoStatus:'ready',videoContentType:type});
+    res.status(201).json({ready:true});
+  });
+  app.post('/api/videos/unavailable',sameOrigin,requireBooth,express.json({limit:'2kb'}),async (req,res) => {
+    const {id,meta} = await ownedPhoto(req);
+    if (meta.videoStatus !== 'ready') await storage.saveMetadata(id,{...meta,videoStatus:'unavailable'});
+    res.json({ok:true});
+  });
   app.get('/api/photos/:id', async (req, res) => {
     const meta = await metadata(req.params.id);
     if (!meta) return res.status(404).json({ error: '사진이 만료되었거나 주소가 올바르지 않아요.' });
-    res.json({ ...meta, imageUrl: `/p/${req.params.id}/image` });
+    res.json({ ...meta, imageUrl: `/p/${req.params.id}/image`, videoUrl: meta.videoStatus === 'ready' ? `/p/${req.params.id}/video` : null });
+  });
+  app.get('/p/:id/video',async (req,res) => {
+    const meta = await metadata(req.params.id);
+    if (!meta || meta.videoStatus !== 'ready') return res.status(404).end();
+    const type = meta.videoContentType, extension = type === 'video/mp4' ? 'mp4' : 'webm';
+    res.type(type).set('Content-Disposition',`${req.query.download === '1' ? 'attachment' : 'inline'}; filename="photobooth-timelapse.${extension}"`);
+    await storage.sendVideo(req.params.id,type,req,res);
   });
   app.get('/p/:id/image', async (req, res) => {
     const meta = await metadata(req.params.id);

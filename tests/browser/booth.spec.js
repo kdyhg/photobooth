@@ -3,6 +3,13 @@ import path from 'node:path';
 
 async function syntheticCamera(page, { denied = false } = {}) {
   await page.addInitScript(({ denied }) => {
+    window.__recordingAudioTracks = [];
+    if (window.MediaRecorder) {
+      const Recorder = window.MediaRecorder;
+      window.MediaRecorder = class extends Recorder {
+        constructor(stream,options) { super(stream,options); window.__recordingAudioTracks.push(stream.getAudioTracks().length); }
+      };
+    }
     window.__cameraCalls = 0; window.__stoppedTracks = 0; window.__denyCamera = denied;
     if (!navigator.mediaDevices) Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{}});
     Object.defineProperty(navigator.mediaDevices,'getUserMedia',{configurable:true,value:async constraints => {
@@ -51,13 +58,17 @@ async function pair(page) {
   await page.goto('/');
   await page.evaluate(() => document.fonts.ready);
   await expect(page.locator('#hero-stage')).not.toHaveAttribute('data-render-state','initializing');
-  await page.getByRole('button',{name:'운영 설정',exact:true}).click();
+  await openSettings(page);
   await page.getByLabel('운영 PIN',{exact:true}).fill('automated-test-pin');
   await page.getByRole('button',{name:'기기 연결',exact:true}).click();
   await expect(page.locator('#pair-status')).toContainText('연결되어');
   await page.getByRole('tab',{name:'학교와 로고'}).click();
   await page.locator('#setting-school').fill('우리학교 학예회');
   await page.getByRole('button',{name:'설정 저장',exact:true}).click();
+}
+async function openSettings(page) {
+  await page.locator('#settings-open').click({clickCount:5,delay:20});
+  await expect(page.locator('#settings-dialog')).toBeVisible();
 }
 async function welcome(page) {
   await page.locator('#welcome-screen').click({position:{x:30,y:30}});
@@ -78,6 +89,9 @@ async function noOverflow(page) {
   }
 }
 function errorsOn(page) { const errors = []; page.on('pageerror',error => errors.push(error.message)); return errors; }
+async function canRecord(page) {
+  return page.evaluate(() => typeof window.MediaRecorder?.isTypeSupported === 'function' && !!HTMLCanvasElement.prototype.captureStream && ['video/mp4;codecs=avc1.42E01E','video/mp4','video/webm;codecs=vp8','video/webm'].some(type => MediaRecorder.isTypeSupported(type)));
+}
 
 test('six local Three.js objects mount, stop immediately outside welcome and resume on return',async ({page,browserName},info) => {
   const errors = errorsOn(page); await syntheticCamera(page); await pair(page);
@@ -140,13 +154,13 @@ test('three wizard pages fit iPad landscapes, preserve back navigation and suppo
   await page.screenshot({path:info.outputPath('04-message-position.png')});
   await page.locator('#message-back').click(); await expect(page.getByRole('button',{name:'그린 데이',exact:true})).toHaveAttribute('aria-pressed','true');
   await page.locator('#frame-back').click(); await expect(page.locator('[data-layout="grid"]')).toHaveAttribute('aria-pressed','true');
-  await page.reload(); await page.locator('#settings-open').click(); await page.getByRole('tab',{name:'학교와 로고'}).click();
+  await page.reload(); await openSettings(page); await page.getByRole('tab',{name:'학교와 로고'}).click();
   await expect(page.locator('#setting-school')).toHaveValue('우리학교 학예회'); await page.locator('#settings-close').click();
   await page.setViewportSize({width:820,height:1180}); await expect(page.locator('.rotate-hint')).toBeVisible();
   expect(errors).toEqual([]);
 });
 
-test('ready preview gets a 2-second intro and four fixed 5-second shots, then stable QR pickup',async ({page,context},info) => {
+test('ready preview gets a 2-second intro and four fixed 5-second shots, then stable QR pickup',async ({page,context,browserName},info) => {
   const errors = errorsOn(page); await syntheticCamera(page); await pair(page); await design(page);
   await page.locator('#message').fill('우리의 멋진 하루');
   await page.evaluate(() => {
@@ -194,13 +208,41 @@ test('ready preview gets a 2-second intro and four fixed 5-second shots, then st
   await expect(phone.locator('#pickup-content')).toBeVisible();
   const [download] = await Promise.all([phone.waitForEvent('download'),phone.locator('#pickup-download').click()]);
   expect(download.suggestedFilename()).toMatch(/\.png$/);
+  await expect(page.locator('#local-download')).toHaveCount(0);
+  await expect(page.locator('#result-greeting')).toHaveText('행복한 하루 되세요 !',{timeout:7000});
+  if (await canRecord(page)) {
+    await expect(page.locator('#video-status')).toHaveText('사진과 무음 영상이 준비됐어요.',{timeout:15000});
+    await expect(phone.locator('#pickup-video')).toBeVisible({timeout:10000});
+    const clip = phone.locator('#pickup-video');
+    await clip.evaluate(video => new Promise((resolve,reject) => {
+      video.onloadedmetadata = resolve; video.onerror = reject;
+      if (video.readyState >= 1) resolve();
+    }));
+    const duration = await clip.evaluate(async video => {
+      if (!Number.isFinite(video.duration)) {
+        await new Promise((resolve,reject) => {
+          const timeout = setTimeout(() => reject(new Error('No video duration')),5000);
+          video.addEventListener('durationchange',() => { if (Number.isFinite(video.duration)) { clearTimeout(timeout); resolve(); } });
+          video.currentTime = 1e9;
+        });
+        video.currentTime = 0;
+      }
+      return video.duration;
+    });
+    expect(duration).toBeGreaterThan(4); expect(duration).toBeLessThan(7);
+    expect(await page.evaluate(() => window.__recordingAudioTracks)).toEqual([0]);
+    expect(await clip.evaluate(video => video.muted)).toBe(true);
+    const [movie] = await Promise.all([phone.waitForEvent('download'),phone.locator('#pickup-video-download').click()]);
+    expect(movie.suggestedFilename()).toMatch(/\.(mp4|webm)$/);
+    await movie.saveAs(info.outputPath(movie.suggestedFilename()));
+  } else await expect(page.locator('#video-status')).toHaveText('이 브라우저에서는 사진만 제공돼요.');
   await phone.close(); await page.locator('#next-team').click(); await expect(page.locator('#welcome-screen')).toBeVisible();
   expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0); expect(errors).toEqual([]);
 });
 
-test('custom logo and frame survive grid capture, upload retry and the next team reuses the camera',async ({page},info) => {
+test('custom logo and frame survive grid capture, upload retry and the next team reuses the camera',async ({page,browserName},info) => {
   await syntheticCamera(page); await pair(page);
-  await page.locator('#settings-open').click(); await page.getByRole('tab',{name:'학교와 로고'}).click();
+  await openSettings(page); await page.getByRole('tab',{name:'학교와 로고'}).click();
   await page.locator('#setting-logo').setInputFiles(path.resolve('public/icons/icon-192.png')); await expect(page.locator('#logo-preview')).toBeVisible();
   await page.getByRole('tab',{name:'우리 반 프레임',exact:true}).click(); await page.locator('#setting-frame-layout').selectOption('grid');
   await page.locator('#setting-frame').setInputFiles(path.resolve('public/templates/grid-overlay.png')); await expect(page.locator('#custom-frame-list')).toContainText('grid-overlay');
@@ -210,11 +252,43 @@ test('custom logo and frame survive grid capture, upload retry and the next team
   await page.locator('#design-next').click(); await expect(page.locator('#upload-retry')).toBeVisible({timeout:30000});
   expect(await page.locator('#result-image').evaluate(img => [img.naturalWidth,img.naturalHeight])).toEqual([1200,1800]);
   await page.locator('#upload-retry').click(); await expect(page.locator('#qr-image')).toBeVisible();
+  await expect(page.locator('#next-team')).toBeEnabled({timeout:15000});
+  if (await canRecord(page)) await expect(page.locator('#video-status')).toHaveText('사진과 무음 영상이 준비됐어요.');
   await page.screenshot({path:info.outputPath('08-grid-result.png')});
   await page.locator('#next-team').click(); await expect(page.locator('#welcome-screen')).toBeVisible();
   await design(page); await expect(page.locator('#message')).toHaveValue('');
   await page.locator('#design-next').click(); await expect(page.locator('#camera-intro')).toBeVisible();
   expect(await page.evaluate(() => window.__cameraCalls)).toBe(1); expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0);
+});
+
+test('invisible settings needs five consecutive taps and blank fields never print filler text',async ({page}) => {
+  await page.goto('/');
+  await page.evaluate(() => document.fonts.ready);
+  await expect(page.locator('#hero-stage')).not.toHaveAttribute('data-render-state','initializing');
+  await page.locator('#settings-open').click({clickCount:4});
+  await expect(page.locator('#settings-dialog')).toBeHidden();
+  await expect(page.locator('#welcome-screen')).toBeVisible();
+  expect(await page.locator('#settings-open').evaluate(el => getComputedStyle(el).borderTopColor)).toBe('rgba(0, 0, 0, 0)');
+  await page.waitForTimeout(1900); await openSettings(page);
+  await page.locator('#settings-close').click();
+  await page.locator('#settings-open').click({clickCount:3});
+  await page.waitForTimeout(1900);
+  await page.locator('#settings-open').click({clickCount:2}); await expect(page.locator('#settings-dialog')).toBeHidden();
+  const printed = await page.evaluate(async () => {
+    const {compose} = await import('/js/compositor.js');
+    const text = [], native = CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText = function(value,...args) { text.push(value); return native.call(this,value,...args); };
+    try { await compose({layout:'strip',themeId:'white',message:'   ',school:'',shots:Array(4).fill(document.createElement('canvas'))},document.createElement('canvas')); }
+    finally { CanvasRenderingContext2D.prototype.fillText = native; }
+    return text;
+  });
+  expect(printed).toEqual([]);
+  expect(await page.locator('meta[name="viewport"]').getAttribute('content')).toContain('user-scalable=no');
+  expect(await page.evaluate(() => {
+    const event = new Event('gesturestart',{cancelable:true}); document.dispatchEvent(event); return event.defaultPrevented;
+  })).toBe(true);
+  await page.evaluate(() => window.scrollTo(0,100));
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
 });
 
 test('denied camera permission shows recovery and only a dead track causes a new request',async ({page}) => {

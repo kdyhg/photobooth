@@ -2,6 +2,45 @@ const $ = selector => document.querySelector(selector);
 const token = location.pathname.split('/')[2] || '';
 let metadata;
 let photoBlob;
+let videoFile;
+let pollTimer, pollStarted = Date.now();
+async function refreshVideo() {
+  clearTimeout(pollTimer);
+  $('#pickup-video-retry').hidden = true;
+  try {
+    const response = await fetch(`/api/photos/${token}`,{cache:'no-store'});
+    if (!response.ok) throw new Error();
+    metadata = await response.json();
+    const status = metadata.videoStatus || 'none';
+    $('#pickup-video-section').hidden = status === 'none';
+    if (status === 'ready') {
+      $('#pickup-video-status').textContent = '촬영 순간을 4배속으로 담았어요. 소리는 없어요.';
+      $('#pickup-video').src = metadata.videoUrl; $('#pickup-video').hidden = false;
+      $('#pickup-video-download').href = `${metadata.videoUrl}?download=1`;
+      $('#pickup-video-actions').hidden = false;
+      const extension = metadata.videoContentType === 'video/mp4' ? 'mp4' : 'webm';
+      const probe = new File([''],`우리의-타임랩스.${extension}`,{type:metadata.videoContentType});
+      if (navigator.canShare?.({files:[probe]})) {
+        // Fetch before the tap: iOS share needs the tap's user activation intact.
+        try {
+          const response = await fetch(metadata.videoUrl,{cache:'no-store'});
+          if (response.ok) {
+            videoFile = new File([await response.blob()],probe.name,{type:metadata.videoContentType});
+            $('#pickup-video-share').hidden = !navigator.canShare({files:[videoFile]});
+          }
+        } catch { /* The download link and inline player remain available. */ }
+      }
+    } else if (status === 'pending') {
+      $('#pickup-video-status').textContent = '영상을 준비하고 있어요. 사진은 먼저 저장할 수 있어요.';
+      if (Date.now() - pollStarted < 180000) pollTimer = setTimeout(refreshVideo,2000);
+      else { $('#pickup-video-status').textContent = '영상 준비가 오래 걸려요. 잠시 후 다시 확인해 주세요.'; $('#pickup-video-retry').hidden = false; }
+    } else if (status === 'unavailable') $('#pickup-video-status').textContent = '이번 촬영의 영상은 제공되지 않아요. 사진을 저장해 주세요.';
+  } catch {
+    $('#pickup-video-section').hidden = false;
+    $('#pickup-video-status').textContent = '영상 정보를 불러오지 못했어요.';
+    $('#pickup-video-retry').hidden = false;
+  }
+}
 async function load() {
   $('#pickup-loading').hidden = false;
   $('#pickup-missing').hidden = true;
@@ -22,6 +61,7 @@ async function load() {
     const file = new File([photoBlob], '우리의-네컷.png', { type: 'image/png' });
     if (navigator.canShare?.({ files: [file] })) $('#pickup-share').hidden = false;
     $('#pickup-content').hidden = false;
+    refreshVideo();
   } catch { $('#pickup-network-error').hidden = false; }
   finally { $('#pickup-loading').hidden = true; }
 }
@@ -37,4 +77,14 @@ $('#pickup-share').addEventListener('click', async () => {
   }
 });
 $('#pickup-retry').addEventListener('click', load);
+$('#pickup-video-retry').addEventListener('click', () => { pollStarted = Date.now(); refreshVideo(); });
+$('#pickup-video-share').addEventListener('click', async () => {
+  const button = $('#pickup-video-share'); button.disabled = true;
+  try {
+    if (!videoFile) throw new Error();
+    await navigator.share({files:[videoFile]});
+  } catch (error) {
+    if (error.name !== 'AbortError') { $('#pickup-error-note').textContent = '공유 메뉴를 열지 못했어요. 영상 다운로드를 이용해 주세요.'; $('#pickup-error-note').hidden = false; }
+  } finally { button.disabled = false; }
+});
 load();

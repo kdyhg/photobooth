@@ -1,4 +1,4 @@
-// Supply { url, pin, blobToken } on stdin. Never prints credentials or photo URLs.
+// Supply { url, pin, blobToken, videoPath? } on stdin. Never prints credentials or photo URLs.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -13,7 +13,7 @@ const input = await new Promise((resolve, reject) => {
   reader.once('line', line => { reader.close(); if (process.stdin.isTTY) process.stdin.setRawMode(false); resolve(line); });
   reader.once('error', reject);
 });
-const { url, pin, blobToken } = JSON.parse(input);
+const { url, pin, blobToken, videoPath } = JSON.parse(input);
 const origin = new URL(url).origin;
 async function json(path, options = {}) {
   const response = await fetch(`${origin}${path}`, { ...options, signal: AbortSignal.timeout(25000) });
@@ -29,9 +29,9 @@ const headers = { Origin: origin, Cookie: cookie, 'Content-Type': 'application/j
 const sessions = await Promise.all(Array.from({ length: 4 }, () => json('/api/session', { headers: { Cookie: cookie } })));
 assert.ok(sessions.every(result => result.data.paired));
 console.log('PASS: HTTPS origin, pairing and session continuity across repeated requests');
-const uploadId = randomUUID(), body = JSON.stringify({ uploadId });
+const uploadId = randomUUID(), body = JSON.stringify({ uploadId, expectVideo: !!videoPath });
 const { data: prepared } = await json('/api/photos/prepare', { method: 'POST', headers, body });
-let imagePath;
+let imagePath, moviePath;
 try {
   const { data: token } = await json('/api/blob-upload', { method: 'POST', headers, body: JSON.stringify({ type: 'blob.generate-client-token', payload: { pathname: prepared.pathname, multipart: false, clientPayload: body } }) });
   const bytes = await readFile(new URL('../public/templates/grid-overlay.png', import.meta.url));
@@ -50,9 +50,26 @@ try {
   const { data: retry } = await json('/api/photos/prepare', { method: 'POST', headers, body });
   assert.equal(retry.existing.url, photo.url);
   console.log('PASS: direct private Blob upload, PNG verification, QR, anonymous pickup and idempotent retry');
+  if (videoPath) {
+    const contentType = videoPath.endsWith('.mp4') ? 'video/mp4' : 'video/webm';
+    const movieBody = JSON.stringify({uploadId,kind:'video',contentType});
+    const {data: preparedVideo} = await json('/api/videos/prepare',{method:'POST',headers,body:movieBody});
+    const {data: movieToken} = await json('/api/blob-upload',{method:'POST',headers,body:JSON.stringify({type:'blob.generate-client-token',payload:{pathname:preparedVideo.pathname,multipart:false,clientPayload:movieBody}})});
+    const movieBytes = await readFile(videoPath);
+    moviePath = (await clientPut(preparedVideo.pathname,movieBytes,{access:'private',token:movieToken.clientToken,contentType})).pathname;
+    await json('/api/videos/complete',{method:'POST',headers,body:movieBody});
+    const {data: withVideo} = await json(`/api/photos/${id}`);
+    assert.equal(withVideo.videoStatus,'ready');
+    const movie = await fetch(`${origin}${withVideo.videoUrl}?download=1`,{signal:AbortSignal.timeout(25000)});
+    assert.equal(movie.status,200); assert.match(movie.headers.get('content-disposition'),/attachment/);
+    assert.deepEqual(Buffer.from(await movie.arrayBuffer()),movieBytes);
+    const partial = await fetch(`${origin}${withVideo.videoUrl}`,{headers:{Range:'bytes=0-31'},signal:AbortSignal.timeout(25000)});
+    assert.equal(partial.status,206); assert.deepEqual(Buffer.from(await partial.arrayBuffer()),movieBytes.subarray(0,32));
+    console.log('PASS: encoded silent video uploads to private Blob, joins the same QR, downloads unchanged and supports byte ranges');
+  }
 } finally {
   if (imagePath && blobToken) {
-    await del([imagePath, imagePath.replace(/\.png$/, '.json')], { token: blobToken });
-    console.log('PASS: synthetic verification image removed from production storage');
+    await del([imagePath, imagePath.replace(/\.png$/, '.json'), ...(moviePath ? [moviePath] : [])], { token: blobToken });
+    console.log('PASS: synthetic verification media removed from production storage');
   }
 }

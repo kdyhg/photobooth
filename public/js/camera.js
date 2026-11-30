@@ -59,10 +59,10 @@ export async function keepAwake() {
     } catch { /* Optional on older iPads. */ }
   }
 }
-export function capture(video, ratio, mirror) {
+export function capture(video, ratio, mirror, width = 1000) {
   if (!isCameraLive(video)) throw new Error('카메라 연결이 끊겼어요. 다시 연결하고 촬영해 주세요.');
   const canvas = document.createElement('canvas');
-  canvas.width = 1000; canvas.height = Math.round(1000 / ratio);
+  canvas.width = width; canvas.height = Math.round(width / ratio);
   const ctx = canvas.getContext('2d');
   const sourceRatio = video.videoWidth / video.videoHeight;
   let sw = video.videoWidth, sh = video.videoHeight;

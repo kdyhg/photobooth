@@ -2,7 +2,7 @@
 <html lang="ko">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#000000">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -20,7 +20,7 @@
     <header class="topbar">
       <div class="header-spacer" aria-hidden="true"></div>
       <nav class="stepper" aria-label="진행 단계"><span data-step="welcome" aria-label="1단계 시작" aria-current="step" class="active">1</span><i aria-hidden="true"></i><span data-step="design" aria-label="2단계 꾸미기">2</span><i aria-hidden="true"></i><span data-step="camera" aria-label="3단계 촬영">3</span><i aria-hidden="true"></i><span data-step="result" aria-label="4단계 받아가기">4</span></nav>
-      <button id="settings-open" class="icon-button" aria-label="운영 설정" title="운영 설정"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 3-1 3-3 1-2 5 2 5 3 1 1 3h6l1-3 3-1 2-5-2-5-3-1-1-3Z"/><circle cx="12" cy="12" r="3"/></svg></button>
+      <button id="settings-open" class="icon-button settings-hotspot" aria-label="운영 설정"></button>
     </header>
     <main id="main">
       <section id="welcome-screen" class="screen welcome-screen" tabindex="0" role="button" aria-label="화면을 눌러 시작">
@@ -42,18 +42,24 @@
           <div class="wizard-actions"><button id="frame-back" class="button secondary">이전</button><span class="substep-label" aria-label="꾸미기 2 / 3">2 / 3</span><button id="frame-next" class="button primary">다음</button></div>
         </div>
         <div class="design-subscreen split-step" data-design-step="3" hidden>
-          <div class="design-left message-controls"><div class="section-heading"><p class="eyebrow">YOUR WORDS</p><h1>이 순간에 한마디.</h1><p>사진 아래에 남기고 싶은 말을 적어 주세요.</p></div><div class="message-field"><label for="message">우리의 한마디 <span id="message-count">0 / 20</span></label><input id="message" type="text" placeholder="오늘도 함께라서 좋아!" autocomplete="off" enterkeyhint="done"><p>비워두면 ‘함께라서 더 좋은 오늘’이 들어가요.</p></div><div class="message-instruction"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 8h10M7 12h10M7 16h6"/></svg><p>오른쪽 인화지 하단에<br>입력한 문구가 그대로 담겨요.</p></div></div>
+          <div class="design-left message-controls"><div class="section-heading"><p class="eyebrow">YOUR WORDS</p><h1>이 순간에 한마디.</h1><p>사진 아래에 남기고 싶은 말을 적어 주세요.</p></div><div class="message-field"><label for="message">우리의 한마디 <span id="message-count">0 / 20</span></label><input id="message" type="text" placeholder="원하는 문구를 입력해 주세요" autocomplete="off" enterkeyhint="done"><p>비워두면 문구 없이 완성돼요.</p></div><div class="message-instruction"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 8h10M7 12h10M7 16h6"/></svg><p>오른쪽 인화지 하단에<br>입력한 문구가 그대로 담겨요.</p></div></div>
           <aside class="preview-panel message-preview-panel"><div class="preview-heading"><span>문구 위치 미리보기</span><span class="paper-badge" id="message-preview-ratio">1:3</span></div><div class="print-stage caption-stage"><div class="paper" data-paper><canvas id="message-preview" aria-label="하단 문구가 반영된 사진 미리보기"></canvas><div class="caption-highlight" aria-hidden="true"></div><div class="caption-callout"><svg viewBox="0 0 20 28" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M10 26V3m-5 5 5-5 5 5"/></svg><span>여기에 문구가 들어가요</span></div></div></div></aside>
           <div class="wizard-actions"><button id="message-back" class="button secondary">이전</button><span class="substep-label" aria-label="꾸미기 3 / 3">3 / 3</span><button id="design-next" class="button primary">촬영하기</button></div>
         </div>
       </section>
       <section id="camera-screen" class="screen camera-screen" hidden>
         <div class="camera-main"><div id="camera-window" class="camera-window"><video id="camera-video" autoplay muted playsinline></video><div id="camera-placeholder" class="camera-placeholder"><span class="spinner" aria-hidden="true"></span><p>카메라를 준비하고 있어요.</p></div><div id="camera-intro" class="camera-intro" hidden><p>촬영이 시작됩니다.</p></div><div id="countdown" class="countdown" aria-live="assertive" aria-label="촬영 카운트다운"></div><span id="capture-label" class="capture-label">준비 중</span></div><div id="camera-error" class="inline-error" role="alert" hidden></div></div>
-        <aside class="capture-sidebar"><p class="eyebrow">FOUR LITTLE MOMENTS</p><h1 id="capture-title">우리의 순간을<br>담고 있어요.</h1><p id="capture-description">다섯을 세면, 찰칵.</p><div id="shot-thumbnails" class="shot-thumbnails" aria-label="촬영한 사진"><div>1</div><div>2</div><div>3</div><div>4</div></div><div class="capture-error-actions"><button id="camera-retry" class="button primary" hidden>다시 촬영하기</button><button id="camera-back" class="button secondary" hidden>꾸미기로 돌아가기</button></div><p class="small-note">화면에 보이는 영역 그대로 찍혀요.</p></aside>
+        <aside class="capture-sidebar"><h1 id="capture-title">우리의 순간을<br>담고 있어요.</h1><p id="capture-description">다섯을 세면, 찰칵.</p><div id="shot-thumbnails" class="shot-thumbnails" aria-label="촬영한 사진"><div>1</div><div>2</div><div>3</div><div>4</div></div><div class="capture-error-actions"><button id="camera-retry" class="button primary" hidden>다시 촬영하기</button><button id="camera-back" class="button secondary" hidden>꾸미기로 돌아가기</button></div><p class="small-note">화면에 보이는 영역 그대로 찍혀요.</p></aside>
       </section>
       <section id="result-screen" class="screen result-screen" hidden>
         <div class="result-print-panel"><div class="result-print-stage"><img id="result-image" alt="완성된 우리 네컷 사진"></div></div>
-        <div class="result-copy"><div class="section-heading"><p class="eyebrow">TAKE THIS MOMENT.</p><h1>우리의 오늘을<br>가져가세요.</h1><p>휴대폰 카메라로 QR코드를 비추고<br>완성된 사진을 저장해 주세요.</p></div><div id="qr-area" class="qr-area"><div class="qr-box"><div id="qr-placeholder" class="qr-placeholder" role="status" aria-label="QR코드 준비 중"><span class="spinner" aria-hidden="true"></span><span>사진 전송 중</span></div><img id="qr-image" alt="내 사진을 받아가는 QR코드" hidden></div><div class="qr-details"><b>스캔하고, 저장하면 끝.</b><p id="expiry-label">사진은 24시간 동안 받을 수 있어요.</p><p class="privacy-note">QR코드를 가진 사람은<br>사진을 볼 수 있어요.</p></div></div><p id="upload-status" class="upload-status" role="status">사진을 준비하고 있어요.</p><button id="upload-retry" class="button secondary upload-retry" hidden>사진 전송 다시 시도</button><div class="result-actions"><a id="local-download" class="button secondary" download="우리의-네컷.png">이 아이패드에 사진 저장</a><button id="next-team" class="button primary">다음 친구들 차례</button></div><p class="small-note">함께 찍은 친구들도 모두 스캔했는지 확인해 주세요.</p></div>
+        <div class="result-copy">
+          <div class="section-heading"><h1 id="result-greeting">잘 나왔나요 ?</h1><p>QR코드</p></div>
+          <div id="qr-area" class="qr-area"><div class="qr-box"><div id="qr-placeholder" class="qr-placeholder" role="status" aria-label="QR코드 준비 중"><span class="spinner" aria-hidden="true"></span><span>사진 전송 중</span></div><img id="qr-image" alt="사진과 영상을 받아가는 QR코드" hidden></div><div class="qr-details"><b>스캔하고, 저장하면 끝.</b><p id="expiry-label">24시간 동안 받을 수 있어요.</p><p class="privacy-note">QR코드를 가진 사람은<br>사진과 영상을 볼 수 있어요.</p></div></div>
+          <p id="upload-status" class="upload-status" role="status">사진을 준비하고 있어요.</p><p id="video-status" class="video-status" role="status"></p>
+          <button id="upload-retry" class="button secondary upload-retry" hidden>사진 전송 다시 시도</button><button id="video-retry" class="button secondary upload-retry" hidden>영상 전송 다시 시도</button>
+          <div class="result-actions"><button id="next-team" class="button primary">다음 친구들 차례</button></div>
+        </div>
       </section>
     </main>
   </div>
