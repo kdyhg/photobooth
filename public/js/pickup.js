@@ -13,8 +13,10 @@ async function refreshVideo() {
     metadata = await response.json();
     const status = metadata.videoStatus || 'none';
     $('#pickup-video-section').hidden = status === 'none';
+    $('#pickup-video-status').hidden = false;
     if (status === 'ready') {
-      $('#pickup-video-status').textContent = '네 칸에서 각 촬영 전 5초가 함께 재생돼요. 소리는 없어요.';
+      $('#pickup-video-status').textContent = '';
+      $('#pickup-video-status').hidden = true;
       $('#pickup-video').src = metadata.videoUrl; $('#pickup-video').hidden = false;
       $('#pickup-video-download').href = `${metadata.videoUrl}?download=1`;
       $('#pickup-video-actions').hidden = false;
