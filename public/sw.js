@@ -1,5 +1,5 @@
-const CACHE = 'four-shots-shell-v5';
-const SHELL = ['/', '/index.html', '/styles.css', '/js/app.js', '/js/camera.js', '/js/compositor.js', '/js/storage.js', '/js/hero3d.js', '/js/timelapse.js', '/js/viewport.js', '/js/vendor/three.js', '/js/blob-upload.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
+const CACHE = 'four-shots-shell-v6';
+const SHELL = ['/', '/index.html', '/styles.css', '/js/app.js', '/js/camera.js', '/js/compositor.js', '/js/storage.js', '/js/hero3d.js', '/js/timelapse.js', '/js/processing.js', '/js/viewport.js', '/js/vendor/three.js', '/js/blob-upload.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(async cache => {
     await cache.addAll([...SHELL, '/fonts/noto-serif-kr.css', '/fonts/manifest.json']);

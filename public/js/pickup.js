@@ -14,7 +14,7 @@ async function refreshVideo() {
     const status = metadata.videoStatus || 'none';
     $('#pickup-video-section').hidden = status === 'none';
     if (status === 'ready') {
-      $('#pickup-video-status').textContent = '촬영 순간을 4배속으로 담았어요. 소리는 없어요.';
+      $('#pickup-video-status').textContent = '네 칸에서 각 촬영 전 5초가 함께 재생돼요. 소리는 없어요.';
       $('#pickup-video').src = metadata.videoUrl; $('#pickup-video').hidden = false;
       $('#pickup-video-download').href = `${metadata.videoUrl}?download=1`;
       $('#pickup-video-actions').hidden = false;

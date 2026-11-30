@@ -18,7 +18,8 @@ async function syntheticCamera(page, { denied = false } = {}) {
       const canvas = document.createElement('canvas'); canvas.width = 1280; canvas.height = 720;
       const ctx = canvas.getContext('2d'); let frame = 0;
       function paint() {
-        ctx.fillStyle = '#788292'; ctx.fillRect(0,0,1280,720); ctx.fillStyle = '#cbd3df'; ctx.fillRect(160,80,960,560);
+        const shot = Number(document.querySelector('#countdown')?.dataset.shot || 0);
+        ctx.fillStyle = '#788292'; ctx.fillRect(0,0,1280,720); ctx.fillStyle = ['#cbd3df','#a43e45','#3b6cb8','#4d986a','#cf9d45'][shot]; ctx.fillRect(160,80,960,560);
         ctx.fillStyle = '#273242'; ctx.font = '70px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('TEST CAMERA',640,330);
         ctx.font = '30px sans-serif'; ctx.fillText(`FRAME ${frame++}`,640,405);
       }
@@ -160,7 +161,8 @@ test('three wizard pages fit iPad landscapes, preserve back navigation and suppo
   expect(errors).toEqual([]);
 });
 
-test('ready preview gets a 2-second intro and four fixed 5-second shots, then stable QR pickup',async ({page,context,browserName},info) => {
+test('four fixed countdowns produce a framed four-pane movie and reveal QR only after progress completes',async ({page,context},info) => {
+  test.setTimeout(90000);
   const errors = errorsOn(page); await syntheticCamera(page); await pair(page); await design(page);
   await page.locator('#message').fill('우리의 멋진 하루');
   await page.evaluate(() => {
@@ -175,6 +177,9 @@ test('ready preview gets a 2-second intro and four fixed 5-second shots, then st
   let releaseUpload;
   const gate = new Promise(resolve => { releaseUpload = resolve; });
   await page.route('**/api/photos',async route => { await gate; await route.continue(); });
+  let releaseVideo;
+  const movieGate = new Promise(resolve => { releaseVideo = resolve; });
+  await page.route('**/api/videos',async route => { await movieGate; await route.continue(); });
   const clickAt = Date.now(); await page.locator('#design-next').click();
   await expect(page.locator('#camera-intro')).toBeVisible();
   await expect(page.locator('#hero-stage')).toHaveAttribute('data-render-state',/paused|unavailable/);
@@ -185,7 +190,19 @@ test('ready preview gets a 2-second intro and four fixed 5-second shots, then st
   await expect(page.locator('#countdown')).toHaveText('5');
   await expect(page.locator('#camera-intro')).toBeHidden();
   await page.screenshot({path:info.outputPath('06-camera-countdown.png')});
-  await expect(page.locator('#result-screen')).toBeVisible({timeout:28000});
+  await expect(page.locator('#processing-screen')).toBeVisible({timeout:28000});
+  await expect(page.locator('#result-screen')).toBeHidden(); await expect(page.locator('#qr-image')).toBeHidden();
+  await expect(page.locator('#processing-progress')).toBeVisible();
+  expect(Number(await page.locator('#processing-progress').getAttribute('aria-valuenow'))).toBeLessThan(100);
+  const selected = await page.evaluate(async () => {
+    const {MESSAGE_SETS} = await import('/js/processing.js');
+    return MESSAGE_SETS[Number(document.querySelector('#processing-screen').dataset.messageSet)];
+  });
+  expect(selected).toContain(await page.locator('#processing-caption').textContent());
+  const firstCaption = await page.locator('#processing-caption').textContent();
+  await expect(page.locator('#processing-caption')).not.toHaveText(firstCaption,{timeout:4000});
+  expect(selected).toContain(await page.locator('#processing-caption').textContent());
+  await noOverflow(page); await page.screenshot({path:info.outputPath('07-processing.png')});
   await expect(page.locator('#hero-stage')).toHaveAttribute('data-render-state',/paused|unavailable/);
   const timings = await page.evaluate(() => ({events:window.__timing,intro:Number(document.querySelector('#camera-intro').dataset.startedAt)}));
   const firstFive = timings.events.find(event => event.text === '5' && event.shot === '1');
@@ -197,12 +214,17 @@ test('ready preview gets a 2-second intro and four fixed 5-second shots, then st
   }
   expect(await page.locator('#flash').evaluate(el => getComputedStyle(el).animationDuration)).toBe('0.15s');
   expect(await page.locator('#result-image').evaluate(img => [img.naturalWidth,img.naturalHeight])).toEqual([600,1800]);
-  await expect(page.locator('#qr-placeholder')).toBeVisible();
-  const before = {qr:await page.locator('.qr-box').boundingBox(),next:await page.locator('#next-team').boundingBox()};
   const response = page.waitForResponse(res => res.url().endsWith('/api/photos') && res.status() === 201);
   releaseUpload(); const data = await (await response).json();
+  if (await canRecord(page)) {
+    await expect(page.locator('#processing-screen')).toBeVisible();
+    await expect(page.locator('#result-screen')).toBeHidden();
+    expect(Number(await page.locator('#processing-progress').getAttribute('aria-valuenow'))).toBeLessThan(100);
+  }
+  releaseVideo();
+  await expect(page.locator('#result-screen')).toBeVisible({timeout:15000});
+  await expect(page.locator('#processing-percent')).toHaveText('100%');
   await expect(page.locator('#qr-image')).toBeVisible(); await expect(page.locator('#qr-placeholder')).toBeHidden();
-  expect(await page.locator('.qr-box').boundingBox()).toEqual(before.qr); expect(await page.locator('#next-team').boundingBox()).toEqual(before.next);
   await noOverflow(page); await page.screenshot({path:info.outputPath('07-result-qr.png')});
   const phone = await context.newPage(); await phone.setViewportSize({width:390,height:844}); await phone.goto(data.url);
   await expect(phone.locator('#pickup-content')).toBeVisible();
@@ -211,7 +233,6 @@ test('ready preview gets a 2-second intro and four fixed 5-second shots, then st
   await expect(page.locator('#local-download')).toHaveCount(0);
   await expect(page.locator('#result-greeting')).toHaveText('행복한 하루 되세요 !',{timeout:7000});
   if (await canRecord(page)) {
-    await expect(page.locator('#video-status')).toHaveText('사진과 무음 영상이 준비됐어요.',{timeout:15000});
     await expect(phone.locator('#pickup-video')).toBeVisible({timeout:10000});
     const clip = phone.locator('#pickup-video');
     await clip.evaluate(video => new Promise((resolve,reject) => {
@@ -229,18 +250,30 @@ test('ready preview gets a 2-second intro and four fixed 5-second shots, then st
       }
       return video.duration;
     });
-    expect(duration).toBeGreaterThan(4); expect(duration).toBeLessThan(7);
+    expect(duration).toBeGreaterThanOrEqual(5); expect(duration).toBeLessThan(7);
+    const content = await clip.evaluate(async video => {
+      await video.play(); video.pause(); video.currentTime = 1;
+      await new Promise(resolve => video.addEventListener('seeked',resolve,{once:true}));
+      const canvas = document.createElement('canvas'); canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+      const ctx = canvas.getContext('2d'); ctx.drawImage(video,0,0);
+      const {geometry} = await import('/js/compositor.js'), g = geometry('strip'), scale = canvas.width/g.width;
+      return {size:[canvas.width,canvas.height],colors:Array.from({length:4},(_,i) => Array.from(ctx.getImageData(Math.round((g.margin+g.photoWidth*.2)*scale),Math.round((g.margin+i*(g.photoHeight+g.gap)+g.photoHeight*.15)*scale),1,1).data).slice(0,3))};
+    });
+    expect(content.size).toEqual([480,1440]);
+    const colors = [[164,62,69],[59,108,184],[77,152,106],[207,157,69]];
+    content.colors.forEach((rgb,index) => rgb.forEach((value,channel) => expect(Math.abs(value-colors[index][channel])).toBeLessThan(18)));
     expect(await page.evaluate(() => window.__recordingAudioTracks)).toEqual([0]);
     expect(await clip.evaluate(video => video.muted)).toBe(true);
     const [movie] = await Promise.all([phone.waitForEvent('download'),phone.locator('#pickup-video-download').click()]);
     expect(movie.suggestedFilename()).toMatch(/\.(mp4|webm)$/);
     await movie.saveAs(info.outputPath(movie.suggestedFilename()));
-  } else await expect(page.locator('#video-status')).toHaveText('이 브라우저에서는 사진만 제공돼요.');
+  } else await expect(phone.locator('#pickup-video-section')).toBeHidden();
   await phone.close(); await page.locator('#next-team').click(); await expect(page.locator('#welcome-screen')).toBeVisible();
   expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0); expect(errors).toEqual([]);
 });
 
-test('custom logo and frame survive grid capture, upload retry and the next team reuses the camera',async ({page,browserName},info) => {
+test('grid capture keeps its frame and recovers photo and movie upload before revealing results',async ({page},info) => {
+  test.setTimeout(90000);
   await syntheticCamera(page); await pair(page);
   await openSettings(page); await page.getByRole('tab',{name:'학교와 로고'}).click();
   await page.locator('#setting-logo').setInputFiles(path.resolve('public/icons/icon-192.png')); await expect(page.locator('#logo-preview')).toBeVisible();
@@ -249,16 +282,42 @@ test('custom logo and frame survive grid capture, upload retry and the next team
   await page.getByRole('button',{name:'설정 저장',exact:true}).click();
   await design(page,'grid','grid-overlay'); await page.locator('#message').fill('우리 반의 한 장');
   await page.route('**/api/photos',route => route.abort('failed'),{times:1});
+  await page.route('**/api/videos',route => route.abort('failed'),{times:1});
   await page.locator('#design-next').click(); await expect(page.locator('#upload-retry')).toBeVisible({timeout:30000});
   expect(await page.locator('#result-image').evaluate(img => [img.naturalWidth,img.naturalHeight])).toEqual([1200,1800]);
-  await page.locator('#upload-retry').click(); await expect(page.locator('#qr-image')).toBeVisible();
-  await expect(page.locator('#next-team')).toBeEnabled({timeout:15000});
-  if (await canRecord(page)) await expect(page.locator('#video-status')).toHaveText('사진과 무음 영상이 준비됐어요.');
+  await expect(page.locator('#result-screen')).toBeHidden();
+  await page.locator('#upload-retry').click();
+  if (await canRecord(page)) {
+    await expect(page.locator('#video-retry')).toBeVisible({timeout:15000});
+    await expect(page.locator('#qr-image')).toBeHidden();
+    await page.locator('#video-retry').click();
+  }
+  await expect(page.locator('#result-screen')).toBeVisible({timeout:15000});
+  await expect(page.locator('#qr-image')).toBeVisible();
   await page.screenshot({path:info.outputPath('08-grid-result.png')});
   await page.locator('#next-team').click(); await expect(page.locator('#welcome-screen')).toBeVisible();
   await design(page); await expect(page.locator('#message')).toHaveValue('');
   await page.locator('#design-next').click(); await expect(page.locator('#camera-intro')).toBeVisible();
   expect(await page.evaluate(() => window.__cameraCalls)).toBe(1); expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0);
+});
+
+test('both frame guides stay inside the kiosk and always return to unsaved settings',async ({page},info) => {
+  await pair(page); await openSettings(page);
+  await page.getByRole('tab',{name:'학교와 로고'}).click(); await page.locator('#setting-school').fill('아직 저장하지 않은 이름');
+  await page.getByRole('tab',{name:'우리 반 프레임',exact:true}).click();
+  for (const [index,layout] of ['strip','grid'].entries()) {
+    await page.locator(`[data-guide-layout="${layout}"]`).click();
+    await expect(page.locator('#frame-guide-dialog')).toBeVisible();
+    expect(new URL(page.url()).pathname).toBe('/');
+    await expect.poll(() => page.locator('#frame-guide-image').evaluate(image => image.naturalWidth)).toBe(layout === 'strip' ? 600 : 1200);
+    await page.setViewportSize({width:932,height:600});
+    await expect(page.locator('#frame-guide-back')).toBeInViewport({ratio:1});
+    await page.screenshot({path:info.outputPath(`guide-${layout}.png`)});
+    await page.locator(index === 0 ? '#frame-guide-back' : '#frame-guide-close').click();
+    await expect(page.locator('#frame-guide-dialog')).toBeHidden(); await expect(page.locator('#settings-dialog')).toBeVisible();
+  }
+  await page.getByRole('tab',{name:'학교와 로고'}).click(); await expect(page.locator('#setting-school')).toHaveValue('아직 저장하지 않은 이름');
+  await page.locator('#settings-close').click(); await expect(page.locator('#welcome-screen')).toBeVisible();
 });
 
 test('invisible settings needs five consecutive taps and blank fields never print filler text',async ({page}) => {

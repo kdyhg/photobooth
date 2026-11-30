@@ -3,6 +3,7 @@ import { warmCamera, startCamera, detachCamera, isCameraLive, keepAwake, capture
 import { THEMES, geometry, compose, toBlob, loadImage, characterCount, truncate } from './compositor.js';
 import { createHero } from './hero3d.js';
 import { startTimelapse } from './timelapse.js';
+import { createProcessing } from './processing.js';
 import './viewport.js';
 
 const $ = selector => document.querySelector(selector);
@@ -13,6 +14,8 @@ let session = { paired: false, ttlHours: 24, publicUrl: null };
 let screen = 'welcome', designStep = 1, capturing = false, run = 0, previewVersion = 0;
 let resultBlob, resultObjectUrl, uploadId, uploaded = false, uploading = false, toastTimer, audioContext, hero;
 let timelapse, videoBlob, videoExpected = false, videoProcessing = false, videoUploading = false, videoUploaded = false, videoFailed = false;
+let videoSkipped = false, revealing = false, photoError = '', videoError = '';
+const processing = createProcessing();
 let greetingTimer, greetingFade;
 const greetings = ['잘 나왔나요 ?', '행복한 하루 되세요 !', '웃는 게 좋아요.'];
 function animateGreeting(active) {
@@ -36,13 +39,14 @@ function showScreen(next) {
   if (next !== 'camera') detachCamera(video);
   screen = next; document.body.dataset.screen = next;
   animateGreeting(next === 'result');
+  if (next !== 'processing') processing.stop();
   document.querySelectorAll('main > .screen').forEach(section => { section.hidden = section.id !== `${next}-screen`; });
   document.querySelectorAll('[data-step]').forEach(item => {
-    const active = item.dataset.step === next; item.classList.toggle('active', active);
+    const active = item.dataset.step === (next === 'processing' ? 'result' : next); item.classList.toggle('active', active);
     if (active) item.setAttribute('aria-current', 'step'); else item.removeAttribute('aria-current');
   });
   hero?.setActive(next === 'welcome' && !$('#settings-dialog').open);
-  $('#settings-open').disabled = capturing;
+  $('#settings-open').disabled = capturing || next === 'processing';
 }
 function config(shots = []) {
   return { layout: state.layout, themeId: state.themeId, message: state.message, school: settings.school, logo: settings.logo, customFrame: settings.customFrames.find(frame => frame.id === state.customId), shots };
@@ -158,6 +162,8 @@ async function beginCapture() {
   if (capturing) return;
   timelapse?.cancel(); timelapse = null;
   videoBlob = null; videoExpected = videoProcessing = videoUploading = videoUploaded = videoFailed = false;
+  videoSkipped = revealing = false; photoError = videoError = '';
+  $('#processing-error').hidden = true; $('#processing-back').hidden = true;
   capturing = true; $('#settings-open').disabled = true; $('#message').blur(); state.shots = [];
   try {
     if (screen === 'design') {
@@ -183,6 +189,7 @@ async function beginCapture() {
     timelapse = startTimelapse(video, geometry(state.layout).ratio, settings.mirror);
     videoExpected = !!timelapse;
     for (let i = 0; i < 4; i++) {
+      timelapse?.beginShot(i);
       $('#capture-label').textContent = `${i+1} / 4`;
       $('#countdown').dataset.shot = String(i+1);
       for (let n = 5; n > 0; n--) {
@@ -190,31 +197,37 @@ async function beginCapture() {
       }
       ensureRun(id); $('#countdown').textContent = '';
       const shot = capture(video, geometry(state.layout).ratio, settings.mirror); state.shots.push(shot);
+      timelapse?.endShot();
       const image = document.createElement('img'); image.alt = `${i+1}번째 촬영 사진`; image.src = shot.toDataURL('image/jpeg',.55);
       $('#shot-thumbnails').children[i].replaceChildren(image); $('#shot-thumbnails').dataset.filled = String(i+1);
       $('#flash').classList.remove('active'); void $('#flash').offsetWidth; $('#flash').classList.add('active');
       await delay(150);
     }
-    ensureRun(id); $('#capture-title').textContent = '사진을 완성하고 있어요.';
+    ensureRun(id);
     uploadId = crypto.randomUUID(); const movieId = uploadId;
+    const finalConfig = config(state.shots);
+    capturing = false; showScreen('processing'); processing.start(videoExpected);
+    const processingRun = run;
     if (timelapse) {
       videoProcessing = true;
-      timelapse.finish().then(blob => {
+      timelapse.finish(finalConfig, fraction => { if (uploadId === movieId) processing.update('encoding',fraction); }).then(blob => {
         if (uploadId !== movieId) return;
-        videoBlob = blob; videoProcessing = false; updateVideoStatus(); uploadMovie();
+        videoBlob = blob; videoProcessing = false; processing.update('encoding',1); uploadMovie();
       }).catch(() => {
         if (uploadId !== movieId) return;
-        videoProcessing = false; videoFailed = true; updateVideoStatus(); uploadMovie();
+        videoProcessing = false; videoFailed = true; videoError = '영상을 만들지 못했어요. 사진은 받아갈 수 있어요.'; renderProcessingError();
       });
     }
-    const canvas = await compose(config(state.shots),document.createElement('canvas'));
-    const blob = await toBlob(canvas); ensureRun(id);
+    const canvas = await compose(finalConfig,document.createElement('canvas'));
+    const blob = await toBlob(canvas);
+    if (processingRun !== run || screen !== 'processing') return;
+    processing.update('composition',1);
     resultBlob = blob; uploaded = false;
     if (resultObjectUrl) URL.revokeObjectURL(resultObjectUrl);
     resultObjectUrl = URL.createObjectURL(blob); $('#result-image').src = resultObjectUrl;
     $('#qr-image').hidden = true; $('#qr-placeholder').hidden = false;
-    $('#upload-retry').hidden = true; $('#upload-status').textContent = '사진을 전송하고 있어요.';
-    capturing = false; state.shots = []; showScreen('result'); updateVideoStatus(); await uploadResult();
+    $('#upload-retry').hidden = true;
+    state.shots = []; await uploadResult();
   } catch (error) {
     timelapse?.cancel(); timelapse = null; videoProcessing = false;
     state.shots = []; $('#countdown').textContent = ''; $('#camera-intro').hidden = true; $('#camera-window').classList.remove('is-intro');
@@ -222,84 +235,109 @@ async function beginCapture() {
       $('#camera-placeholder').hidden = true; $('#camera-error').textContent = error.message; $('#camera-error').hidden = false;
       $('#capture-title').textContent = '다시 준비해 볼까요?'; $('#capture-description').textContent = '설정과 카메라 권한을 확인해 주세요.';
       $('#camera-retry').hidden = false; $('#camera-back').hidden = false;
+    } else if (screen === 'processing') {
+      uploadId = null; photoError = error.message; renderProcessingError();
+      $('#upload-retry').hidden = true; $('#photo-only').hidden = true; $('#processing-back').hidden = false;
     } else toast(error.message);
-  } finally { capturing = false; $('#settings-open').disabled = false; $('#scene-transition').classList.remove('active'); }
+  } finally { capturing = false; $('#settings-open').disabled = screen === 'processing'; $('#scene-transition').classList.remove('active'); }
 }
 $('#design-next').addEventListener('click',beginCapture);
 $('#camera-retry').addEventListener('click',beginCapture);
 $('#camera-back').addEventListener('click', () => { if (!capturing) enterDesign(3); });
 
 async function uploadResult() {
-  if (uploading || !resultBlob || screen !== 'result') return;
-  uploading = true; $('#upload-status').classList.remove('error'); $('#upload-status').textContent = '사진을 전송하고 있어요. 잠시만 기다려 주세요.'; $('#upload-retry').hidden = true;
+  if (uploading || !resultBlob || screen !== 'processing') return;
+  uploading = true; photoError = ''; renderProcessingError();
   const controller = new AbortController(), timeout = setTimeout(() => controller.abort(),30000), expectedUploadId = uploadId;
   try {
     let result;
     if (session.uploadMode === 'blob') {
-      const { uploadPhoto } = await import('./blob-upload.js'); result = await uploadPhoto(resultBlob,expectedUploadId,controller.signal,videoExpected);
+      const { uploadPhoto } = await import('./blob-upload.js');
+      result = await uploadPhoto(resultBlob,expectedUploadId,controller.signal,videoExpected, fraction => { if (uploadId === expectedUploadId) processing.update('photo',fraction); });
     } else {
       const response = await fetch('/api/photos',{method:'POST',headers:{'Content-Type':'image/png','X-Upload-Id':expectedUploadId,'X-Expect-Video':videoExpected ? '1' : '0'},body:resultBlob,signal:controller.signal});
       result = await response.json();
       if (!response.ok) { if (response.status === 401) session.paired = false; throw new Error(result.error || '사진을 전송하지 못했어요.'); }
     }
-    if (screen !== 'result' || expectedUploadId !== uploadId) return;
-    // Decode inside the fixed cell before replacing its loading placeholder.
+    if (screen !== 'processing' || expectedUploadId !== uploadId) return;
+    // Prepare the final QR offscreen; reveal it only after both files are ready.
     $('#qr-image').src = result.qr; await $('#qr-image').decode();
-    if (screen !== 'result' || expectedUploadId !== uploadId) return;
+    if (screen !== 'processing' || expectedUploadId !== uploadId) return;
     $('#qr-image').hidden = false; $('#qr-placeholder').hidden = true; uploaded = true;
     $('#expiry-label').textContent = `${new Date(result.expiresAt).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}까지 저장 가능`;
-    $('#upload-status').textContent = '';
-    uploadMovie();
+    processing.update('photo',1); uploadMovie(); revealResultWhenReady();
   } catch (error) {
-    if (screen !== 'result' || expectedUploadId !== uploadId) return;
-    $('#upload-status').classList.add('error');
-    $('#upload-status').textContent = error.name === 'AbortError' ? '전송이 오래 걸려요. 사진을 유지하고 있으니 다시 시도해 주세요.' : `${error.message} 사진은 이 화면에 유지돼요.`;
-    $('#upload-retry').hidden = false;
-  } finally { clearTimeout(timeout); uploading = false; }
+    if (screen !== 'processing' || expectedUploadId !== uploadId) return;
+    photoError = error.name === 'AbortError' ? '전송이 오래 걸려요. 사진을 유지하고 있으니 다시 시도해 주세요.' : `${error.message} 사진은 유지돼요.`;
+  } finally {
+    clearTimeout(timeout);
+    if (expectedUploadId === uploadId) { uploading = false; renderProcessingError(); }
+  }
 }
 $('#upload-retry').addEventListener('click',uploadResult);
-function updateVideoStatus() {
-  $('#next-team').disabled = videoProcessing || videoUploading;
-  $('#video-retry').hidden = true;
-  $('#video-status').textContent = !videoExpected ? '이 브라우저에서는 사진만 제공돼요.' : videoProcessing ? '무음 4배속 영상을 만들고 있어요.' : videoUploaded ? '사진과 무음 영상이 준비됐어요.' : videoFailed ? '영상은 만들지 못했어요. 사진은 받을 수 있어요.' : '무음 영상을 전송하고 있어요.';
+function renderProcessingError() {
+  if (screen !== 'processing') return;
+  $('#processing-error').hidden = !photoError && !videoError;
+  $('#processing-error-message').textContent = photoError || videoError;
+  $('#upload-retry').hidden = !photoError || uploading;
+  $('#video-retry').hidden = !!photoError || !videoError || !videoBlob || videoUploading;
+  $('#photo-only').hidden = !!photoError || !videoError || !uploaded || videoUploading;
+}
+async function revealResultWhenReady() {
+  if (screen !== 'processing' || revealing || !uploaded || (videoExpected && !videoUploaded && !videoSkipped)) return;
+  revealing = true; const expectedId = uploadId;
+  $('#processing-error').hidden = true; processing.complete();
+  await delay(400);
+  if (uploadId === expectedId && screen === 'processing') showScreen('result');
 }
 async function uploadMovie() {
-  if (!uploaded || !videoExpected || videoProcessing || videoUploading || videoUploaded || screen !== 'result') return;
+  if (!uploaded || !videoExpected || !videoBlob || videoProcessing || videoUploading || videoUploaded || videoSkipped || screen !== 'processing') return;
   const expectedId = uploadId, controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(),60000);
-  videoUploading = true; updateVideoStatus();
+  videoUploading = true; videoError = ''; renderProcessingError();
   try {
-    if (videoFailed) {
-      const response = await fetch('/api/videos/unavailable',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uploadId:expectedId}),signal:controller.signal});
-      if (!response.ok) throw new Error('영상 상태를 전송하지 못했어요.');
-    } else if (session.uploadMode === 'blob') {
-      const { uploadVideo } = await import('./blob-upload.js'); await uploadVideo(videoBlob,expectedId,controller.signal);
+    if (session.uploadMode === 'blob') {
+      const { uploadVideo } = await import('./blob-upload.js');
+      await uploadVideo(videoBlob,expectedId,controller.signal, fraction => { if (uploadId === expectedId) processing.update('video',fraction); });
     } else {
       const response = await fetch('/api/videos',{method:'POST',headers:{'Content-Type':videoBlob.type,'X-Upload-Id':expectedId},body:videoBlob,signal:controller.signal});
       if (!response.ok) throw new Error('영상을 전송하지 못했어요.');
     }
     if (uploadId !== expectedId) return;
-    videoUploaded = !videoFailed;
+    videoUploaded = true; processing.update('video',1); revealResultWhenReady();
   } catch {
     if (uploadId !== expectedId) return;
-    $('#video-status').textContent = '영상 전송이 끊겼어요. 다시 시도해 주세요.';
-    $('#video-retry').hidden = false;
+    videoError = '영상 전송이 끊겼어요. 다시 시도해 주세요.';
   } finally {
     clearTimeout(timeout);
     if (uploadId === expectedId) {
-      videoUploading = false; $('#next-team').disabled = videoProcessing;
-      if ($('#video-retry').hidden) updateVideoStatus();
+      videoUploading = false; renderProcessingError();
     }
   }
 }
 $('#video-retry').addEventListener('click',uploadMovie);
+$('#photo-only').addEventListener('click', async () => {
+  const expectedId = uploadId;
+  $('#photo-only').disabled = true;
+  try {
+    const response = await fetch('/api/videos/unavailable',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uploadId:expectedId}),signal:AbortSignal.timeout(15000)});
+    if (!response.ok) throw new Error();
+    if (expectedId !== uploadId) return;
+    videoSkipped = true; videoError = ''; revealResultWhenReady();
+  } catch { videoError = '전송 상태를 확인하지 못했어요. 다시 눌러 주세요.'; renderProcessingError(); }
+  finally { $('#photo-only').disabled = false; }
+});
+$('#processing-back').addEventListener('click', () => {
+  timelapse?.cancel(); timelapse = null; uploadId = null; resultBlob = null;
+  videoProcessing = false; enterDesign(3);
+});
 $('#next-team').addEventListener('click', () => {
-  if ((!uploaded || (videoExpected && !videoFailed && !videoUploaded)) && !window.confirm('아직 전송되지 않은 사진이나 영상이 있어요. 다음 팀으로 넘어가면 다시 전송할 수 없어요. 계속할까요?')) return;
   resetSession();
 });
 function resetSession() {
   timelapse?.cancel(); timelapse = null;
   videoBlob = null; videoExpected = videoProcessing = videoUploading = videoUploaded = videoFailed = false;
+  videoSkipped = revealing = false; photoError = videoError = ''; uploading = false;
   run++; state = freshState(); designStep = 1; previewVersion++;
   resultBlob = null; uploadId = null; uploaded = false;
   if (resultObjectUrl) URL.revokeObjectURL(resultObjectUrl); resultObjectUrl = null;
@@ -312,7 +350,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && screen === 'camera') keepAwake();
 });
 window.addEventListener('offline', () => toast('인터넷 연결이 끊겼어요. 촬영 결과는 유지돼요.'));
-window.addEventListener('beforeunload', event => { if (capturing || (resultBlob && (!uploaded || videoProcessing || videoUploading || (videoExpected && !videoFailed && !videoUploaded)))) { event.preventDefault(); event.returnValue = ''; } });
+window.addEventListener('beforeunload', event => { if (capturing || screen === 'processing') { event.preventDefault(); event.returnValue = ''; } });
 
 function settingsTab(tab) {
   document.querySelectorAll('[data-settings-tab]').forEach(button => button.setAttribute('aria-selected',String(button.dataset.settingsTab === tab)));
@@ -344,7 +382,7 @@ function renderDraftAssets() {
   }
 }
 function openSettings() {
-  if (capturing) return;
+  if (capturing || screen === 'processing') return;
   draft = structuredClone(settings);
   $('#setting-school').value = draft.school;
   $('#setting-mirror').value = String(draft.mirror);
@@ -367,6 +405,13 @@ document.addEventListener('click', event => {
   if (!event.target.closest('#settings-open')) settingsTaps = 0;
 });
 $('#settings-close').addEventListener('click', () => $('#settings-dialog').close());
+document.querySelectorAll('[data-guide-layout]').forEach(button => button.addEventListener('click', () => {
+  const layout = button.dataset.guideLayout;
+  $('#frame-guide-title').textContent = layout === 'strip' ? '세로 프레임 · 600×1800' : '모아 프레임 · 1200×1800';
+  $('#frame-guide-image').src = `/templates/${layout}-frame.svg`;
+  $('#frame-guide-dialog').showModal();
+}));
+for (const id of ['frame-guide-close','frame-guide-back']) $(`#${id}`).addEventListener('click', () => $('#frame-guide-dialog').close());
 $('#pair-button').addEventListener('click', async () => {
   $('#pair-button').disabled = true; $('#pair-error').hidden = true;
   try {
