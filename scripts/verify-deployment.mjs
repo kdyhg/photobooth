@@ -7,8 +7,10 @@ import { del } from '@vercel/blob';
 import { createInterface } from 'node:readline';
 
 const input = await new Promise((resolve, reject) => {
-  const reader = createInterface({ input: process.stdin });
-  reader.once('line', line => { reader.close(); resolve(line); });
+  // Raw terminal input disables credential echo when driven interactively.
+  if (process.stdin.isTTY) process.stdin.setRawMode(true);
+  const reader = createInterface({ input: process.stdin, terminal: false });
+  reader.once('line', line => { reader.close(); if (process.stdin.isTTY) process.stdin.setRawMode(false); resolve(line); });
   reader.once('error', reject);
 });
 const { url, pin, blobToken } = JSON.parse(input);
