@@ -1,139 +1,244 @@
 import { test, expect } from '@playwright/test';
 import path from 'node:path';
 
-async function syntheticCamera(page) {
-  await page.addInitScript(() => {
-    if (!navigator.mediaDevices) Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: {} });
-    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { configurable: true, value: async () => {
+async function syntheticCamera(page, { denied = false } = {}) {
+  await page.addInitScript(({ denied }) => {
+    window.__cameraCalls = 0; window.__stoppedTracks = 0; window.__denyCamera = denied;
+    if (!navigator.mediaDevices) Object.defineProperty(navigator,'mediaDevices',{configurable:true,value:{}});
+    Object.defineProperty(navigator.mediaDevices,'getUserMedia',{configurable:true,value:async constraints => {
+      window.__cameraCalls++; window.__cameraConstraints = constraints;
+      if (window.__denyCamera) throw new DOMException('Test permission denied','NotAllowedError');
       const canvas = document.createElement('canvas'); canvas.width = 1280; canvas.height = 720;
       const ctx = canvas.getContext('2d'); let frame = 0;
       function paint() {
-        ctx.fillStyle = '#8d9585'; ctx.fillRect(0, 0, 1280, 720);
-        ctx.fillStyle = '#cbd0c2'; ctx.fillRect(160, 80, 960, 560);
-        ctx.fillStyle = '#434b40'; ctx.font = '80px sans-serif'; ctx.textAlign = 'center';
-        ctx.fillText('TEST CAMERA', 640, 330); ctx.font = '36px sans-serif'; ctx.fillText(`FRAME ${frame++}`, 640, 410);
-        ctx.fillStyle = '#e9e9e0'; ctx.fillRect(30 + frame % 100, 20, 60, 30);
+        ctx.fillStyle = '#788292'; ctx.fillRect(0,0,1280,720); ctx.fillStyle = '#cbd3df'; ctx.fillRect(160,80,960,560);
+        ctx.fillStyle = '#273242'; ctx.font = '70px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('TEST CAMERA',640,330);
+        ctx.font = '30px sans-serif'; ctx.fillText(`FRAME ${frame++}`,640,405);
       }
-      paint(); setInterval(paint, 70);
-      if (typeof canvas.captureStream === 'function') return canvas.captureStream(15);
-      // Windows' Playwright WebKit has no WebRTC / MediaStream implementation.
-      // Keep the rest of the app real, adapting only its video frame source.
-      const track = { readyState: 'live', stop() { this.readyState = 'ended'; } };
-      const stream = { getTracks: () => [track], getVideoTracks: () => [track] };
-      Object.defineProperty(HTMLVideoElement.prototype, 'srcObject', { configurable: true, get() { return this._testStream; }, set(value) { this._testStream = value; } });
-      Object.defineProperty(HTMLVideoElement.prototype, 'videoWidth', { configurable: true, get() { return this._testStream ? 1280 : 0; } });
-      Object.defineProperty(HTMLVideoElement.prototype, 'videoHeight', { configurable: true, get() { return this._testStream ? 720 : 0; } });
-      Object.defineProperty(HTMLVideoElement.prototype, 'paused', { configurable: true, get() { return false; } });
+      paint(); setInterval(paint,100);
+      if (typeof canvas.captureStream === 'function') {
+        const stream = canvas.captureStream(10), track = stream.getVideoTracks()[0], stop = track.stop.bind(track);
+        track.stop = () => { window.__stoppedTracks++; stop(); };
+        window.__disconnectCamera = stop;
+        return stream;
+      }
+      // Windows Playwright WebKit has no WebRTC. Replace only the frame source.
+      const track = { readyState:'live', stop() { window.__stoppedTracks++; this.readyState = 'ended'; } };
+      const stream = { get active() { return track.readyState === 'live'; }, getTracks:() => [track], getVideoTracks:() => [track] };
+      window.__disconnectCamera = () => { track.readyState = 'ended'; };
+      Object.defineProperty(HTMLVideoElement.prototype,'srcObject',{configurable:true,get() { return this._testStream; },set(value) { this._testStream = value; if (!value) canvas.remove(); }});
+      Object.defineProperty(HTMLVideoElement.prototype,'videoWidth',{configurable:true,get() { return this._testStream ? 1280 : 0; }});
+      Object.defineProperty(HTMLVideoElement.prototype,'videoHeight',{configurable:true,get() { return this._testStream ? 720 : 0; }});
+      Object.defineProperty(HTMLVideoElement.prototype,'readyState',{configurable:true,get() { return this._testStream ? 4 : 0; }});
+      Object.defineProperty(HTMLVideoElement.prototype,'paused',{configurable:true,get() { return !this._testStream; }});
       HTMLVideoElement.prototype.play = async function () {
+        canvas.className = 'synthetic-preview';
         canvas.style.cssText = `position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:${document.querySelector('#camera-window').classList.contains('unmirrored') ? 'none' : 'scaleX(-1)'}`;
         this.after(canvas);
       };
+      HTMLVideoElement.prototype.pause = function () {};
       const nativeDraw = CanvasRenderingContext2D.prototype.drawImage;
-      CanvasRenderingContext2D.prototype.drawImage = function (source, ...args) { return nativeDraw.call(this, source instanceof HTMLVideoElement ? canvas : source, ...args); };
+      CanvasRenderingContext2D.prototype.drawImage = function (source,...args) { return nativeDraw.call(this,source instanceof HTMLVideoElement ? canvas : source,...args); };
       return stream;
-    } });
-  });
+    }});
+    window.__audioResumes = 0;
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    window.__supportsAudio = !!Audio;
+    if (Audio) { const resume = Audio.prototype.resume; Audio.prototype.resume = function (...args) { window.__audioResumes++; return resume.apply(this,args); }; }
+  },{ denied });
 }
 async function pair(page) {
   await page.goto('/');
-  await page.getByRole('button', { name: '운영 설정', exact: true }).click();
-  await page.getByLabel('운영 PIN', { exact: true }).fill('automated-test-pin');
-  await page.getByRole('button', { name: '기기 연결', exact: true }).click();
+  await page.evaluate(() => document.fonts.ready);
+  await expect(page.locator('#hero-stage')).not.toHaveAttribute('data-render-state','initializing');
+  await page.getByRole('button',{name:'운영 설정',exact:true}).click();
+  await page.getByLabel('운영 PIN',{exact:true}).fill('automated-test-pin');
+  await page.getByRole('button',{name:'기기 연결',exact:true}).click();
   await expect(page.locator('#pair-status')).toContainText('연결되어');
+  await page.getByRole('tab',{name:'학교와 로고'}).click();
   await page.locator('#setting-school').fill('우리학교 학예회');
-  await page.getByRole('button', { name: '설정 저장', exact: true }).click();
+  await page.getByRole('button',{name:'설정 저장',exact:true}).click();
+}
+async function welcome(page) {
+  await page.locator('#welcome-screen').click({position:{x:30,y:30}});
+  await expect(page.locator('[data-design-step="1"]')).toBeVisible();
+}
+async function design(page, layout = 'strip', frame = '클래식 화이트') {
+  await welcome(page);
+  await page.locator(`[data-layout="${layout}"]`).click();
+  await page.locator('#shape-next').click();
+  await page.getByRole('button',{name:frame,exact:true}).click();
+  await page.locator('#frame-next').click();
 }
 async function noOverflow(page) {
-  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
-}
-test('landscape layout, operator setup, both photo layouts and local settings persistence', async ({ page }, info) => {
-  const errors = []; page.on('pageerror', error => errors.push(error.message));
-  await pair(page);
-  expect(await page.evaluate(() => import('/js/blob-upload.js').then(module => typeof module.uploadPhoto))).toBe('function');
-  await page.screenshot({ path: info.outputPath('01-welcome.png') });
-  await page.getByRole('button', { name: '우리 사진 찍기' }).click();
-  await expect(page.locator('#design-screen')).toBeVisible();
-  await page.locator('#message').fill('친구야, 우리 오래 보자!');
-  await page.getByRole('button', { name: '그린 데이', exact: true }).click();
-  await page.screenshot({ path: info.outputPath('02-strip-design.png') });
-  await noOverflow(page);
-  await page.locator('[data-layout="grid"]').click();
-  await expect(page.locator('#preview-ratio')).toHaveText('2:3');
-  await page.screenshot({ path: info.outputPath('03-grid-design.png') });
-  for (const size of [{ width: 1024, height: 768 }, { width: 1366, height: 1024 }, { width: 932, height: 600 }]) {
-    await page.setViewportSize(size); await noOverflow(page);
-    await expect(page.locator('#design-next')).toBeInViewport();
-    await page.screenshot({ path: info.outputPath(`design-${size.width}x${size.height}.png`) });
+  expect(await page.evaluate(() => document.documentElement.scrollHeight <= innerHeight + 1 && document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+  for (const selector of ['#main','.design-subscreen:not([hidden])']) {
+    const element = page.locator(selector);
+    if (await element.count()) expect(await element.evaluate(el => el.scrollHeight <= el.clientHeight + 2 && el.scrollWidth <= el.clientWidth + 2)).toBe(true);
   }
-  await page.reload(); await expect(page.locator('#school-label')).toHaveText('우리학교 학예회');
-  await page.setViewportSize({ width: 820, height: 1180 });
-  await expect(page.locator('.rotate-hint')).toBeVisible();
-  expect(errors).toEqual([]);
-});
-test('four automatic shots → retry after failed upload → QR → mobile download → next-team reset', async ({ page, context }, info) => {
-  const errors = []; page.on('pageerror', error => errors.push(error.message));
-  await syntheticCamera(page); await pair(page);
-  await page.getByRole('button', { name: '우리 사진 찍기' }).click();
-  await page.locator('#message').fill('우리의 멋진 하루');
-  await page.getByRole('button', { name: '촬영하러 가기' }).click();
-  await expect(page.getByRole('button', { name: '촬영 시작', exact: true })).toBeEnabled();
-  await page.screenshot({ path: info.outputPath('04-camera.png') });
-  await page.route('**/api/photos', route => route.abort('failed'), { times: 1 });
-  await page.getByRole('button', { name: '촬영 시작', exact: true }).click();
-  await expect(page.locator('#result-screen')).toBeVisible({ timeout: 25000 });
-  await expect(page.locator('#upload-retry')).toBeVisible();
-  expect(await page.locator('#result-image').evaluate(img => [img.naturalWidth, img.naturalHeight])).toEqual([600, 1800]);
-  const upload = page.waitForResponse(response => response.url().endsWith('/api/photos') && response.status() === 201);
-  await page.locator('#upload-retry').click();
-  const data = await (await upload).json();
-  await expect(page.locator('#qr-area')).toBeVisible();
-  await page.screenshot({ path: info.outputPath('05-result-qr.png') });
-  const mobile = await context.newPage(); await mobile.setViewportSize({ width: 390, height: 844 });
-  await mobile.goto(data.url); await expect(mobile.locator('#pickup-content')).toBeVisible();
-  await noOverflow(mobile);
-  await mobile.screenshot({ path: info.outputPath('06-mobile-pickup.png'), fullPage: true });
-  const [download] = await Promise.all([mobile.waitForEvent('download'), mobile.locator('#pickup-download').click()]);
-  expect(download.suggestedFilename()).toMatch(/\.png$/);
-  await page.locator('#next-team').click();
+}
+function errorsOn(page) { const errors = []; page.on('pageerror',error => errors.push(error.message)); return errors; }
+
+test('six local Three.js objects mount, stop immediately outside welcome and resume on return',async ({page,browserName},info) => {
+  const errors = errorsOn(page); await syntheticCamera(page); await pair(page);
+  expect(await page.evaluate(() => window.__cameraCalls)).toBe(0);
+  await expect(page.getByLabel('1단계 시작',{exact:true})).toHaveAttribute('aria-current','step');
+  expect(await page.locator('body').evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(0, 0, 0)');
+  await expect(page.locator('footer')).toHaveCount(0);
+  await expect(page.locator('.wordmark')).toHaveCount(0);
+  await expect(page.locator('.welcome-copy p')).toHaveCount(0);
+  expect(await page.locator('h1').first().evaluate(el => getComputedStyle(el).fontFamily)).toContain('Noto Serif KR');
+  expect(await page.locator('.touch-cue').evaluate(el => getComputedStyle(el).animationName)).toBe('touch-blink');
+  const available = await page.locator('#hero-stage').getAttribute('data-render-state') !== 'unavailable';
+  if (browserName === 'chromium') expect(available).toBe(true);
+  if (available) {
+    await expect(page.locator('#hero-stage canvas')).toHaveCount(1);
+    await expect(page.locator('#hero-stage')).toHaveAttribute('data-object-count','6');
+    expect(Number(await page.locator('#hero-stage').getAttribute('data-pixel-ratio'))).toBeLessThanOrEqual(2);
+    await expect.poll(async () => Number(await page.locator('#hero-stage').getAttribute('data-frames'))).toBeGreaterThan(1);
+  }
+  await page.screenshot({path:info.outputPath('01-welcome-3d.png')});
+  await welcome(page);
+  await expect(page.getByLabel('2단계 꾸미기',{exact:true})).toHaveAttribute('aria-current','step');
+  if (available) {
+    await expect(page.locator('#hero-stage')).toHaveAttribute('data-render-state','paused');
+    const count = await page.locator('#hero-stage').getAttribute('data-frames');
+    await page.waitForTimeout(180);
+    await expect(page.locator('#hero-stage')).toHaveAttribute('data-frames',count);
+  }
+  await expect.poll(() => page.evaluate(() => window.__cameraCalls)).toBe(1);
+  expect(await page.evaluate(() => window.__cameraConstraints)).toEqual({video:{facingMode:'user'},audio:false});
+  if (await page.evaluate(() => window.__supportsAudio)) expect(await page.evaluate(() => window.__audioResumes)).toBeGreaterThan(0);
+  await page.locator('#design-home').click();
   await expect(page.locator('#welcome-screen')).toBeVisible();
-  await page.getByRole('button', { name: '우리 사진 찍기' }).click();
-  await expect(page.locator('#message')).toHaveValue('');
+  if (available) await expect(page.locator('#hero-stage')).toHaveAttribute('data-render-state','running');
+  expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0);
   expect(errors).toEqual([]);
 });
-test('custom frame and logo upload, 2×2 capture output and invalid pickup', async ({ page, context }, info) => {
-  await syntheticCamera(page); await pair(page);
-  await page.locator('#settings-open').click();
-  await page.locator('#setting-logo').setInputFiles(path.resolve('public/icons/icon-192.png'));
-  await expect(page.locator('#logo-preview')).toBeVisible();
-  await page.locator('#setting-frame-layout').selectOption('grid');
-  await page.locator('#setting-frame').setInputFiles(path.resolve('public/templates/grid-overlay.png'));
-  await expect(page.locator('#custom-frame-list')).toContainText('grid-overlay');
-  await page.getByRole('button', { name: '설정 저장', exact: true }).click();
-  await page.getByRole('button', { name: '우리 사진 찍기' }).click();
-  await page.locator('[data-layout="grid"]').click();
-  await page.getByRole('button', { name: 'grid-overlay', exact: true }).click();
+
+test('three wizard pages fit iPad landscapes, preserve back navigation and support Korean IME',async ({page},info) => {
+  const errors = errorsOn(page); await syntheticCamera(page); await pair(page); await welcome(page);
+  for (const size of [{width:1180,height:820},{width:1024,height:768},{width:1366,height:1024},{width:932,height:600}]) {
+    await page.setViewportSize(size); await noOverflow(page);
+    await expect(page.locator('#shape-next')).toBeInViewport({ratio:1});
+  }
+  await page.screenshot({path:info.outputPath('02-shape-selection.png')});
+  await page.locator('[data-layout="grid"]').click(); await page.locator('#shape-next').click();
+  await page.getByRole('button',{name:'그린 데이',exact:true}).click(); await noOverflow(page);
+  await page.screenshot({path:info.outputPath('03-frame-selection.png')});
+  await page.locator('#frame-next').click();
+  await expect(page.locator('.caption-highlight')).toBeVisible(); await expect(page.getByText('여기에 문구가 들어가요')).toBeVisible();
+  await page.locator('#message').fill('친구야, 우리 오래 보자!');
+  await page.locator('#message').dispatchEvent('keydown',{key:'Enter',isComposing:true,keyCode:229});
+  await expect(page.locator('#message')).toBeFocused();
+  await expect(page.locator('[data-design-step="3"]')).toBeVisible();
   await page.locator('#message').fill('가나다라마바사아자차카타파하123456789');
   await expect(page.locator('#message-count')).toHaveText('20 / 20');
-  await page.getByRole('button', { name: '촬영하러 가기' }).click();
-  await expect(page.locator('#capture-start')).toBeEnabled();
-  await page.screenshot({ path: info.outputPath('07-grid-camera.png') });
-  await page.locator('#capture-start').click();
-  await expect(page.locator('#qr-area')).toBeVisible({ timeout: 25000 });
-  expect(await page.locator('#result-image').evaluate(img => [img.naturalWidth, img.naturalHeight])).toEqual([1200, 1800]);
-  await page.screenshot({ path: info.outputPath('08-grid-result.png') });
-  const mobile = await context.newPage(); await mobile.setViewportSize({ width: 390, height: 844 });
-  await mobile.goto('/p/not-a-valid-token'); await expect(mobile.locator('#pickup-missing')).toBeVisible();
+  for (const size of [{width:1180,height:820},{width:1024,height:768},{width:1366,height:1024},{width:932,height:600}]) {
+    await page.setViewportSize(size); await noOverflow(page); await expect(page.locator('#design-next')).toBeInViewport({ratio:1});
+  }
+  await page.screenshot({path:info.outputPath('04-message-position.png')});
+  await page.locator('#message-back').click(); await expect(page.getByRole('button',{name:'그린 데이',exact:true})).toHaveAttribute('aria-pressed','true');
+  await page.locator('#frame-back').click(); await expect(page.locator('[data-layout="grid"]')).toHaveAttribute('aria-pressed','true');
+  await page.reload(); await page.locator('#settings-open').click(); await page.getByRole('tab',{name:'학교와 로고'}).click();
+  await expect(page.locator('#setting-school')).toHaveValue('우리학교 학예회'); await page.locator('#settings-close').click();
+  await page.setViewportSize({width:820,height:1180}); await expect(page.locator('.rotate-hint')).toBeVisible();
+  expect(errors).toEqual([]);
 });
-test('camera permission error can be recovered without losing the design', async ({ page }) => {
-  await page.addInitScript(() => {
-    if (!navigator.mediaDevices) Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: {} });
-    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { configurable: true, value: async () => { throw new DOMException('Denied for test', 'NotAllowedError'); } });
+
+test('ready preview gets a 2-second intro and four fixed 5-second shots, then stable QR pickup',async ({page,context},info) => {
+  const errors = errorsOn(page); await syntheticCamera(page); await pair(page); await design(page);
+  await page.locator('#message').fill('우리의 멋진 하루');
+  await page.evaluate(() => {
+    window.__timing = [];
+    const countdown = document.querySelector('#countdown'), slots = document.querySelector('#shot-thumbnails');
+    new MutationObserver(() => {
+      const text = countdown.textContent, shot = countdown.dataset.shot, filled = slots.dataset.filled;
+      const key = `${shot}:${text}:${filled}`;
+      if (window.__timing.at(-1)?.key !== key) window.__timing.push({key,text,shot,filled,time:performance.now()});
+    }).observe(document.querySelector('#camera-screen'),{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['data-shot','data-filled']});
   });
-  await pair(page); await page.getByRole('button', { name: '우리 사진 찍기' }).click();
-  await page.locator('#message').fill('메시지 유지');
-  await page.getByRole('button', { name: '촬영하러 가기' }).click();
-  await expect(page.locator('#camera-error')).toContainText('카메라 접근을 허용');
-  await expect(page.locator('#camera-retry')).toBeVisible();
-  await page.locator('#camera-back').click();
-  await expect(page.locator('#message')).toHaveValue('메시지 유지');
+  let releaseUpload;
+  const gate = new Promise(resolve => { releaseUpload = resolve; });
+  await page.route('**/api/photos',async route => { await gate; await route.continue(); });
+  const clickAt = Date.now(); await page.locator('#design-next').click();
+  await expect(page.locator('#camera-intro')).toBeVisible();
+  await expect(page.locator('#hero-stage')).toHaveAttribute('data-render-state',/paused|unavailable/);
+  expect(Date.now()-clickAt).toBeGreaterThanOrEqual(280);
+  expect(await page.locator('#camera-video').evaluate(el => getComputedStyle(el).filter)).toBe('blur(16px)');
+  await expect(page.locator('#capture-start')).toHaveCount(0);
+  await page.screenshot({path:info.outputPath('05-camera-intro.png')});
+  await expect(page.locator('#countdown')).toHaveText('5');
+  await expect(page.locator('#camera-intro')).toBeHidden();
+  await page.screenshot({path:info.outputPath('06-camera-countdown.png')});
+  await expect(page.locator('#result-screen')).toBeVisible({timeout:28000});
+  await expect(page.locator('#hero-stage')).toHaveAttribute('data-render-state',/paused|unavailable/);
+  const timings = await page.evaluate(() => ({events:window.__timing,intro:Number(document.querySelector('#camera-intro').dataset.startedAt)}));
+  const firstFive = timings.events.find(event => event.text === '5' && event.shot === '1');
+  expect(firstFive.time-timings.intro).toBeGreaterThanOrEqual(1990); expect(firstFive.time-timings.intro).toBeLessThan(2500);
+  for (let shot = 1; shot <= 4; shot++) {
+    const numbers = timings.events.filter(event => event.shot === String(shot) && /^[1-5]$/.test(event.text));
+    expect(numbers.map(event => event.text)).toEqual(['5','4','3','2','1']);
+    for (let i = 1; i < numbers.length; i++) expect(numbers[i].time-numbers[i-1].time).toBeGreaterThanOrEqual(980);
+  }
+  expect(await page.locator('#flash').evaluate(el => getComputedStyle(el).animationDuration)).toBe('0.15s');
+  expect(await page.locator('#result-image').evaluate(img => [img.naturalWidth,img.naturalHeight])).toEqual([600,1800]);
+  await expect(page.locator('#qr-placeholder')).toBeVisible();
+  const before = {qr:await page.locator('.qr-box').boundingBox(),next:await page.locator('#next-team').boundingBox()};
+  const response = page.waitForResponse(res => res.url().endsWith('/api/photos') && res.status() === 201);
+  releaseUpload(); const data = await (await response).json();
+  await expect(page.locator('#qr-image')).toBeVisible(); await expect(page.locator('#qr-placeholder')).toBeHidden();
+  expect(await page.locator('.qr-box').boundingBox()).toEqual(before.qr); expect(await page.locator('#next-team').boundingBox()).toEqual(before.next);
+  await noOverflow(page); await page.screenshot({path:info.outputPath('07-result-qr.png')});
+  const phone = await context.newPage(); await phone.setViewportSize({width:390,height:844}); await phone.goto(data.url);
+  await expect(phone.locator('#pickup-content')).toBeVisible();
+  const [download] = await Promise.all([phone.waitForEvent('download'),phone.locator('#pickup-download').click()]);
+  expect(download.suggestedFilename()).toMatch(/\.png$/);
+  await phone.close(); await page.locator('#next-team').click(); await expect(page.locator('#welcome-screen')).toBeVisible();
+  expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0); expect(errors).toEqual([]);
+});
+
+test('custom logo and frame survive grid capture, upload retry and the next team reuses the camera',async ({page},info) => {
+  await syntheticCamera(page); await pair(page);
+  await page.locator('#settings-open').click(); await page.getByRole('tab',{name:'학교와 로고'}).click();
+  await page.locator('#setting-logo').setInputFiles(path.resolve('public/icons/icon-192.png')); await expect(page.locator('#logo-preview')).toBeVisible();
+  await page.getByRole('tab',{name:'우리 반 프레임',exact:true}).click(); await page.locator('#setting-frame-layout').selectOption('grid');
+  await page.locator('#setting-frame').setInputFiles(path.resolve('public/templates/grid-overlay.png')); await expect(page.locator('#custom-frame-list')).toContainText('grid-overlay');
+  await page.getByRole('button',{name:'설정 저장',exact:true}).click();
+  await design(page,'grid','grid-overlay'); await page.locator('#message').fill('우리 반의 한 장');
+  await page.route('**/api/photos',route => route.abort('failed'),{times:1});
+  await page.locator('#design-next').click(); await expect(page.locator('#upload-retry')).toBeVisible({timeout:30000});
+  expect(await page.locator('#result-image').evaluate(img => [img.naturalWidth,img.naturalHeight])).toEqual([1200,1800]);
+  await page.locator('#upload-retry').click(); await expect(page.locator('#qr-image')).toBeVisible();
+  await page.screenshot({path:info.outputPath('08-grid-result.png')});
+  await page.locator('#next-team').click(); await expect(page.locator('#welcome-screen')).toBeVisible();
+  await design(page); await expect(page.locator('#message')).toHaveValue('');
+  await page.locator('#design-next').click(); await expect(page.locator('#camera-intro')).toBeVisible();
+  expect(await page.evaluate(() => window.__cameraCalls)).toBe(1); expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0);
+});
+
+test('denied camera permission shows recovery and only a dead track causes a new request',async ({page}) => {
+  await syntheticCamera(page,{denied:true}); await pair(page); await design(page);
+  await page.locator('#message').fill('메시지 유지'); await page.locator('#design-next').click();
+  await expect(page.locator('#camera-error')).toContainText('카메라 접근을 허용'); await expect(page.locator('#camera-retry')).toBeVisible();
+  await page.locator('#camera-back').click(); await expect(page.locator('#message')).toHaveValue('메시지 유지');
+  await page.evaluate(() => { window.__denyCamera = false; });
+  await page.locator('#design-next').click(); await expect(page.locator('#camera-intro')).toBeVisible();
+  expect(await page.evaluate(() => window.__cameraCalls)).toBe(3);
+  expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0);
+});
+
+test('no-WebGL fallback stays usable and settings never trigger first-touch audio or camera',async ({page}) => {
+  const errors = errorsOn(page);
+  await page.addInitScript(() => { const get = HTMLCanvasElement.prototype.getContext; HTMLCanvasElement.prototype.getContext = function (type,...args) { return /^webgl/.test(type) ? null : get.call(this,type,...args); }; });
+  await syntheticCamera(page); await pair(page);
+  await expect(page.locator('#hero-stage')).toHaveAttribute('data-render-state','unavailable');
+  expect(await page.evaluate(() => window.__cameraCalls)).toBe(0); expect(await page.evaluate(() => window.__audioResumes)).toBe(0);
+  await expect(page.getByRole('heading',{name:'화면을 눌러 주세요.',exact:true})).toBeVisible();
+  await welcome(page); await page.waitForFunction(() => window.__cameraCalls === 1);
+  await page.evaluate(() => window.__disconnectCamera());
+  await page.locator('#shape-next').click(); await page.locator('#frame-next').click(); await page.locator('#design-next').click();
+  await expect(page.locator('#camera-intro')).toBeVisible();
+  expect(await page.evaluate(() => window.__cameraCalls)).toBe(2); expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0);
+  expect(errors).toEqual([]);
 });

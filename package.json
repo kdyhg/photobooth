@@ -15,11 +15,14 @@
     "test": "node --test tests/server.test.js",
     "test:e2e": "playwright test"
   },
-  "overrides": { "zod": "^4.6.6" },
+  "overrides": {
+    "zod": "^4.6.6"
+  },
   "dependencies": {
     "@vercel/blob": "^2.9.0",
     "express": "^5.1.0",
-    "qrcode": "^1.5.4"
+    "qrcode": "^1.5.4",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

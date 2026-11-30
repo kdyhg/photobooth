@@ -1,7 +1,12 @@
-const CACHE = 'four-shots-shell-v2';
-const SHELL = ['/', '/index.html', '/styles.css', '/js/app.js', '/js/camera.js', '/js/compositor.js', '/js/storage.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
+const CACHE = 'four-shots-shell-v4';
+const SHELL = ['/', '/index.html', '/styles.css', '/js/app.js', '/js/camera.js', '/js/compositor.js', '/js/storage.js', '/js/hero3d.js', '/js/vendor/three.js', '/js/blob-upload.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL)));
+  event.waitUntil(caches.open(CACHE).then(async cache => {
+    await cache.addAll([...SHELL, '/fonts/noto-serif-kr.css', '/fonts/manifest.json']);
+    const response = await fetch('/fonts/manifest.json');
+    const paths = await response.json();
+    await cache.addAll(paths);
+  }));
   // An updated worker waits until the old booth session is closed.
 });
 self.addEventListener('activate', event => {
@@ -10,7 +15,7 @@ self.addEventListener('activate', event => {
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url);
   // Never cache participant photos, QR codes, pickup pages or authenticated APIs.
-  if (event.request.method !== 'GET' || url.origin !== self.location.origin || !SHELL.includes(url.pathname)) return;
+  if (event.request.method !== 'GET' || url.origin !== self.location.origin || (!SHELL.includes(url.pathname) && !url.pathname.startsWith('/fonts/'))) return;
   event.respondWith(fetch(event.request).then(response => {
     if (response.ok) {
       const copy = response.clone();
