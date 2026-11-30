@@ -11,15 +11,19 @@
     "start": "node --env-file-if-exists=.env server/index.js",
     "dev": "node --watch --env-file-if-exists=.env server/index.js",
     "assets": "node scripts/generate-assets.mjs",
+    "build:client": "node scripts/build-client.mjs",
     "test": "node --test tests/server.test.js",
     "test:e2e": "playwright test"
   },
+  "overrides": { "zod": "^4.6.6" },
   "dependencies": {
+    "@vercel/blob": "^2.9.0",
     "express": "^5.1.0",
     "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",
+    "esbuild": "^0.28.2",
     "jsqr": "^1.4.0",
     "pngjs": "^7.0.0"
   }

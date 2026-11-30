@@ -49,6 +49,7 @@ async function noOverflow(page) {
 test('landscape layout, operator setup, both photo layouts and local settings persistence', async ({ page }, info) => {
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   await pair(page);
+  expect(await page.evaluate(() => import('/js/blob-upload.js').then(module => typeof module.uploadPhoto))).toBe('function');
   await page.screenshot({ path: info.outputPath('01-welcome.png') });
   await page.getByRole('button', { name: '우리 사진 찍기' }).click();
   await expect(page.locator('#design-screen')).toBeVisible();

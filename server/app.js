@@ -1,9 +1,9 @@
 import express from 'express';
 import QRCode from 'qrcode';
 import { createHmac, createHash, timingSafeEqual, randomBytes } from 'node:crypto';
-import { mkdir, readFile, writeFile, readdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fileStorage } from './storage.js';
 
 const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
 const TOKEN = /^[a-f0-9]{64}$/;
@@ -12,7 +12,7 @@ const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const digest = value => createHash('sha256').update(value).digest();
 const equal = (a, b) => timingSafeEqual(digest(String(a)), digest(String(b)));
 
-export async function createApp({ dataDir, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false }) {
+export async function createApp({ dataDir, storage, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false }) {
   if (!pin || pin.length < 6) throw new Error('BOOTH_PIN must have at least 6 characters.');
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new Error('PHOTO_TTL_HOURS must be positive.');
   let publicOrigin = '';
@@ -22,8 +22,7 @@ export async function createApp({ dataDir, pin, secret = randomBytes(32).toStrin
     if (parsed.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) throw new Error('PUBLIC_URL must use HTTPS outside localhost.');
     publicOrigin = parsed.origin;
   }
-  const photosDir = path.join(dataDir, 'photos');
-  await mkdir(photosDir, { recursive: true, mode: 0o700 });
+  storage ||= await fileStorage(dataDir);
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', trustProxy ? 1 : false);
@@ -33,14 +32,15 @@ export async function createApp({ dataDir, pin, secret = randomBytes(32).toStrin
       'Referrer-Policy': 'no-referrer',
       'X-Frame-Options': 'DENY',
       'Permissions-Policy': 'camera=(self), microphone=(), geolocation=()',
-      'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+      'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self'; connect-src 'self' https://vercel.com https://blob.vercel-storage.com https://*.blob.vercel-storage.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
     });
     if (req.path.startsWith('/api/') || req.path.startsWith('/p/')) res.set('Cache-Control', 'no-store, private');
     next();
   });
   const originFor = req => publicOrigin || `${req.protocol}://${req.get('host')}`;
   function sameOrigin(req, res, next) {
-    if (req.get('origin') !== originFor(req)) return res.status(403).json({ error: '접속 주소가 일치하지 않아요. 운영 주소로 다시 접속해 주세요.' });
+    const actualOrigin = `${req.protocol}://${req.get('host')}`;
+    if (![originFor(req), actualOrigin].includes(req.get('origin'))) return res.status(403).json({ error: '접속 주소가 일치하지 않아요. 운영 주소로 다시 접속해 주세요.' });
     next();
   }
   const sign = payload => createHmac('sha256', secret).update(payload).digest('hex');
@@ -74,7 +74,7 @@ export async function createApp({ dataDir, pin, secret = randomBytes(32).toStrin
       next();
     };
   }
-  app.get('/api/session', (req, res) => res.json({ paired: authenticated(req), ttlHours: ttlMs / 3600000, publicUrl: publicOrigin || null }));
+  app.get('/api/session', (req, res) => res.json({ paired: authenticated(req), ttlHours: ttlMs / 3600000, publicUrl: publicOrigin || null, uploadMode: storage.mode }));
   app.post('/api/pair', sameOrigin, rateLimit('pair', 12, 15 * 60000), express.json({ limit: '2kb' }), (req, res) => {
     if (typeof req.body?.pin !== 'string' || !equal(req.body.pin, pin)) return res.status(401).json({ error: '운영 PIN이 맞지 않아요.' });
     const payload = `${Date.now() + SESSION_AGE}.${randomBytes(16).toString('hex')}`;
@@ -85,37 +85,70 @@ export async function createApp({ dataDir, pin, secret = randomBytes(32).toStrin
     res.clearCookie('booth_session', { httpOnly: true, secure: originFor(req).startsWith('https:'), sameSite: 'strict', path: '/' });
     res.json({ paired: false });
   });
-  const metadataPath = id => path.join(photosDir, `${id}.json`);
-  const imagePath = id => path.join(photosDir, `${id}.png`);
-  async function removePhoto(id) {
-    await Promise.all([unlink(metadataPath(id)).catch(error => { if (error.code !== 'ENOENT') throw error; }), unlink(imagePath(id)).catch(error => { if (error.code !== 'ENOENT') throw error; })]);
-  }
   async function metadata(id) {
     if (!TOKEN.test(id)) return null;
-    try {
-      const meta = JSON.parse(await readFile(metadataPath(id), 'utf8'));
-      if (meta.expiresAt <= Date.now()) { await removePhoto(id); return null; }
-      return meta;
-    } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+    const meta = await storage.readMetadata(id);
+    if (meta && meta.expiresAt <= Date.now()) { await storage.remove(id); return null; }
+    return meta;
+  }
+  function uploadKey(req, requestId) {
+    if (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(requestId)) throw Object.assign(new Error('사진 전송 번호가 올바르지 않아요.'), { status: 400 });
+    return createHmac('sha256', secret).update(`${cookieValue(req)}:${requestId}`).digest('hex');
+  }
+  function pngDimensions(bytes) {
+    if (!Buffer.isBuffer(bytes) || bytes.length < 57 || bytes.length > 12 * 1024 * 1024 || !bytes.subarray(0, 8).equals(pngSignature) || bytes.toString('ascii', 12, 16) !== 'IHDR' || bytes.toString('ascii', bytes.length - 8, bytes.length - 4) !== 'IEND') throw Object.assign(new Error('올바른 PNG 사진이 아니에요.'), { status: 400 });
+    const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
+    if (![600, 1200].includes(width) || height !== 1800) throw Object.assign(new Error('사진 크기가 올바르지 않아요.'), { status: 400 });
+    return { width, height };
+  }
+  async function photoResponse(req, id, meta) {
+    const url = `${originFor(req)}/p/${id}`;
+    const qr = await QRCode.toDataURL(url, { width: 360, margin: 4, errorCorrectionLevel: 'M', color: { dark: '#111111', light: '#ffffff' } });
+    return { url, qr, expiresAt: meta.expiresAt };
+  }
+  if (storage.mode === 'blob') {
+    app.post('/api/photos/prepare', sameOrigin, requireBooth, express.json({ limit: '2kb' }), async (req, res) => {
+      const id = uploadKey(req, req.body?.uploadId);
+      const meta = await metadata(id);
+      res.json({ pathname: storage.imagePath(id), existing: meta ? await photoResponse(req, id, meta) : null });
+    });
+    app.post('/api/blob-upload', sameOrigin, requireBooth, rateLimit('upload-token', 180, 3600000), express.json({ limit: '8kb' }), async (req, res) => {
+      if (req.body?.type !== 'blob.generate-client-token') return res.status(400).json({ error: '지원하지 않는 전송 요청이에요.' });
+      const { handleUpload } = await import('@vercel/blob/client');
+      const result = await handleUpload({ request: req, body: req.body, token: storage.token,
+        onBeforeGenerateToken: async (pathname, payload) => {
+          const id = uploadKey(req, JSON.parse(payload || '{}').uploadId);
+          if (pathname !== storage.imagePath(id)) throw new Error('사진 전송 경로가 올바르지 않아요.');
+          return { allowedContentTypes: ['image/png'], maximumSizeInBytes: 12 * 1024 * 1024, validUntil: Date.now() + 5 * 60000, addRandomSuffix: false, allowOverwrite: true, cacheControlMaxAge: 60, ttlDays: storage.ttlDays };
+        }
+      });
+      res.json(result);
+    });
+    app.post('/api/photos/complete', sameOrigin, requireBooth, express.json({ limit: '2kb' }), async (req, res) => {
+      const id = uploadKey(req, req.body?.uploadId);
+      let meta = await metadata(id);
+      if (!meta) {
+        const bytes = await storage.readImage(id);
+        if (!bytes) return res.status(409).json({ error: '사진 전송이 아직 끝나지 않았어요. 다시 시도해 주세요.' });
+        let dimensions;
+        try { dimensions = pngDimensions(bytes); } catch (error) { await storage.remove(id); throw error; }
+        meta = { createdAt: Date.now(), expiresAt: Date.now() + ttlMs, ...dimensions };
+        await storage.saveMetadata(id, meta);
+      }
+      res.status(201).json(await photoResponse(req, id, meta));
+    });
   }
   app.post('/api/photos', sameOrigin, requireBooth, rateLimit('upload', 180, 3600000), express.raw({ type: 'image/png', limit: '12mb', inflate: false }), async (req, res) => {
     const bytes = req.body;
-    const requestId = req.get('x-upload-id') || '';
-    if (!/^[a-zA-Z0-9-]{16,80}$/.test(requestId)) return res.status(400).json({ error: '사진 전송 번호가 올바르지 않아요.' });
-    if (!Buffer.isBuffer(bytes) || bytes.length < 57 || !bytes.subarray(0, 8).equals(pngSignature) || bytes.toString('ascii', 12, 16) !== 'IHDR' || bytes.toString('ascii', bytes.length - 8, bytes.length - 4) !== 'IEND') return res.status(400).json({ error: 'PNG 사진 파일만 보낼 수 있어요.' });
-    const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
-    if (![600, 1200].includes(width) || height !== 1800) return res.status(400).json({ error: '사진 크기가 올바르지 않아요.' });
+    const { width, height } = pngDimensions(bytes);
     // Same upload retry + same paired device resolves to the same unguessable URL.
-    const id = createHmac('sha256', secret).update(`${cookieValue(req)}:${requestId}`).digest('hex');
+    const id = uploadKey(req, req.get('x-upload-id'));
     let meta = await metadata(id);
     if (!meta) {
       meta = { createdAt: Date.now(), expiresAt: Date.now() + ttlMs, width, height };
-      await writeFile(imagePath(id), bytes, { mode: 0o600 });
-      await writeFile(metadataPath(id), JSON.stringify(meta), { mode: 0o600 });
+      await storage.save(id, bytes, meta);
     }
-    const url = `${originFor(req)}/p/${id}`;
-    const qr = await QRCode.toDataURL(url, { width: 360, margin: 4, errorCorrectionLevel: 'M', color: { dark: '#111111', light: '#ffffff' } });
-    res.status(201).json({ url, qr, expiresAt: meta.expiresAt });
+    res.status(201).json(await photoResponse(req, id, meta));
   });
   app.get('/api/photos/:id', async (req, res) => {
     const meta = await metadata(req.params.id);
@@ -127,9 +160,7 @@ export async function createApp({ dataDir, pin, secret = randomBytes(32).toStrin
     if (!meta) return res.status(404).type('text').send('사진이 만료되었거나 주소가 올바르지 않아요.');
     res.type('png');
     res.set('Content-Disposition', req.query.download === '1' ? 'attachment; filename="our-four-moments.png"' : 'inline; filename="our-four-moments.png"');
-    // DATA_DIR can live in a hidden checkout-local directory; token validation
-    // above prevents arbitrary path access even when this exact file is allowed.
-    res.sendFile(imagePath(req.params.id), { dotfiles: 'allow' });
+    await storage.sendImage(req.params.id, res);
   });
   app.get('/p/:id', (req, res) => res.sendFile(path.join(PUBLIC_DIR, 'pickup.html')));
   app.get('/healthz', (_req, res) => res.json({ ok: true }));
@@ -145,9 +176,7 @@ export async function createApp({ dataDir, pin, secret = randomBytes(32).toStrin
     res.status(500).json({ error: '사진 서버에 문제가 생겼어요. 잠시 후 다시 시도해 주세요.' });
   });
   async function cleanup() {
-    for (const file of await readdir(photosDir)) {
-      if (file.endsWith('.json') && TOKEN.test(file.slice(0, -5))) await metadata(file.slice(0, -5));
-    }
+    for (const id of await storage.listIds()) await metadata(id);
   }
   return { app, cleanup };
 }

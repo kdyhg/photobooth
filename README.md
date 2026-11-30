@@ -32,7 +32,7 @@ PC에서 `http://localhost:3000`을 엽니다. 시작 시 서버 터미널에 �
 **인터넷에서 접근할 수 있는 HTTPS 서버가 필요합니다. GitHub에 코드를 올리는 것만으로 사진 서버가 실행되지는 않습니다.** GitHub Pages는 정적 호스팅이므로 이 앱의 사진 업로드 API를 실행할 수 없습니다.
 
 1. Node.js 서버를 실행할 호스팅이나 Docker 서버를 준비합니다.
-2. 서버의 지속 저장소를 `DATA_DIR`에 연결합니다. 이 앱은 단일 서버·지속 디스크 방식이며 임시 파일만 제공하는 서버리스 플랫폼에는 그대로 배포하면 안 됩니다.
+2. 일반 Node/Docker 서버에서는 지속 저장소를 `DATA_DIR`에 연결합니다. Vercel에서는 아래의 비공개 Blob 구성을 사용합니다.
 3. `PUBLIC_URL=https://실제-부스-도메인`으로 지정합니다. 경로 없이 도메인만 사용합니다.
 4. HTTPS 프록시를 연결합니다. 아이패드와 참가자 휴대폰 모두 이 도메인에 접속할 수 있어야 합니다. 휴대폰은 모바일 데이터로 접근해도 됩니다.
 5. 아이패드 Safari에서 접속하고 **공유 → 홈 화면에 추가**합니다. ‘웹 앱으로 열기’ 항목이 있다면 켭니다.
@@ -42,6 +42,8 @@ PC에서 `http://localhost:3000`을 엽니다. 시작 시 서버 터미널에 �
 Manifest는 가로 방향을 요청하지만 iPadOS 버전에 따라 강제 방향 고정은 보장되지 않습니다. 세로에서는 회전 안내를 표시합니다. 앱 전환 방지 등이 필요하면 아이패드의 사용법 유도 기능을 별도로 설정할 수 있습니다. 카메라는 HTTPS와 사용자의 카메라 권한이 필요합니다. HTTP로 PC의 사설 IP에 접속하면 실제 아이패드 카메라가 동작하지 않을 수 있습니다.
 
 ### Docker + HTTPS 예시
+
+Vercel을 사용한다면 다음 절을 먼저 참고하고, 별도 서버를 직접 운영할 때 이 Docker 예시를 사용합니다.
 
 실제 도메인의 DNS를 서버에 연결하고 80/443 포트를 엽니다. 프로젝트 루트의 `.env`에 **본인이 정한** 값을 넣습니다.
 
@@ -58,6 +60,32 @@ docker compose --env-file .env -f deploy/compose.yaml up -d --build
 Caddy가 HTTPS를 처리하고, Node 서버와 사진은 지속 볼륨에서 동작합니다. 도메인은 실제 도메인으로 바꿔야 합니다. 이 예시는 코드에 포함되어 있으며 자동 배포나 도메인 구매를 실행하지 않습니다.
 
 기존 HTTPS 프록시가 있다면 Dockerfile만 사용해도 됩니다. 프록시가 정확히 한 단계이고 Node 포트의 직접 접근이 차단된 환경에서만 `TRUST_PROXY=1`을 설정합니다.
+
+### Vercel 배포
+
+`server.js`와 `vercel.json`이 Vercel의 Express 진입점을 제공합니다. 로컬/Docker용 `server/index.js`와 구분하며 Vercel 실행 중에는 사진·서명키·PIN을 파일에 쓰지 않습니다.
+
+Vercel 프로젝트의 **Storage → Create Database → Blob**에서 **Private** 저장소를 만들고 프로젝트에 연결합니다. `BLOB_READ_WRITE_TOKEN`이 자동으로 추가됩니다. Public 저장소를 쓰면 안 됩니다.
+
+**Settings → Environment Variables**의 Production 환경에 다음을 등록한 뒤 **새 배포**를 합니다. 환경변수 변경은 이미 실행 중인 배포에 소급 적용되지 않습니다.
+
+| 이름 | 값 |
+|---|---|
+| `PUBLIC_URL` | 실제 운영 주소. 예: `https://photobooth-six-snowy.vercel.app` |
+| `BOOTH_PIN` | 본인이 정한 6자 이상의 운영 PIN |
+| `SESSION_SECRET` | 무작위로 생성한 32자 이상의 긴 비밀 값. 모든 인스턴스에서 동일하게 유지 |
+| `BLOB_READ_WRITE_TOKEN` | 비공개 Blob 저장소 연결 시 자동 추가되는 서버 전용 토큰 |
+| `PHOTO_TTL_HOURS` | `24` (생략 시에도 24시간) |
+
+프레임워크는 **Express**, Node.js는 **24.x**, 프로젝트 루트는 저장소 루트로 설정합니다. Build Command와 Output Directory의 수동 덮어쓰기는 해제합니다. 운영 PIN과 서명키·저장소 토큰은 Secret로 저장하고 코드나 `NEXT_PUBLIC_` 변수에 넣지 않습니다. Preview에서도 사용하려면 Preview 환경에 별도의 PIN·서명키를 설정합니다.
+
+사진 파일은 브라우저에서 비공개 Blob으로 직접 전송하고 서버는 토큰 발급과 업로드 완료 검증을 합니다. 이 방식은 고해상도 PNG가 기본 Vercel Function 요청 크기 제한을 넘는 문제도 피합니다. 서버는 PNG 형식·규격을 확인한 뒤 QR 링크를 발급합니다. 사진 메타데이터도 비공개 Blob에 저장되어 인스턴스가 바뀌어도 수령할 수 있습니다.
+
+링크는 지정한 시간에 즉시 만료됩니다. Blob 파일에는 기본 1일의 자동 삭제 TTL도 설정합니다. Vercel의 물리 삭제는 UTC 기준 일별 처리로 지연될 수 있으며, 만료된 링크에 접근하면 앱이 해당 파일을 즉시 삭제합니다. Vercel에서는 상주 서버의 1분 간격 타이머를 사용하지 않습니다. 미완료 업로드에도 Blob TTL이 적용됩니다.
+
+**‘접속 주소가 일치하지 않아요’가 나올 때:** `PUBLIC_URL`이 실제 HTTPS 주소인지 확인하고 재배포합니다. Vercel 진입점은 프록시 HTTPS 정보를 신뢰하도록 설정되어 있습니다. 로컬/Docker 진입점에서는 HTTPS 프록시 환경에 맞춰 `TRUST_PROXY=1`도 필요합니다.
+
+Blob 브라우저 SDK 번들은 저장소에 포함되어 있습니다. SDK를 갱신했다면 `npm run build:client`로 다시 생성합니다.
 
 ## 학교 로고와 우리 반 프레임
 

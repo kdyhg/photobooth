@@ -1,4 +1,4 @@
-const CACHE = 'four-shots-shell-v1';
+const CACHE = 'four-shots-shell-v2';
 const SHELL = ['/', '/index.html', '/styles.css', '/js/app.js', '/js/camera.js', '/js/compositor.js', '/js/storage.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(SHELL)));

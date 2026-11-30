@@ -210,9 +210,15 @@ async function uploadResult() {
   const timeout = setTimeout(() => controller.abort(), 30000);
   const expectedUploadId = uploadId;
   try {
-    const response = await fetch('/api/photos', { method: 'POST', headers: { 'Content-Type': 'image/png', 'X-Upload-Id': expectedUploadId }, body: resultBlob, signal: controller.signal });
-    const result = await response.json();
-    if (!response.ok) { if (response.status === 401) session.paired = false; throw new Error(result.error || '사진을 전송하지 못했어요.'); }
+    let result;
+    if (session.uploadMode === 'blob') {
+      const { uploadPhoto } = await import('./blob-upload.js');
+      result = await uploadPhoto(resultBlob, expectedUploadId, controller.signal);
+    } else {
+      const response = await fetch('/api/photos', { method: 'POST', headers: { 'Content-Type': 'image/png', 'X-Upload-Id': expectedUploadId }, body: resultBlob, signal: controller.signal });
+      result = await response.json();
+      if (!response.ok) { if (response.status === 401) session.paired = false; throw new Error(result.error || '사진을 전송하지 못했어요.'); }
+    }
     if (screen !== 'result' || expectedUploadId !== uploadId) return;
     $('#qr-image').src = result.qr;
     $('#expiry-label').textContent = `${new Date(result.expiresAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })}까지 저장 가능`;

@@ -92,3 +92,49 @@ test('PUBLIC_URL rejects an insecure remote origin and unsupported URL paths', a
   await assert.rejects(createApp({ dataDir, pin: 'test-pin', publicUrl: 'http://school.example' }), /HTTPS/);
   await assert.rejects(createApp({ dataDir, pin: 'test-pin', publicUrl: 'https://school.example/booth' }), /without a path/);
 });
+
+test('HTTPS reverse proxy and a production alias can pair without an origin mismatch', async t => {
+  const b = await booth(t, { publicUrl: 'https://canonical.example', trustProxy: true });
+  const origin = b.origin.replace('http:', 'https:');
+  const response = await fetch(`${b.origin}/api/pair`, { method: 'POST', headers: { Origin: origin, 'X-Forwarded-Proto': 'https', 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: 'test-pin-only' }) });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('set-cookie'), /Secure/);
+  assert.equal((await b.upload('https-proxy-test-upload')).status, 201);
+});
+
+test('direct Blob upload completion and a fresh instance preserve the paired session and photo', async t => {
+  const images = new Map(), records = new Map();
+  const storage = {
+    mode: 'blob', token: 'not-a-real-token', ttlDays: 1,
+    imagePath: id => `photos/${id}.png`,
+    readMetadata: async id => records.get(id) || null,
+    readImage: async id => images.get(id) || null,
+    saveMetadata: async (id, meta) => records.set(id, meta),
+    remove: async id => { images.delete(id); records.delete(id); },
+    sendImage: async (id, response) => response.send(images.get(id)),
+    listIds: async () => []
+  };
+  const shared = { storage, secret: 'stable-signing-secret-for-cross-instance-test' };
+  const first = await booth(t, shared);
+  const uploadId = 'blob-direct-upload-request-0001';
+  const headers = { Origin: first.origin, Cookie: first.cookie, 'Content-Type': 'application/json' };
+  const prepared = await fetch(`${first.origin}/api/photos/prepare`, { method: 'POST', headers, body: JSON.stringify({ uploadId }) });
+  assert.equal(prepared.status, 200);
+  const { pathname } = await prepared.json();
+  const id = pathname.split('/')[1].replace('.png', '');
+  const image = await readFile(new URL('../public/templates/grid-overlay.png', import.meta.url));
+  images.set(id, image);
+  const complete = await fetch(`${first.origin}/api/photos/complete`, { method: 'POST', headers, body: JSON.stringify({ uploadId }) });
+  assert.equal(complete.status, 201);
+  const photo = await complete.json();
+  const second = await booth(t, shared);
+  const session = await (await fetch(`${second.origin}/api/session`, { headers: { Cookie: first.cookie } })).json();
+  assert.equal(session.paired, true); assert.equal(session.uploadMode, 'blob');
+  const meta = await (await fetch(`${second.origin}/api/photos/${id}`)).json();
+  assert.equal(meta.width, 1200); assert.equal(meta.height, 1800);
+  assert.equal((await fetch(`${second.origin}/p/${id}/image`)).status, 200);
+  const retry = await (await fetch(`${first.origin}/api/photos/prepare`, { method: 'POST', headers, body: JSON.stringify({ uploadId }) })).json();
+  assert.equal(retry.existing.url, photo.url);
+  const unauthenticated = await fetch(`${first.origin}/api/photos/prepare`, { method: 'POST', headers: { Origin: first.origin, 'Content-Type': 'application/json' }, body: JSON.stringify({ uploadId }) });
+  assert.equal(unauthenticated.status, 401);
+});
