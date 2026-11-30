@@ -9,3 +9,5 @@
 *.yaml text eol=lf
 *.svg text eol=lf
 *.png binary
+# Generated third-party GLSL strings preserve upstream shader whitespace.
+public/js/vendor/*.js -whitespace
