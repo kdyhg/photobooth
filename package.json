@@ -5,7 +5,7 @@
   "type": "module",
   "description": "iPad landscape photo booth with four-shot layouts and private QR pickup",
   "engines": {
-    "node": ">=22"
+    "node": "24.x"
   },
   "scripts": {
     "start": "node --env-file-if-exists=.env server/index.js",

@@ -16,7 +16,7 @@
 
 ## PC에서 실행
 
-Node.js 22 이상이 필요합니다. 별도 프런트엔드 빌드는 없습니다.
+Node.js 24를 사용합니다. 별도 프런트엔드 빌드는 없습니다.
 
 ```sh
 npm ci
@@ -71,7 +71,7 @@ Vercel 프로젝트의 **Storage → Create Database → Blob**에서 **Private*
 
 | 이름 | 값 |
 |---|---|
-| `PUBLIC_URL` | 실제 운영 주소. 예: `https://photobooth-six-snowy.vercel.app` |
+| `PUBLIC_URL` | 실제 운영 주소. 예: `https://photobooth-hg.vercel.app` |
 | `BOOTH_PIN` | 본인이 정한 6자 이상의 운영 PIN |
 | `SESSION_SECRET` | 무작위로 생성한 32자 이상의 긴 비밀 값. 모든 인스턴스에서 동일하게 유지 |
 | `BLOB_READ_WRITE_TOKEN` | 비공개 Blob 저장소 연결 시 자동 추가되는 서버 전용 토큰 |
