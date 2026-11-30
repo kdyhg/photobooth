@@ -92,3 +92,69 @@ test('one result set cycles, warns at fifty seconds and resets at sixty seconds'
   await page.evaluate(()=>window.__resultTest.stop()); await page.clock.fastForward(60000);
   expect(await page.evaluate(()=>window.__resultExpires)).toBe(1);
 });
+
+test('print footer balances logo and captions while restoring school opacity',async ({page}) => {
+  await page.goto('/');
+  const output = await page.evaluate(async () => {
+    const {compose} = await import('/js/compositor.js');
+    const logo = document.createElement('canvas'); logo.width=logo.height=16;
+    const shots = Array.from({length:4},()=>document.createElement('canvas'));
+    const nativeText=CanvasRenderingContext2D.prototype.fillText, nativeImage=CanvasRenderingContext2D.prototype.drawImage;
+    const text=[],images=[];
+    CanvasRenderingContext2D.prototype.fillText=function(value,x,y,...args){text.push({value,x,y,alpha:this.globalAlpha});return nativeText.call(this,value,x,y,...args);};
+    CanvasRenderingContext2D.prototype.drawImage=function(image,...args){if(image instanceof HTMLImageElement)images.push(args);return nativeImage.call(this,image,...args);};
+    try {
+      await compose({layout:'strip',themeId:'white',logo:logo.toDataURL(),message:'오늘의 순간',school:'Haegang High School',shots},document.createElement('canvas'));
+      await compose({layout:'grid',themeId:'black',message:'',school:'학교 이름',shots,includeDate:false},document.createElement('canvas'));
+      return {text,images};
+    } finally {CanvasRenderingContext2D.prototype.fillText=nativeText;CanvasRenderingContext2D.prototype.drawImage=nativeImage;}
+  });
+  expect(output.images[0]).toEqual([269,1531,62,62]);
+  expect(output.text[0]).toMatchObject({value:'오늘의 순간',y:1640,alpha:1});
+  expect(output.text[1]).toMatchObject({value:'Haegang High School',y:1684}); expect(output.text[1].alpha).toBeCloseTo(.68,2);
+  expect(output.text[2].alpha).toBeCloseTo(.65,2);
+  expect(output.text[3]).toMatchObject({value:'학교 이름',y:1640}); expect(output.text[3].alpha).toBeCloseTo(.68,2);
+});
+
+test('all result messages and reset warnings fit the compact QR layout',async ({page},info) => {
+  await page.setViewportSize({width:932,height:600}); await page.goto('/');
+  await page.evaluate(() => document.fonts.ready);
+  const messages = await page.evaluate(async () => {
+    const {RESULT_SETS} = await import('/js/result-session.js');
+    const {compose} = await import('/js/compositor.js');
+    document.querySelector('#welcome-screen').hidden=true;
+    document.querySelector('#result-screen').hidden=false;document.body.dataset.screen='result';
+    document.querySelector('#result-image').src=(await compose({layout:'grid',themeId:'black',message:'우리의 한마디',school:'Haegang High School',logo:'/icons/icon-192.png'},document.createElement('canvas'))).toDataURL();
+    document.querySelector('#expiry-label').textContent='2026. 12. 2. 오후 3:45까지 저장 가능';
+    document.querySelector('#result-timeout').hidden=false;
+    return RESULT_SETS.flat();
+  });
+  for (const message of messages) {
+    await page.locator('#result-greeting').evaluate((el,value)=>el.textContent=value,message);
+    await expect(page.locator('#next-team')).toBeInViewport({ratio:1});
+    await expect(page.locator('#result-timeout')).toBeInViewport({ratio:1});
+    expect(await page.locator('.result-copy').evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
+    const title=await page.locator('#result-greeting').boundingBox(),qr=await page.locator('#qr-area').boundingBox();
+    expect(title.y+title.height).toBeLessThanOrEqual(qr.y);
+  }
+  expect(await page.locator('#result-timeout').evaluate(el=>getComputedStyle(el).color)).toBe('rgb(255, 255, 255)');
+  await page.screenshot({path:info.outputPath('compact-result-warning.png')});
+});
+
+test('mobile pickup exposes photo and video anchors including a pending video',async ({page}) => {
+  await page.setViewportSize({width:390,height:844});
+  const token='a'.repeat(64); let status='pending';
+  await page.route(`**/api/photos/${token}`,route=>route.fulfill({json:{imageUrl:'/icons/icon-192.png',expiresAt:Date.now()+86400000,videoStatus:status}}));
+  await page.goto(`/p/${token}`);
+  await expect(page.locator('#pickup-content')).toBeVisible();
+  expect(await page.locator('meta[name=theme-color]').getAttribute('content')).toBe('#000000');
+  expect(await page.locator('.pickup-wordmark').evaluate(el=>getComputedStyle(el).fontFamily)).toContain('Noto Serif KR');
+  await page.getByRole('link',{name:'타임랩스 영상',exact:true}).click();
+  await expect(page.locator('#pickup-video-status')).toBeInViewport();
+  await expect(page.getByRole('link',{name:'타임랩스 영상',exact:true})).toHaveAttribute('aria-current','location');
+  await page.getByRole('link',{name:'사진',exact:true}).click();
+  await expect(page.locator('#pickup-image')).toBeInViewport();
+  status='none'; await page.reload();
+  await expect(page.locator('#pickup-content')).toBeVisible();
+  await expect(page.locator('#pickup-media-nav')).toBeHidden();
+});

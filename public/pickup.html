@@ -1,13 +1,14 @@
 <!doctype html>
 <html lang="ko">
-<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#101010"><meta name="robots" content="noindex,nofollow,noarchive"><meta name="referrer" content="no-referrer"><link rel="stylesheet" href="/styles.css"><link rel="icon" href="/icons/icon.svg" type="image/svg+xml"><title>우리의 사진 받아가기</title></head>
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#000000"><meta name="robots" content="noindex,nofollow,noarchive"><meta name="referrer" content="no-referrer"><link rel="stylesheet" href="/styles.css"><link rel="icon" href="/icons/icon.svg" type="image/svg+xml"><title>우리의 사진 받아가기</title></head>
 <body class="pickup-body">
 <main class="pickup-shell">
   <header><h1 class="pickup-wordmark">사진과 영상</h1></header>
+  <nav id="pickup-media-nav" class="pickup-media-nav" aria-label="사진과 영상 바로가기" hidden><a href="#pickup-photo-section" aria-current="location">사진</a><a href="#pickup-video-section">타임랩스 영상</a></nav>
   <div id="pickup-loading" class="upload-status" role="status">사진을 불러오고 있어요.</div>
   <section id="pickup-content" hidden>
-    <div class="pickup-preview"><img id="pickup-image" alt="우리의 네컷 사진"></div>
-    <div class="pickup-actions"><a id="pickup-download" class="button primary" download="우리의-네컷.png">사진 다운로드</a><button id="pickup-share" class="button secondary" hidden>공유 메뉴로 사진 저장</button></div>
+    <section id="pickup-photo-section" aria-label="사진"><div class="pickup-preview"><img id="pickup-image" alt="우리의 네컷 사진"></div>
+    <div class="pickup-actions"><a id="pickup-download" class="button primary" download="우리의-네컷.png">사진 다운로드</a><button id="pickup-share" class="button secondary" hidden>공유 메뉴로 사진 저장</button></div></section>
     <p class="pickup-help">아이폰의 사진 앱에 넣으려면 공유 메뉴에서<br>‘이미지 저장’ 또는 ‘비디오 저장’을 선택해 주세요.</p>
     <section class="pickup-video-section" id="pickup-video-section" hidden>
       <h2>움직이는 네컷</h2>

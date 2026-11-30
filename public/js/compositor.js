@@ -73,19 +73,22 @@ export async function compose({ layout, themeId, customFrame, message = '', scho
   const center = g.width / 2;
   if (logo) {
     const image = await loadImage(logo);
-    const maxWidth = g.width * .22, maxHeight = 80;
+    const maxWidth = g.width * .22, maxHeight = 62;
     const scale = Math.min(maxWidth / image.naturalWidth, maxHeight / image.naturalHeight);
     const w = image.naturalWidth * scale, h = image.naturalHeight * scale;
-    ctx.drawImage(image, center - w / 2, 1528 - h / 2, w, h);
+    ctx.drawImage(image, center - w / 2, 1562 - h / 2, w, h);
   }
   const text = message.trim();
   if (text) {
     fitText(ctx, text, g.width - g.margin * 2 - 16, layout === 'strip' ? 34 : 44, 18);
-    ctx.fillText(text, center, 1605, g.width - g.margin * 2);
+    // 1640 is also the optical center of the empty 1480–1800 footer.
+    ctx.fillText(text, center, 1640, g.width - g.margin * 2);
   }
   if (school.trim()) {
+    ctx.save(); ctx.globalAlpha = .68;
     fitText(ctx, school.trim(), g.width - g.margin * 2 - 16, layout === 'strip' ? 21 : 27, 14);
-    ctx.fillText(school.trim(), center, text ? 1648 : 1605, g.width - g.margin * 2);
+    ctx.fillText(school.trim(), center, text ? 1684 : 1640, g.width - g.margin * 2);
+    ctx.restore();
   }
   if (customFrame) {
     const overlay = await loadImage(customFrame.data);

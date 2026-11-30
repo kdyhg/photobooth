@@ -4,6 +4,13 @@ let metadata;
 let photoBlob;
 let videoFile;
 let pollTimer, pollStarted = Date.now();
+function syncMediaNav() {
+  const current = location.hash === '#pickup-video-section' ? location.hash : '#pickup-photo-section';
+  document.querySelectorAll('#pickup-media-nav a').forEach(link => {
+    if (link.hash === current) link.setAttribute('aria-current','location');
+    else link.removeAttribute('aria-current');
+  });
+}
 async function refreshVideo() {
   clearTimeout(pollTimer);
   $('#pickup-video-retry').hidden = true;
@@ -13,6 +20,8 @@ async function refreshVideo() {
     metadata = await response.json();
     const status = metadata.videoStatus || 'none';
     $('#pickup-video-section').hidden = status === 'none';
+    $('#pickup-media-nav').hidden = status === 'none';
+    syncMediaNav();
     $('#pickup-video-status').hidden = false;
     if (status === 'ready') {
       $('#pickup-video-status').textContent = '';
@@ -39,6 +48,7 @@ async function refreshVideo() {
     } else if (status === 'unavailable') $('#pickup-video-status').textContent = '이번 촬영의 영상은 제공되지 않아요. 사진을 저장해 주세요.';
   } catch {
     $('#pickup-video-section').hidden = false;
+    $('#pickup-media-nav').hidden = false;
     $('#pickup-video-status').textContent = '영상 정보를 불러오지 못했어요.';
     $('#pickup-video-retry').hidden = false;
   }
@@ -89,4 +99,5 @@ $('#pickup-video-share').addEventListener('click', async () => {
     if (error.name !== 'AbortError') { $('#pickup-error-note').textContent = '공유 메뉴를 열지 못했어요. 영상 다운로드를 이용해 주세요.'; $('#pickup-error-note').hidden = false; }
   } finally { button.disabled = false; }
 });
+window.addEventListener('hashchange',syncMediaNav);
 load();

@@ -1,4 +1,6 @@
 import { defineConfig } from '@playwright/test';
+// Each browser exercises PIN pairing repeatedly; keep their real rate limits isolated.
+const browsers = [{name:'chromium',port:3210},{name:'webkit',port:3211}];
 export default defineConfig({
   testDir: './tests/browser',
   timeout: 60000,
@@ -7,6 +9,6 @@ export default defineConfig({
   workers: 1,
   reporter: [['list']],
   use: { baseURL: 'http://localhost:3210', viewport: { width: 1180, height: 820 }, hasTouch: true, screenshot: 'only-on-failure', trace: 'retain-on-failure' },
-  projects: [{ name: 'chromium', use: { browserName: 'chromium' } }, { name: 'webkit', use: { browserName: 'webkit' } }],
-  webServer: { command: 'node server/index.js', url: 'http://localhost:3210/healthz', reuseExistingServer: false, env: { PORT: '3210', HOST: '127.0.0.1', DATA_DIR: './.test-data', BOOTH_PIN: 'automated-test-pin', PUBLIC_URL: '', PHOTO_TTL_HOURS: '24', TRUST_PROXY: '0' }, timeout: 20000 }
+  projects: browsers.map(({name,port})=>({name,use:{browserName:name,baseURL:`http://localhost:${port}`}})),
+  webServer: browsers.map(({name,port})=>({ command: 'node server/index.js', url: `http://localhost:${port}/healthz`, reuseExistingServer: false, env: { PORT: String(port), HOST: '127.0.0.1', DATA_DIR: `./.test-data/${name}`, BOOTH_PIN: 'automated-test-pin', PUBLIC_URL: '', PHOTO_TTL_HOURS: '24', TRUST_PROXY: '0' }, timeout: 20000 }))
 });

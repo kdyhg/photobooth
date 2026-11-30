@@ -30,6 +30,7 @@ function showScreen(next) {
   if (screen !== next) run++;
   if (next !== 'camera') detachCamera(video);
   screen = next; document.body.dataset.screen = next;
+  if (next !== 'camera') delete document.body.dataset.captureState;
   if (next === 'result') resultSession.start(); else resultSession.stop();
   if (next !== 'processing') processing.stop();
   document.querySelectorAll('main > .screen').forEach(section => { section.hidden = section.id !== `${next}-screen`; });
@@ -47,13 +48,13 @@ function freshState() { return { layout: 'strip', themeId: 'white', customId: nu
 let state = freshState();
 function fitCameraPreview() {
   if (screen !== 'camera') return;
-  const main = document.querySelector('.camera-main'), controls = $('#filter-controls'), error = $('#camera-error');
+  const main = document.querySelector('.camera-main'), controls = $('#capture-controls'), error = $('#camera-error');
   const height = Math.max(60, main.clientHeight - (controls.hidden ? 0 : controls.offsetHeight + 16) - (error.hidden ? 0 : error.offsetHeight + 14));
   const ratio = geometry(state.layout).ratio, width = Math.min(main.clientWidth, height * ratio);
   $('#camera-window').style.width = `${width}px`; $('#camera-window').style.height = `${width/ratio}px`;
 }
 const cameraResize = new ResizeObserver(fitCameraPreview);
-for (const element of [document.querySelector('.camera-main'),$('#filter-controls'),$('#camera-error')]) cameraResize.observe(element);
+for (const element of [document.querySelector('.camera-main'),$('#capture-controls'),$('#camera-error')]) cameraResize.observe(element);
 function applyBranding() {
   for (const id of ['preview-ratio','message-preview-ratio']) $(`#${id}`).textContent = state.layout === 'strip' ? '1:3' : '2:3';
   document.querySelectorAll('[data-paper]').forEach(paper => paper.style.setProperty('--paper-aspect', state.layout === 'strip' ? '1 / 3' : '2 / 3'));
@@ -151,18 +152,18 @@ function ensureRun(id) {
   if (id !== run || document.hidden || screen !== 'camera') throw new Error('촬영이 중단됐어요. 다시 촬영하기를 눌러 네 장을 다시 찍어주세요.');
 }
 function resetCaptureUI() {
+  document.body.dataset.captureState = 'preparing';
   $('#camera-error').hidden = true; $('#camera-retry').hidden = true; $('#camera-back').hidden = true;
   $('#countdown').textContent = ''; $('#camera-intro').hidden = true; $('#camera-window').classList.remove('is-intro');
   $('#camera-placeholder').hidden = false;
-  $('#filter-controls').hidden = true; $('#capture-start').hidden = true;
-  $('#capture-title').innerHTML = '우리의 순간을<br>담고 있어요.';
-  $('#capture-description').textContent = '다섯을 세면, 찰칵.';
-  $('#shot-thumbnails').replaceChildren(...Array.from({ length: 4 }, (_,i) => { const div = document.createElement('div'); div.textContent = String(i+1); return div; }));
-  $('#shot-thumbnails').dataset.filled = '0';
+  $('#filter-controls').hidden = true; $('#capture-start').hidden = true; $('#capture-controls').hidden = true;
+  $('#capture-label').hidden = true;
 }
 function renderFilters(enabled = true) {
   $('#filter-options').replaceChildren(...FILTERS.map(filter => {
-    const button = document.createElement('button'); button.type = 'button'; button.textContent = filter.name;
+    const button = document.createElement('button'); button.type = 'button';
+    const dot = document.createElement('span'); dot.className = 'filter-dot'; dot.setAttribute('aria-hidden','true');
+    button.append(dot,document.createTextNode(filter.name));
     button.dataset.filter = filter.id; button.setAttribute('aria-pressed',String(state.filterId === filter.id));
     button.disabled = !enabled;
     button.addEventListener('click', () => {
@@ -175,10 +176,11 @@ function renderFilters(enabled = true) {
   }));
 }
 function cameraFailure(error) {
+  document.body.dataset.captureState = 'error';
   readyForCapture = false; $('#capture-start').hidden = true; $('#filter-controls').hidden = true;
+  $('#capture-controls').hidden = false; $('#capture-label').hidden = true; $('#countdown').textContent = '';
   $('#camera-placeholder').hidden = true; $('#camera-error').textContent = error.message; $('#camera-error').hidden = false;
   $('#camera-intro').hidden = true; $('#camera-window').classList.remove('is-intro');
-  $('#capture-title').textContent = '다시 준비해 볼까요?'; $('#capture-description').textContent = '카메라 연결을 확인해 주세요.';
   $('#camera-retry').hidden = false; $('#camera-back').hidden = false;
   fitCameraPreview();
 }
@@ -205,9 +207,9 @@ async function prepareCapture() {
     }});
     renderFilters(available); $('#filter-note').hidden = available;
     $('#camera-placeholder').hidden = true; $('#filter-controls').hidden = false;
+    $('#capture-controls').hidden = false; document.body.dataset.captureState = 'ready';
     $('#capture-start').hidden = false; $('#camera-back').hidden = false;
-    $('#capture-title').textContent = '색감을 골라 주세요.'; $('#capture-description').textContent = '';
-    $('#capture-label').textContent = '필터 선택'; readyForCapture = true;
+    readyForCapture = true;
     fitCameraPreview();
   } catch (error) { if (screen === 'camera') cameraFailure(error); else toast(error.message); }
   finally { preparing = false; $('#settings-open').disabled = capturing || screen === 'processing'; $('#scene-transition').classList.remove('active'); }
@@ -220,8 +222,8 @@ async function beginCapture() {
   videoSkipped = revealing = false; photoError = videoError = '';
   $('#processing-error').hidden = true; $('#processing-back').hidden = true;
   capturing = true; $('#settings-open').disabled = true; state.shots = []; state.capturedAt = null;
+  document.body.dataset.captureState = 'intro'; $('#capture-controls').hidden = true;
   $('#filter-controls').hidden = true; $('#capture-start').hidden = true; $('#camera-back').hidden = true;
-  $('#capture-title').innerHTML = '우리의 순간을<br>담고 있어요.'; $('#capture-description').textContent = '다섯을 세면, 찰칵.';
   fitCameraPreview();
   try {
     const id = ++run;
@@ -230,6 +232,7 @@ async function beginCapture() {
     $('#camera-intro').hidden = false; $('#camera-intro').dataset.startedAt = String(performance.now());
     await delay(2000); ensureRun(id);
     $('#camera-intro').hidden = true; frame.classList.remove('is-intro');
+    document.body.dataset.captureState = 'capturing'; $('#capture-label').hidden = false;
     timelapse = startTimelapse(video, geometry(state.layout).ratio, settings.mirror);
     videoExpected = !!timelapse;
     for (let i = 0; i < 4; i++) {
@@ -243,8 +246,6 @@ async function beginCapture() {
       if (i === 0) state.capturedAt = Date.now();
       const shot = capture(video, geometry(state.layout).ratio, settings.mirror); state.shots.push(shot);
       timelapse?.endShot();
-      const image = document.createElement('img'); image.alt = `${i+1}번째 촬영 사진`; image.src = shot.toDataURL('image/jpeg',.55);
-      $('#shot-thumbnails').children[i].replaceChildren(image); $('#shot-thumbnails').dataset.filled = String(i+1);
       $('#flash').classList.remove('active'); void $('#flash').offsetWidth; $('#flash').classList.add('active');
       await delay(150);
     }
@@ -310,7 +311,7 @@ async function uploadResult() {
     $('#qr-image').src = result.qr; await $('#qr-image').decode();
     if (screen !== 'processing' || expectedUploadId !== uploadId) return;
     $('#qr-image').hidden = false; $('#qr-placeholder').hidden = true; uploaded = true;
-    $('#expiry-label').textContent = `${new Date(result.expiresAt).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})}까지 저장 가능`;
+    $('#expiry-label').textContent = `${new Date(result.expiresAt).toLocaleString('ko-KR',{timeZone:'Asia/Seoul',year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true})}까지 저장 가능`;
     processing.update('photo',1); uploadMovie(); revealResultWhenReady();
   } catch (error) {
     if (screen !== 'processing' || expectedUploadId !== uploadId) return;
@@ -391,7 +392,6 @@ function resetSession() {
   resultBlob = null; uploadId = null; uploaded = false;
   if (resultObjectUrl) URL.revokeObjectURL(resultObjectUrl); resultObjectUrl = null;
   $('#result-image').removeAttribute('src'); $('#qr-image').removeAttribute('src'); $('#next-team').disabled = false;
-  $('#shot-thumbnails').replaceChildren();
   $('#message').value = ''; $('#message-count').textContent = '0 / 20';
   showScreen('welcome');
 }
@@ -443,6 +443,7 @@ function openSettings() {
   settingsTab('connection');
   hero?.setActive(false);
   $('#settings-dialog').showModal();
+  $('#settings-title').focus({preventScroll:true});
   refreshSession().catch(error => { $('#pair-status').textContent = error.message; });
 }
 let settingsTaps = 0, lastSettingsTap = 0;
@@ -460,6 +461,7 @@ document.querySelectorAll('[data-guide-layout]').forEach(button => button.addEve
   $('#frame-guide-title').textContent = layout === 'strip' ? '세로 프레임 · 600×1800' : '모아 프레임 · 1200×1800';
   $('#frame-guide-image').src = `/templates/${layout}-frame.svg`;
   $('#frame-guide-dialog').showModal();
+  $('#frame-guide-title').focus({preventScroll:true});
 }));
 for (const id of ['frame-guide-close','frame-guide-back']) $(`#${id}`).addEventListener('click', () => $('#frame-guide-dialog').close());
 $('#pair-button').addEventListener('click', async () => {

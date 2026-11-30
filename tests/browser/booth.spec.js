@@ -110,7 +110,7 @@ test('six local Three.js objects mount, stop immediately outside welcome and res
   expect(await page.locator('body').evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(0, 0, 0)');
   await expect(page.locator('footer')).toHaveCount(0);
   await expect(page.locator('.wordmark')).toHaveCount(0);
-  await expect(page.locator('.welcome-copy p')).toHaveCount(0);
+  await expect(page.locator('.welcome-copy .eyebrow')).toHaveText('PHOTO BOOTH');
   expect(await page.locator('h1').first().evaluate(el => getComputedStyle(el).fontFamily)).toContain('Noto Serif KR');
   expect(await page.locator('.touch-cue').evaluate(el => getComputedStyle(el).animationName)).toBe('touch-blink');
   const available = await page.locator('#hero-stage').getAttribute('data-render-state') !== 'unavailable';
@@ -153,6 +153,10 @@ test('three wizard pages fit iPad landscapes, preserve back navigation and suppo
   await page.locator('#frame-next').click();
   await expect(page.locator('.caption-highlight')).toBeVisible(); await expect(page.getByText('여기에 문구가 들어가요')).toBeVisible();
   await page.locator('#message').fill('친구야, 우리 오래 보자!');
+  expect(await page.locator('#message').evaluate(el => getComputedStyle(el).outlineStyle)).toBe('none');
+  expect(await page.locator('#message').evaluate(el => getComputedStyle(el).fontFamily)).toContain('Apple SD Gothic Neo');
+  const guide = await page.locator('.caption-highlight').evaluate(el => ({top:el.offsetTop,height:el.offsetHeight,paper:el.parentElement.clientHeight}));
+  expect((guide.top+guide.height/2)/guide.paper).toBeCloseTo(1640/1800,2);
   await page.locator('#message').dispatchEvent('keydown',{key:'Enter',isComposing:true,keyCode:229});
   await expect(page.locator('#message')).toBeFocused();
   await expect(page.locator('[data-design-step="3"]')).toBeVisible();
@@ -176,12 +180,12 @@ test('four fixed countdowns produce a framed four-pane movie and reveal QR only 
   await page.locator('#message').fill('우리의 멋진 하루');
   await page.evaluate(() => {
     window.__timing = [];
-    const countdown = document.querySelector('#countdown'), slots = document.querySelector('#shot-thumbnails');
+    const countdown = document.querySelector('#countdown');
     new MutationObserver(() => {
-      const text = countdown.textContent, shot = countdown.dataset.shot, filled = slots.dataset.filled;
-      const key = `${shot}:${text}:${filled}`;
-      if (window.__timing.at(-1)?.key !== key) window.__timing.push({key,text,shot,filled,time:performance.now()});
-    }).observe(document.querySelector('#camera-screen'),{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['data-shot','data-filled']});
+      const text = countdown.textContent, shot = countdown.dataset.shot;
+      const key = `${shot}:${text}`;
+      if (window.__timing.at(-1)?.key !== key) window.__timing.push({key,text,shot,time:performance.now()});
+    }).observe(countdown,{subtree:true,childList:true,characterData:true,attributes:true,attributeFilter:['data-shot']});
   });
   let releaseUpload;
   const gate = new Promise(resolve => { releaseUpload = resolve; });
@@ -195,6 +199,9 @@ test('four fixed countdowns produce a framed four-pane movie and reveal QR only 
   expect(Date.now()-clickAt).toBeGreaterThanOrEqual(280);
   await page.locator('#capture-start').click();
   await expect(page.locator('#camera-intro')).toBeVisible();
+  await expect(page.locator('#capture-controls')).toBeHidden();
+  await expect(page.locator('#capture-label')).toBeHidden();
+  await expect(page.locator('.topbar')).toBeHidden();
   await expect(page.locator('#hero-stage')).toHaveAttribute('data-render-state',/paused|unavailable/);
   expect(Date.now()-clickAt).toBeGreaterThanOrEqual(280);
   expect(await page.locator('#camera-video').evaluate(el => getComputedStyle(el).filter)).toBe('blur(16px)');
@@ -202,6 +209,9 @@ test('four fixed countdowns produce a framed four-pane movie and reveal QR only 
   await page.screenshot({path:info.outputPath('05-camera-intro.png')});
   await expect(page.locator('#countdown')).toHaveText('5');
   await expect(page.locator('#camera-intro')).toBeHidden();
+  await expect(page.locator('#capture-label')).toHaveText('1 / 4');
+  await expect(page.locator('#capture-label')).toBeVisible();
+  expect(await page.locator('#countdown').evaluate(el => getComputedStyle(el).fontWeight)).toBe('400');
   await page.screenshot({path:info.outputPath('06-camera-countdown.png')});
   await expect(page.locator('#processing-screen')).toBeVisible({timeout:28000});
   if (await page.locator('#camera-filtered').getAttribute('data-filter')) await expect(page.locator('#camera-filtered')).toHaveAttribute('data-render-state','disposed');
@@ -239,7 +249,17 @@ test('four fixed countdowns produce a framed four-pane movie and reveal QR only 
   await expect(page.locator('#result-screen')).toBeVisible({timeout:25000});
   await expect(page.locator('#processing-percent')).toHaveText('100%');
   await expect(page.locator('#qr-image')).toBeVisible(); await expect(page.locator('#qr-placeholder')).toBeHidden();
+  await expect(page.locator('#expiry-label')).toHaveText(/\d{4}\. \d{1,2}\. \d{1,2}\. (오전|오후) \d{1,2}:\d{2}까지 저장 가능/);
+  await expect(page.locator('.topbar')).toBeVisible();
   await noOverflow(page); await page.screenshot({path:info.outputPath('07-result-qr.png')});
+  await page.setViewportSize({width:932,height:600});
+  await expect(page.locator('#qr-title')).toBeVisible();
+  const qrBox = await page.locator('.qr-box').boundingBox(), details = await page.locator('.qr-details').boundingBox();
+  expect(qrBox.x+qrBox.width).toBeLessThan(details.x);
+  await expect(page.locator('#next-team')).toBeInViewport({ratio:1});
+  await page.locator('#result-timeout').evaluate(el=>el.hidden=false);
+  await page.screenshot({path:info.outputPath('compact-ready-warning.png')});
+  await page.locator('#result-timeout').evaluate(el=>el.hidden=true);
   const phone = await context.newPage(); await phone.setViewportSize({width:390,height:844}); await phone.goto(data.url);
   await expect(phone.locator('#pickup-content')).toBeVisible();
   const [download] = await Promise.all([phone.waitForEvent('download'),phone.locator('#pickup-download').click()]);
@@ -251,6 +271,12 @@ test('four fixed countdowns produce a framed four-pane movie and reveal QR only 
   expect(resultSet).toContain(await page.locator('#result-greeting').textContent());
   if (await canRecord(page)) {
     await expect(phone.locator('#pickup-video')).toBeVisible({timeout:10000});
+    await expect(phone.getByRole('link',{name:'타임랩스 영상',exact:true})).toBeVisible();
+    await phone.getByRole('link',{name:'타임랩스 영상',exact:true}).click();
+    await expect(phone.locator('#pickup-video-section h2')).toBeInViewport();
+    await expect(phone.getByRole('link',{name:'타임랩스 영상',exact:true})).toHaveAttribute('aria-current','location');
+    await phone.getByRole('link',{name:'사진',exact:true}).click();
+    await expect(phone.locator('#pickup-image')).toBeInViewport();
     const clip = phone.locator('#pickup-video');
     await clip.evaluate(video => new Promise((resolve,reject) => {
       video.onloadedmetadata = resolve; video.onerror = reject;
@@ -304,13 +330,18 @@ test('four fixed countdowns produce a framed four-pane movie and reveal QR only 
 
 test('live filter selection waits for start and fits landscape iPads without changing the camera crop',async ({page},info) => {
   await syntheticCamera(page); await pair(page); await design(page); await chooseCamera(page);
+  await expect(page.locator('.capture-sidebar,.shot-thumbnails')).toHaveCount(0);
   await expect(page.locator('#countdown')).toHaveText(''); await expect(page.locator('#camera-intro')).toBeHidden();
   const available = await page.locator('#camera-filtered').getAttribute('data-render-state') === 'active';
   for (const size of [{width:1180,height:820},{width:1024,height:768},{width:932,height:600}]) {
     await page.setViewportSize(size);
     await expect(page.locator('#capture-start')).toBeInViewport({ratio:1});
     await expect(page.locator('#filter-options')).toBeInViewport({ratio:1}); await noOverflow(page);
+    await expect(page.locator('#camera-back')).toBeInViewport({ratio:1});
     const box = await page.locator('#camera-window').boundingBox();
+    expect(box.x+box.width/2).toBeCloseTo(size.width/2,0);
+    const controls = await page.locator('#capture-controls').boundingBox();
+    expect(controls.y).toBeGreaterThanOrEqual(box.y+box.height);
     const ratio = await page.evaluate(async () => (await import('/js/compositor.js')).geometry('strip').ratio);
     expect(box.width/box.height).toBeCloseTo(ratio,2);
   }
@@ -319,6 +350,10 @@ test('live filter selection waits for start and fits landscape iPads without cha
       await page.locator(`#filter-options [data-filter="${id}"]`).click();
       await expect(page.locator('#camera-filtered')).toHaveAttribute('data-filter',id);
       await expect(page.locator(`#filter-options [data-filter="${id}"]`)).toHaveAttribute('aria-pressed','true');
+      const selected = page.locator(`#filter-options [data-filter="${id}"]`);
+      expect(await selected.evaluate(el => getComputedStyle(el).backgroundColor)).toBe('rgb(255, 255, 255)');
+      expect(await selected.evaluate(el => getComputedStyle(el).color)).toBe('rgb(0, 0, 0)');
+      await expect(selected.locator('.filter-dot')).toBeVisible();
     }
     const pixel = await page.evaluate(async () => {
       const {capture} = await import('/js/camera.js'), {geometry} = await import('/js/compositor.js');
@@ -369,6 +404,7 @@ test('both frame guides stay inside the kiosk and always return to unsaved setti
   for (const [index,layout] of ['strip','grid'].entries()) {
     await page.locator(`[data-guide-layout="${layout}"]`).click();
     await expect(page.locator('#frame-guide-dialog')).toBeVisible();
+    await expect(page.locator('#frame-guide-title')).toBeFocused();
     expect(new URL(page.url()).pathname).toBe('/');
     await expect.poll(() => page.locator('#frame-guide-image').evaluate(image => image.naturalWidth)).toBe(layout === 'strip' ? 600 : 1200);
     await page.setViewportSize({width:932,height:600});
@@ -415,6 +451,9 @@ test('denied camera permission shows recovery and only a dead track causes a new
   await syntheticCamera(page,{denied:true}); await pair(page); await design(page);
   await page.locator('#message').fill('메시지 유지'); await page.locator('#design-next').click();
   await expect(page.locator('#camera-error')).toContainText('카메라 접근을 허용'); await expect(page.locator('#camera-retry')).toBeVisible();
+  await page.setViewportSize({width:932,height:600});
+  await expect(page.locator('#camera-retry')).toBeInViewport({ratio:1});
+  await expect(page.locator('#camera-back')).toBeInViewport({ratio:1});
   await page.locator('#camera-back').click(); await expect(page.locator('#message')).toHaveValue('메시지 유지');
   await page.evaluate(() => { window.__denyCamera = false; });
   await chooseCamera(page); await page.locator('#capture-start').click(); await expect(page.locator('#camera-intro')).toBeVisible();
