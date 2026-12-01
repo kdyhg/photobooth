@@ -2,6 +2,7 @@
 import express from 'express';
 import { createApp } from './server/app.js';
 import { blobStorage } from './server/storage.js';
+import { waitUntil } from '@vercel/functions';
 
 const app = express();
 let initialization;
@@ -21,6 +22,6 @@ async function initialize() {
   if (!SESSION_SECRET || SESSION_SECRET.length < 32) throw new Error('SESSION_SECRET must have at least 32 characters.');
   const ttlMs = Number(PHOTO_TTL_HOURS || 24) * 3600000;
   const storage = await blobStorage({ ttlMs });
-  return createApp({ storage, pin: BOOTH_PIN, secret: SESSION_SECRET, publicUrl: PUBLIC_URL || '', ttlMs, trustProxy: true });
+  return createApp({ storage, pin: BOOTH_PIN, secret: SESSION_SECRET, publicUrl: PUBLIC_URL || '', ttlMs, trustProxy: true, scheduleBackground:waitUntil });
 }
 export default app;

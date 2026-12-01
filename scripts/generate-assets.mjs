@@ -30,15 +30,14 @@ for (const [filename, size] of [['icon-192.png', 192], ['icon-512.png', 512], ['
   await writeFile(`public/icons/${filename}`, image);
 }
 await writeFile('public/icons/icon.svg', '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="20" fill="#171717"/><g fill="#f4f3ec"><path d="M27 23h20v24H27zM53 23h20v24H53zM27 53h20v24H27zM53 53h20v24H53z"/></g></svg>');
-for (const layout of ['strip', 'grid']) {
+for (const layout of ['strip', 'grid', 'zigzag', 'poster', 'postcard']) {
   const g = geometry(layout);
   let slots = '';
   for (let i = 0; i < 4; i++) {
-    const x = g.margin + (i % g.columns) * (g.photoWidth + g.gap);
-    const y = g.margin + Math.floor(i / g.columns) * (g.photoHeight + g.gap);
+    const {x,y} = g.slots[i];
     slots += `<rect x="${x}" y="${y}" width="${g.photoWidth}" height="${g.photoHeight}" fill="#ddd" stroke="#777" stroke-dasharray="10 8"/><text x="${x + g.photoWidth / 2}" y="${y + g.photoHeight / 2}" text-anchor="middle" font-size="32">PHOTO ${i + 1} · TRANSPARENT</text>`;
   }
-  const guide = `<svg xmlns="http://www.w3.org/2000/svg" width="${g.width}" height="${g.height}" viewBox="0 0 ${g.width} ${g.height}"><rect width="100%" height="100%" fill="#f7f6f1"/>${slots}<rect x="${g.margin}" y="1490" width="${g.width - g.margin * 2}" height="280" fill="#e1e9d4" stroke="#777" stroke-dasharray="10 8"/><g text-anchor="middle" font-family="sans-serif" fill="#333"><text x="${g.width / 2}" y="1550" font-size="25">SCHOOL LOGO</text><text x="${g.width / 2}" y="1625" font-size="26">CUSTOM MESSAGE</text><text x="${g.width / 2}" y="1700" font-size="20">Keep this area transparent.</text></g></svg>`;
+  const guide = `<svg xmlns="http://www.w3.org/2000/svg" width="${g.width}" height="${g.height}" viewBox="0 0 ${g.width} ${g.height}"><rect width="100%" height="100%" fill="#f7f6f1"/>${slots}<rect x="${g.margin}" y="${g.footerTop+4}" width="${g.width - g.margin * 2}" height="${g.height-g.footerTop-g.margin-4}" fill="#e1e9d4" stroke="#777" stroke-dasharray="10 8"/><g text-anchor="middle" font-family="sans-serif" fill="#333"><text x="${g.width/2}" y="${g.footer.logoY}" font-size="22">SCHOOL LOGO</text><text x="${g.width/2}" y="${g.footer.messageY}" font-size="26">CUSTOM MESSAGE</text><text x="${g.width/2}" y="${g.footer.schoolY}" font-size="18">SCHOOL / EVENT</text><text x="${g.footer.dateX}" y="${g.footer.dateY}" text-anchor="end" font-size="16">YYYY.MM.DD</text></g></svg>`;
   await writeFile(`public/templates/${layout}-frame.svg`, guide);
   // An actual transparent overlay, distinct from the annotated design guide.
   await writeFile(`public/templates/${layout}-overlay.png`, png(g.width, g.height, (x, y) => {

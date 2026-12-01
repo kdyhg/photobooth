@@ -1,4 +1,20 @@
-import { expect } from '@playwright/test';
+import { test as base, expect } from '@playwright/test';
+import {rm,mkdtemp} from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+// Isolated trusted-proxy client addresses preserve production PIN rate limits.
+export const test=base.extend({extraHTTPHeaders:async({},use,info)=>{
+  let hash=0;for(const c of info.testId)hash=(hash*31+c.charCodeAt(0))>>>0;
+  await use({'X-Forwarded-For':`198.18.${hash>>>8&255}.${hash&255}`});
+}});
+// Windows WebKit private contexts reject IDB Blobs. Normal profiles on a Unicode
+// path also fail to retain native HTTP cookies, so use its ASCII TEMP directory.
+export const storageTest=test.extend({context:async({playwright,browserName,baseURL,viewport,extraHTTPHeaders},use,info)=>{
+  const prefix=path.join(path.resolve(os.tmpdir()),'photobooth-browser-'),profile=await mkdtemp(prefix);
+  let context;
+  try{context=await playwright[browserName].launchPersistentContext(profile,{headless:true,baseURL,viewport,hasTouch:true,serviceWorkers:'block',extraHTTPHeaders});await use(context);}
+  finally{await context?.close().catch(()=>{});if(!path.resolve(profile).startsWith(prefix))throw new Error('Unexpected test profile path');await rm(profile,{recursive:true,force:true,maxRetries:3,retryDelay:100});}
+}});
 
 export async function syntheticCamera(page, { denied = false } = {}) {
   await page.addInitScript(({ denied }) => {
@@ -20,7 +36,7 @@ export async function syntheticCamera(page, { denied = false } = {}) {
       const ctx = canvas.getContext('2d'); let frame = 0;
       function paint() {
         const shot = Number(document.querySelector('#countdown')?.dataset.shot || 0);
-        ctx.fillStyle = '#788292'; ctx.fillRect(0,0,1280,720); ctx.fillStyle = ['#cbd3df','#a43e45','#3b6cb8','#4d986a','#cf9d45'][shot]; ctx.fillRect(160,80,960,560);
+        ctx.fillStyle = '#788292'; ctx.fillRect(0,0,1280,720); ctx.fillStyle = ['#cbd3df','#a43e45','#3b6cb8','#4d986a','#cf9d45','#9764c4','#329baf'][shot]; ctx.fillRect(160,80,960,560);
         ctx.fillStyle = '#273242'; ctx.font = '70px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('TEST CAMERA',640,330);
         ctx.fillStyle = '#ffffff'; ctx.fillRect(300+(frame%53)*10,450,60,120);
         ctx.fillStyle = '#273242';
@@ -69,15 +85,23 @@ export async function pair(page) {
   await expect(page.locator('#hero-stage')).not.toHaveAttribute('data-render-state','initializing');
   await openSettings(page);
   await page.getByLabel('운영 PIN',{exact:true}).fill('automated-test-pin');
-  await page.getByRole('button',{name:'기기 연결',exact:true}).click();
+  const [response]=await Promise.all([page.waitForResponse(response=>response.url().endsWith('/api/pair')),page.getByRole('button',{name:'기기 연결',exact:true}).click()]);
+  expect(response.status(),await response.text()).toBe(200);
+  expect((await page.context().cookies()).some(cookie=>cookie.name==='booth_session'),'browser retains the pairing cookie').toBe(true);
   await expect(page.locator('#pair-status')).toContainText('연결되어');
+  await page.locator('#setting-capture-mode').selectOption('quick4');
   await expect(page.locator('.unpaired-dot')).toBeHidden();
   await page.getByRole('tab',{name:'학교와 로고'}).click();
   await page.locator('#setting-school').fill('우리학교 학예회');
   await page.getByRole('button',{name:'설정 저장',exact:true}).click();
+  await expect(page.locator('#settings-dialog')).toBeHidden();
 }
 export async function openSettings(page) {
-  await page.locator('#settings-open').click({clickCount:5,delay:20});
+  await expect(page.locator('#hero-stage')).not.toHaveAttribute('data-render-state','initializing');
+  await expect(page.locator('#settings-open')).toBeEnabled();
+  // Keep setup independent from host input latency; the dedicated hotspot test
+  // separately exercises four/five real pointer clicks and consecutive-tap reset.
+  await page.locator('#settings-open').evaluate(button=>{for(let i=0;i<5;i++)button.click();});
   await expect(page.locator('#settings-dialog')).toBeVisible();
 }
 export async function welcome(page) {

@@ -4,6 +4,7 @@ import { createHmac, createHash, timingSafeEqual, randomBytes } from 'node:crypt
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fileStorage } from './storage.js';
+import { createDriveBackup } from './drive-backup.js';
 
 const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
 const TOKEN = /^[a-f0-9]{64}$/;
@@ -17,7 +18,7 @@ function downloadStamp(createdAt) {
   return `${part('year')}${part('month')}${part('day')}-${part('hour')}${part('minute')}`;
 }
 
-export async function createApp({ dataDir, storage, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false }) {
+export async function createApp({ dataDir, storage, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false, scheduleBackground = () => {}, driveBackup = createDriveBackup() }) {
   if (!pin || pin.length < 6) throw new Error('BOOTH_PIN must have at least 6 characters.');
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new Error('PHOTO_TTL_HOURS must be positive.');
   let publicOrigin = '';
@@ -28,6 +29,11 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     publicOrigin = parsed.origin;
   }
   storage ||= await fileStorage(dataDir);
+  function backup(id,bytes,type,meta,kind){
+    if(!driveBackup.enabled)return;
+    const job=Promise.resolve().then(()=>driveBackup.backup({id,bytes,type,createdAt:meta.createdAt,kind})).catch(error=>console.error('Drive backup failed:',error.message));
+    try{scheduleBackground(job);}catch(error){console.error('Drive scheduling failed:',error.message);}
+  }
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', trustProxy ? 1 : false);
@@ -103,7 +109,7 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
   function pngDimensions(bytes) {
     if (!Buffer.isBuffer(bytes) || bytes.length < 57 || bytes.length > 12 * 1024 * 1024 || !bytes.subarray(0, 8).equals(pngSignature) || bytes.toString('ascii', 12, 16) !== 'IHDR' || bytes.toString('ascii', bytes.length - 8, bytes.length - 4) !== 'IEND') throw Object.assign(new Error('올바른 PNG 사진이 아니에요.'), { status: 400 });
     const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
-    if (![600, 1200].includes(width) || height !== 1800) throw Object.assign(new Error('사진 크기가 올바르지 않아요.'), { status: 400 });
+    if (!((width===600||width===1200)&&height===1800 || width===1800&&height===1200)) throw Object.assign(new Error('사진 크기가 올바르지 않아요.'), { status: 400 });
     return { width, height };
   }
   async function photoResponse(req, id, meta) {
@@ -157,6 +163,7 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
         try { dimensions = pngDimensions(bytes); } catch (error) { await storage.remove(id); throw error; }
         meta = { createdAt: Date.now(), expiresAt: Date.now() + ttlMs, ...dimensions, videoStatus: req.body?.expectVideo ? 'pending' : 'none' };
         await storage.saveMetadata(id, meta);
+        backup(id,bytes,'image/png',meta,'photo');
       }
       res.status(201).json(await photoResponse(req, id, meta));
     });
@@ -166,9 +173,11 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     });
     app.post('/api/videos/complete',sameOrigin,requireBooth,express.json({limit:'2kb'}),async (req,res) => {
       const {id,meta} = await ownedPhoto(req), type = videoType(req.body?.contentType);
+      if(meta.videoStatus==='ready')return res.status(201).json({ready:true,existing:true});
       const bytes = await storage.readVideo(id,type);
       try { validateVideo(bytes,type); } catch (error) { await storage.removeVideo(id,type); throw error; }
       await storage.saveMetadata(id,{...meta,videoStatus:'ready',videoContentType:type});
+      backup(id,bytes,type,meta,'timelapse');
       res.status(201).json({ready:true});
     });
   }
@@ -181,14 +190,17 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     if (!meta) {
       meta = { createdAt: Date.now(), expiresAt: Date.now() + ttlMs, width, height, videoStatus: req.get('x-expect-video') === '1' ? 'pending' : 'none' };
       await storage.save(id, bytes, meta);
+      backup(id,bytes,'image/png',meta,'photo');
     }
     res.status(201).json(await photoResponse(req, id, meta));
   });
   app.post('/api/videos',sameOrigin,requireBooth,rateLimit('video-upload',180,3600000),express.raw({type:['video/mp4','video/webm'],limit:'12mb',inflate:false}),async (req,res) => {
     const {id,meta} = await ownedPhoto(req), type = videoType(req.get('content-type')?.split(';')[0]);
+    if(meta.videoStatus==='ready')return res.status(201).json({ready:true,existing:true});
     validateVideo(req.body,type);
     await storage.saveVideo(id,req.body,type);
     await storage.saveMetadata(id,{...meta,videoStatus:'ready',videoContentType:type});
+    backup(id,req.body,type,meta,'timelapse');
     res.status(201).json({ready:true});
   });
   app.post('/api/videos/unavailable',sameOrigin,requireBooth,express.json({limit:'2kb'}),async (req,res) => {

@@ -1,7 +1,66 @@
-import { test, expect } from '@playwright/test';
+import { expect } from '@playwright/test';
 import path from 'node:path';
 
-import {syntheticCamera,pair,openSettings,welcome,design,chooseCamera,noOverflow,errorsOn,canRecord} from './helpers.js';
+import {test,storageTest,syntheticCamera,pair,openSettings,welcome,design,chooseCamera,noOverflow,errorsOn,canRecord} from './helpers.js';
+
+test('default six captures map the chosen order to both final photo and movie and release rejected stills',async({page},info)=>{
+  test.setTimeout(120000);await syntheticCamera(page);await pair(page);await openSettings(page);
+  await page.locator('#setting-capture-mode').selectOption('pick6');await page.getByRole('button',{name:'설정 저장',exact:true}).click();await expect(page.locator('#settings-dialog')).toBeHidden();
+  await design(page,'postcard');await page.locator('#message').fill('여섯 장 중 우리의 네컷');await chooseCamera(page);
+  await page.locator('#guide-grid-toggle').click();await expect(page.locator('#camera-guide-grid')).toBeVisible();
+  await page.evaluate(()=>{window.__capturedStills=[];const blob=HTMLCanvasElement.prototype.toBlob;HTMLCanvasElement.prototype.toBlob=function(...args){if(this.width===1000&&!window.__capturedStills.includes(this))window.__capturedStills.push(this);return blob.apply(this,args);};});
+  await page.locator('#capture-start').click();await expect(page.locator('#capture-progress')).toHaveText('1 / 6');await expect(page.locator('.shot-dots i')).toHaveCount(6);
+  await expect(page.locator('#select-screen')).toBeVisible({timeout:45000});await expect(page.locator('.shot-choice')).toHaveCount(6);await expect(page.locator('#selection-confirm')).toBeDisabled();await noOverflow(page);
+  for(const i of [2,0,5,1])await page.locator('.shot-choice').nth(i).click();
+  await page.locator('.shot-choice').nth(0).click();await expect(page.locator('.shot-choice').nth(5).locator('.selection-order')).toHaveText('2');await page.locator('.shot-choice').nth(0).click();
+  await page.locator('#selection-reset').click();for(const i of [2,0,5,1])await page.locator('.shot-choice').nth(i).click();
+  const colors=await page.locator('.shot-choice canvas').evaluateAll(canvases=>[2,0,5,1].map(i=>{const c=canvases[i];return Array.from(c.getContext('2d').getImageData(Math.floor(c.width*.2),Math.floor(c.height*.15),1,1).data).slice(0,3);}));
+  await page.screenshot({path:info.outputPath('six-shot-selection.png')});
+  const response=page.waitForResponse(r=>r.url().endsWith('/api/photos')&&r.request().method()==='POST');await page.locator('#selection-confirm').click();await expect(page.locator('#processing-screen')).toBeVisible();
+  const stills=await page.evaluate(()=>window.__capturedStills.map(c=>c.width));if(stills.length===6){expect(stills[3]).toBe(0);expect(stills[4]).toBe(0);}await expect(page.locator('.shot-choice')).toHaveCount(0);
+  const data=await(await response).json();await expect(page.locator('#result-screen')).toBeVisible({timeout:25000});
+  const photo=await page.locator('#result-image').evaluate(async image=>{await image.decode();const c=document.createElement('canvas');c.width=image.naturalWidth;c.height=image.naturalHeight;const ctx=c.getContext('2d');ctx.drawImage(image,0,0);const g=(await import('/js/compositor.js')).geometry('postcard');return {size:[c.width,c.height],colors:g.slots.map(s=>Array.from(ctx.getImageData(Math.floor(s.x+g.photoWidth*.2),Math.floor(s.y+g.photoHeight*.15),1,1).data).slice(0,3))};});
+  expect(photo.size).toEqual([1800,1200]);photo.colors.forEach((rgb,i)=>rgb.forEach((c,j)=>expect(Math.abs(c-colors[i][j])).toBeLessThan(4)));
+  if(await canRecord(page)){
+    const actual=await page.evaluate(async url=>{const meta=await(await fetch('/api/photos/'+url.split('/').at(-1))).json();const v=document.createElement('video');v.muted=true;v.src=meta.videoUrl;await new Promise((resolve,reject)=>{v.onloadeddata=resolve;v.onerror=reject;});await v.play();v.pause();await new Promise(resolve=>{v.onseeked=resolve;v.currentTime=1;});const c=document.createElement('canvas');c.width=v.videoWidth;c.height=v.videoHeight;const ctx=c.getContext('2d');ctx.drawImage(v,0,0);const g=(await import('/js/compositor.js')).geometry('postcard'),scale=c.width/g.width;return {size:[c.width,c.height],colors:g.slots.map(s=>Array.from(ctx.getImageData(Math.floor((s.x+g.photoWidth*.2)*scale),Math.floor((s.y+g.photoHeight*.15)*scale),1,1).data).slice(0,3))};},data.url);
+    expect(actual.size).toEqual([960,640]);actual.colors.forEach((rgb,i)=>rgb.forEach((c,j)=>expect(Math.abs(c-colors[i][j])).toBeLessThan(20)));
+  }
+  await page.screenshot({path:info.outputPath('postcard-result.png')});await page.locator('#next-team').click();await openSettings(page);await expect(page.locator('#team-count')).toHaveText('오늘/누적 이용 팀 수: 1팀');await page.locator('#counter-reset').click();await expect(page.locator('#team-count')).toHaveText('오늘/누적 이용 팀 수: 0팀');
+});
+
+test('operator test mode completes locally without issuing a QR or counting a real team',async({page},info)=>{
+  test.setTimeout(120000);await syntheticCamera(page);await pair(page);await openSettings(page);await page.locator('#setting-test-mode').selectOption('true');await page.getByRole('button',{name:'설정 저장',exact:true}).click();await expect(page.locator('#settings-dialog')).toBeHidden();
+  let uploads=0;page.on('request',req=>{if(req.method()==='POST'&&/\/api\/(photos|videos)/.test(req.url()))uploads++;});
+  await design(page,'zigzag');await chooseCamera(page);await page.locator('#capture-start').click();await expect(page.locator('#result-screen')).toBeVisible({timeout:55000});await expect(page.locator('#result-ready-note')).toHaveText('테스트 모드 (QR 미발급)');await expect(page.locator('#qr-area')).toBeHidden();expect(uploads).toBe(0);
+  await page.screenshot({path:info.outputPath('test-mode-result.png')});await page.locator('#next-team').click();await openSettings(page);await expect(page.locator('#team-count')).toHaveText('오늘/누적 이용 팀 수: 0팀');
+});
+
+test('five format cards and independent background-design controls fit the compact kiosk',async({page},info)=>{
+  await syntheticCamera(page);await pair(page);await welcome(page);await page.setViewportSize({width:932,height:600});await expect(page.locator('.layout-option')).toHaveCount(5);await noOverflow(page);await page.screenshot({path:info.outputPath('five-layouts.png')});
+  for(const layout of ['strip','grid','zigzag','poster','postcard']){
+    await page.locator(`[data-layout=${layout}]`).click();await page.locator('#shape-next').click();await page.getByRole('button',{name:'스카이 블루',exact:true}).click();await page.locator('[data-overlay=comic]').click();await expect(page.getByRole('button',{name:'스카이 블루',exact:true})).toHaveAttribute('aria-pressed','true');await noOverflow(page);await expect(page.locator('#design-preview')).toBeInViewport({ratio:1});
+    await page.locator('#frame-next').click();if(layout==='poster')await expect(page.locator('[data-date-position=top-center]')).toHaveAttribute('aria-pressed','true');
+    await page.locator('[data-caption-font=serif]').click();await page.locator('.message-presets button').first().click();await expect(page.locator('#message-clear')).toBeVisible();await page.locator('#message-clear').click();await expect(page.locator('#message')).toHaveValue('');await noOverflow(page);
+    if(layout==='postcard')await page.screenshot({path:info.outputPath('postcard-caption.png')});await page.locator('#message-back').click();await page.locator('#frame-back').click();
+  }
+});
+
+storageTest('frame management stores Blobs and keeps the selected background for a complete custom design',async({page},info)=>{
+  test.setTimeout(120000);
+  await syntheticCamera(page);await page.goto('/');await openSettings(page);await expect(page.locator('#setting-capture-mode')).toHaveValue('pick6');
+  await page.getByRole('tab',{name:'우리 반 프레임'}).click();await page.locator('#setting-frame-caption').uncheck();await page.locator('#setting-frame').setInputFiles(path.resolve('public/templates/strip-overlay.png'));await expect(page.locator('.custom-frame-chip')).toHaveCount(1);
+  await page.getByRole('button',{name:'설정 저장',exact:true}).click();await expect(page.locator('#settings-dialog')).toBeHidden();
+  await design(page,'strip','클래식 블랙');await page.locator('#message-back').click();await page.getByRole('button',{name:'strip-overlay',exact:true}).click();await expect(page.getByRole('button',{name:'클래식 블랙',exact:true})).toHaveAttribute('aria-pressed','true');await page.locator('#frame-next').click();await expect(page.locator('#caption-note')).toContainText('완성형 프레임');await expect(page.locator('.caption-highlight')).toBeHidden();
+  await page.reload();await openSettings(page);await page.getByRole('tab',{name:'우리 반 프레임'}).click();await expect(page.locator('.frame-caption-toggle input')).not.toBeChecked();await page.screenshot({path:info.outputPath('frame-blob-settings.png')});
+  const stored=await page.evaluate(async()=>{const db=await new Promise(resolve=>{const r=indexedDB.open('school-photobooth',2);r.onsuccess=()=>resolve(r.result);});const frames=await new Promise(resolve=>{const r=db.transaction('frames').objectStore('frames').getAll();r.onsuccess=()=>resolve(r.result);});db.close();return frames.map(f=>({blob:f.blob instanceof Blob,data:'data'in f,showCaption:f.showCaption}));});expect(stored).toEqual([{blob:true,data:false,showCaption:false}]);
+});
+
+test('six-shot selection expires after 120 idle seconds and discards all still canvases',async({page})=>{
+  test.setTimeout(90000);await page.clock.install();await syntheticCamera(page);await pair(page);await openSettings(page);await page.locator('#setting-capture-mode').selectOption('pick6');await page.getByRole('button',{name:'설정 저장',exact:true}).click();await expect(page.locator('#settings-dialog')).toBeHidden();
+  await design(page);await chooseCamera(page);await page.locator('#capture-start').click();await expect(page.locator('#select-screen')).toBeVisible({timeout:45000});
+  await page.evaluate(()=>window.__selectionCanvases=[...document.querySelectorAll('.shot-choice canvas')]);await page.clock.pauseAt(await page.evaluate(()=>Date.now()+5000));
+  const remaining=await page.locator('body').evaluate(el=>Number(el.dataset.idleExpiresAt)-Date.now());await page.clock.fastForward(remaining);await expect(page.locator('#welcome-screen')).toBeVisible();expect(await page.evaluate(()=>window.__selectionCanvases.every(c=>c.width===0))).toBe(true);expect(await page.evaluate(()=>window.__stoppedTracks)).toBe(0);await expect(page.locator('.shot-choice')).toHaveCount(0);
+});
 
 test('six local Three.js objects mount, stop immediately outside welcome and resume on return',async ({page,browserName},info) => {
   const errors = errorsOn(page); await syntheticCamera(page); await pair(page);
@@ -278,7 +337,7 @@ test('live filter selection waits for start and fits landscape iPads without cha
   expect(await page.evaluate(()=>window.__stoppedTracks)).toBe(0);
 });
 
-test('grid capture keeps its frame and recovers photo and movie upload before revealing results',async ({page},info) => {
+storageTest('grid capture keeps its frame and recovers photo and movie upload before revealing results',async ({page},info) => {
   test.setTimeout(90000);
   await syntheticCamera(page); await pair(page);
   await openSettings(page); await page.getByRole('tab',{name:'학교와 로고'}).click();
@@ -311,12 +370,13 @@ test('both frame guides stay inside the kiosk and always return to unsaved setti
   await pair(page); await openSettings(page);
   await page.getByRole('tab',{name:'학교와 로고'}).click(); await page.locator('#setting-school').fill('아직 저장하지 않은 이름');
   await page.getByRole('tab',{name:'우리 반 프레임',exact:true}).click();
-  for (const [index,layout] of ['strip','grid'].entries()) {
+  for (const [index,layout] of ['strip','grid','zigzag','poster','postcard'].entries()) {
     await page.locator(`[data-guide-layout="${layout}"]`).click();
     await expect(page.locator('#frame-guide-dialog')).toBeVisible();
     await expect(page.locator('#frame-guide-title')).toBeFocused();
     expect(new URL(page.url()).pathname).toBe('/');
-    await expect.poll(() => page.locator('#frame-guide-image').evaluate(image => image.naturalWidth)).toBe(layout === 'strip' ? 600 : 1200);
+    await expect.poll(() => page.locator('#frame-guide-image').evaluate(image => image.naturalWidth)).toBe(layout === 'strip' ? 600 : layout==='postcard'?1800:1200);
+    const [download]=await Promise.all([page.waitForEvent('download'),page.locator('#frame-guide-download').click()]);expect(download.suggestedFilename()).toBe(`${layout}-frame.svg`);
     await page.setViewportSize({width:932,height:600});
     await expect(page.locator('#frame-guide-back')).toBeInViewport({ratio:1});
     await page.screenshot({path:info.outputPath(`guide-${layout}.png`)});
@@ -418,10 +478,10 @@ test('unpaired status stays subtle and operator app update activates a waiting w
   await page.goto('/');await expect(page.locator('#hero-stage')).not.toHaveAttribute('data-render-state','initializing');
   await expect(page.locator('.unpaired-dot')).toBeVisible();
   expect(await page.locator('.unpaired-dot').evaluate(el=>[el.clientWidth,el.clientHeight])).toEqual([6,6]);
-  await openSettings(page);await expect(page.locator('#app-version')).toHaveText('v1.5');
+  await openSettings(page);await expect(page.locator('#app-version')).toHaveText('v2.0');
   await Promise.all([page.waitForEvent('load'),page.locator('#app-update').click()]);
   expect(await page.evaluate(()=>localStorage.getItem('test-update-called'))).toBe('yes');
   expect(await page.evaluate(()=>localStorage.getItem('test-update-message'))).toBe('SKIP_WAITING');
   const worker=await (await page.request.get('/sw.js')).text();
-  expect(worker).toContain('four-shots-shell-v9');expect(worker).toContain('/templates/strip-frame.svg');expect(worker).toContain('/templates/grid-frame.svg');
+  expect(worker).toContain('four-shots-shell-v10');expect(worker).toContain('/templates/strip-frame.svg');expect(worker).toContain('/templates/grid-frame.svg');
 });

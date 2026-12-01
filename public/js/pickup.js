@@ -1,6 +1,6 @@
 const $ = selector => document.querySelector(selector);
 const token = location.pathname.split('/')[2] || '';
-let metadata, photoFile, videoFile, photoObjectUrl, pollTimer, controller;
+let metadata, photoFile, videoFile, photoObjectUrl, storyUrl, storyFile, pollTimer, controller;
 let pollStarted = Date.now(), generation = 0, activeTab = 'photo', videoStatus = 'none';
 function updateHelp() {
   const video=activeTab==='video', supported=!$(video?'#pickup-video-share':'#pickup-share').hidden;
@@ -88,6 +88,7 @@ async function refreshVideo(id = generation, initialData = null) {
 async function load() {
   const id = ++generation; controller?.abort(); controller = new AbortController(); clearTimeout(pollTimer);
   pollStarted = Date.now(); photoFile = videoFile = null;
+  storyFile=null;if(storyUrl)URL.revokeObjectURL(storyUrl);storyUrl=null;$('#pickup-story-ready').hidden=true;
   if (photoObjectUrl) URL.revokeObjectURL(photoObjectUrl); photoObjectUrl = null;
   $('#pickup-image').removeAttribute('src'); $('#pickup-video').pause(); $('#pickup-video').removeAttribute('src');
   $('#pickup-content').hidden = true; $('#pickup-media-nav').hidden = true;
@@ -120,6 +121,30 @@ async function share(file, kind) {
   }
 }
 $('#pickup-share').addEventListener('click',()=>{ if(photoFile)share(photoFile,'사진'); });
+export async function createStory(image){
+  const canvas=document.createElement('canvas');canvas.width=1080;canvas.height=1920;const ctx=canvas.getContext('2d');
+  const sample=document.createElement('canvas');sample.width=sample.height=1;const sc=sample.getContext('2d');sc.drawImage(image,0,0,1,1);const [r,g,b]=sc.getImageData(0,0,1,1).data;sample.width=0;
+  const gradient=ctx.createLinearGradient(0,0,1080,1920);gradient.addColorStop(0,`rgb(${r*.28},${g*.28},${b*.28})`);gradient.addColorStop(.5,`rgb(${r*.48},${g*.48},${b*.48})`);gradient.addColorStop(1,'#08090c');ctx.fillStyle=gradient;ctx.fillRect(0,0,1080,1920);
+  const iw=image.naturalWidth||image.width,ih=image.naturalHeight||image.height,scale=Math.min(900/iw,1640/ih),w=iw*scale,h=ih*scale;
+  ctx.shadowColor='rgba(0,0,0,.55)';ctx.shadowBlur=65;ctx.shadowOffsetY=24;ctx.drawImage(image,(1080-w)/2,(1920-h)/2,w,h);
+  const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));canvas.width=0;if(!blob)throw new Error('Story generation failed');return blob;
+}
+$('#pickup-story').addEventListener('click',async()=>{
+  const button=$('#pickup-story'),id=generation;if(!photoFile)return;
+  // A prepared second tap preserves iOS share-sheet activation after canvas encoding.
+  if(storyFile&&canShare(storyFile)){share(storyFile,'스토리 이미지');return;}
+  button.disabled=true;
+  try{
+    await $('#pickup-image').decode();const blob=await createStory($('#pickup-image'));if(id!==generation)return;
+    storyFile=new File([blob],'our-four-moments-story.png',{type:'image/png'});
+    if(canShare(storyFile)){
+      try{await navigator.share({files:[storyFile]});}catch(error){if(error.name!=='AbortError'){button.textContent='완성된 스토리 이미지 공유';$('#pickup-error-note').textContent='이미지가 준비됐어요. 저장 버튼을 한 번 더 눌러 주세요.';$('#pickup-error-note').hidden=false;}}
+    }else{
+      if(storyUrl)URL.revokeObjectURL(storyUrl);storyUrl=URL.createObjectURL(blob);const link=$('#pickup-story-ready');link.href=storyUrl;link.hidden=false;link.click();
+    }
+  }catch{$('#pickup-error-note').textContent='스토리 이미지를 만들지 못했어요. 다시 시도해 주세요.';$('#pickup-error-note').hidden=false;}
+  finally{button.disabled=false;}
+});
 $('#pickup-video-share').addEventListener('click',async()=>{
   const button=$('#pickup-video-share'); if(!videoFile)return;button.disabled=true;
   try{await share(videoFile,'영상');}finally{button.disabled=false;}
@@ -129,6 +154,7 @@ $('#pickup-video-retry').addEventListener('click',()=>{pollStarted=Date.now();re
 window.addEventListener('pagehide',()=>{
   ++generation;controller?.abort();clearTimeout(pollTimer);
   if(photoObjectUrl)URL.revokeObjectURL(photoObjectUrl);photoObjectUrl=null;photoFile=videoFile=null;
+  if(storyUrl)URL.revokeObjectURL(storyUrl);storyUrl=null;storyFile=null;
 });
 window.addEventListener('pageshow',event=>{if(event.persisted)load();});
 load();

@@ -1,5 +1,69 @@
-import { test, expect } from '@playwright/test';
-import {syntheticCamera,pair,openSettings,design,chooseCamera} from './helpers.js';
+import { expect } from '@playwright/test';
+
+test('a delayed unpaired session response cannot overwrite a newly paired device',async({page})=>{
+  let calls=0,releaseOld,captured;const gate=new Promise(resolve=>releaseOld=resolve),ready=new Promise(resolve=>captured=resolve);
+  await page.route('**/api/session',async route=>{
+    if(++calls===2){const response=await route.fetch();const stale=await response.json();captured();await gate;await route.fulfill({json:stale});}
+    else await route.continue();
+  });
+  await page.goto('/');await openSettings(page);await ready;
+  await page.locator('#booth-pin').fill('automated-test-pin');await page.locator('#pair-button').click();await expect(page.locator('#pair-status')).toContainText('연결되어');
+  const oldResponse=page.waitForResponse(r=>r.url().endsWith('/api/session'));releaseOld();await(await oldResponse).finished();
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  await expect(page.locator('#pair-status')).toContainText('연결되어');await expect(page.locator('.unpaired-dot')).toBeHidden();
+});
+
+test('five slot layouts share overlay, footer, font and date layers without overlapping portraits',async({page})=>{
+  await page.goto('/');
+  const outputs=await page.evaluate(async()=>{
+    const {geometry,compose,LAYOUTS,BUILTIN_OVERLAYS}=await import('/js/compositor.js');
+    const results=[];for(const layout of LAYOUTS){
+      const g=geometry(layout.id),c=document.createElement('canvas');
+      await compose({layout:layout.id,themeId:'sky',includeDate:false},c);const base=c.toDataURL();
+      const changed=[];for(const overlay of BUILTIN_OVERLAYS.slice(1)){await compose({layout:layout.id,themeId:'sky',overlayId:overlay.id,includeDate:false},c);changed.push(c.toDataURL()!==base);}
+      const native=CanvasRenderingContext2D.prototype.fillText,texts=[];
+      CanvasRenderingContext2D.prototype.fillText=function(t,x,y,...args){texts.push({t,x,y,font:this.font});return native.call(this,t,x,y,...args);};
+      try{for(const captionFont of ['gothic','serif','mono'])for(const datePosition of ['bottom-right','top-center','hidden'])await compose({layout:layout.id,themeId:'cream',message:'TEST',captionFont,datePosition,capturedAt:'2026-12-01'},c);}finally{CanvasRenderingContext2D.prototype.fillText=native;}
+      results.push({id:layout.id,g,size:[c.width,c.height],changed,texts});c.width=0;
+    }return results;
+  });
+  for(const {id,g,size,changed,texts} of outputs){
+    expect(size).toEqual(id==='strip'?[600,1800]:id==='postcard'?[1800,1200]:[1200,1800]);expect(g.ratio).toBe(g.photoWidth/g.photoHeight);expect(changed).toEqual([true,true,true,true]);
+    for(const [i,s] of g.slots.entries()){expect(s.x).toBeGreaterThanOrEqual(0);expect(s.y+g.photoHeight).toBeLessThanOrEqual(g.footerTop);for(const t of g.slots.slice(i+1))expect(s.x+g.photoWidth<=t.x||t.x+g.photoWidth<=s.x||s.y+g.photoHeight<=t.y||t.y+g.photoHeight<=s.y).toBe(true);}
+    const dates=texts.filter(t=>t.t==='2026.12.01');expect(dates).toHaveLength(6);expect(dates.filter(t=>t.x===g.width/2)).toHaveLength(3);
+    for(const font of ['Apple SD Gothic Neo','Noto Serif KR','JetBrains Mono'])expect(texts.some(t=>t.t==='TEST'&&t.font.includes(font))).toBe(true);
+    expect(texts.filter(t=>t.t==='TEST').every(t=>t.y===g.footer.messageY)).toBe(true);
+  }
+  expect(outputs.find(o=>o.id==='zigzag').g.slots).toEqual([{x:52,y:72},{x:614,y:212},{x:52,y:740},{x:614,y:880}]);
+});
+
+storageTest('v1 base64 frames migrate to Blob records and a complete PNG suppresses captions',async({page})=>{
+  await page.goto('/healthz');
+  await page.evaluate(async()=>{
+    const canvas=document.createElement('canvas');canvas.width=600;canvas.height=1800;
+    await new Promise((resolve,reject)=>{const r=indexedDB.open('school-photobooth',1);r.onupgradeneeded=()=>r.result.createObjectStore('settings');r.onsuccess=()=>{const db=r.result,tx=db.transaction('settings','readwrite');tx.objectStore('settings').put({customFrames:[{id:'legacy',name:'완성 프레임',layout:'strip',showCaption:false,data:canvas.toDataURL()}]},'booth');tx.oncomplete=()=>{db.close();resolve();};};r.onerror=()=>reject(r.error);});
+  });
+  await page.goto('/');await expect(page.locator('#hero-stage')).not.toHaveAttribute('data-render-state','initializing');
+  const result=await page.evaluate(async()=>{
+    const storage=await import('/js/storage.js'),settings=await storage.readSettings(),frames=await storage.readFrames();
+    const db=await new Promise(resolve=>{const r=indexedDB.open('school-photobooth',2);r.onsuccess=()=>resolve(r.result);});
+    const record=await new Promise(resolve=>{const r=db.transaction('frames').objectStore('frames').get('legacy');r.onsuccess=()=>resolve(r.result);});db.close();
+    const {compose}=await import('/js/compositor.js'),native=CanvasRenderingContext2D.prototype.fillText,texts=[];CanvasRenderingContext2D.prototype.fillText=function(t,...args){texts.push(t);return native.call(this,t,...args);};
+    try{await compose({layout:'strip',message:'NO CAPTION',school:'NO SCHOOL',customFrame:frames[0],shots:Array.from({length:4},()=>document.createElement('canvas')),includeDate:false},document.createElement('canvas'));}finally{CanvasRenderingContext2D.prototype.fillText=native;}
+    return {settings,blob:record.blob instanceof Blob,hasData:'data'in record,url:await storage.frameSource(frames[0].id),texts};
+  });
+  expect(result.blob).toBe(true);expect(result.hasData).toBe(false);expect(result.url).toMatch(/^blob:/);expect(JSON.stringify(result.settings)).not.toContain('data:image');expect(result.texts).toEqual([]);
+});
+
+test('phone story export creates a local 1080 by 1920 PNG and the movie loops',async({page},info)=>{
+  await page.setViewportSize({width:390,height:844});const token='d'.repeat(64);
+  await page.route(`**/api/photos/${token}`,route=>route.fulfill({json:{imageUrl:'/templates/postcard-overlay.png',expiresAt:Date.now()+86400000,videoStatus:'none'}}));
+  await page.goto(`/p/${token}`);await expect(page.locator('#pickup-story')).toBeVisible();
+  const [download]=await Promise.all([page.waitForEvent('download'),page.locator('#pickup-story').click()]);expect(download.suggestedFilename()).toBe('our-four-moments-story.png');
+  const size=await page.locator('#pickup-story-ready').evaluate(async link=>{const image=new Image();image.src=link.href;await image.decode();return [image.naturalWidth,image.naturalHeight];});expect(size).toEqual([1080,1920]);
+  await expect(page.locator('#pickup-video')).toHaveAttribute('loop','');await page.screenshot({path:info.outputPath('story-pickup.png')});
+});
+import {test,storageTest,syntheticCamera,pair,openSettings,design,chooseCamera} from './helpers.js';
 
 test('WebGL presets use the requested math, preserve orientation and release their contexts',async ({page,browserName}) => {
   await page.goto('/');
@@ -85,7 +149,8 @@ test('date, black frame, custom footer contrast and blank captions share one com
 });
 
 test('one result set cycles, warns at fifty seconds and resets at sixty seconds',async ({page}) => {
-  await page.clock.install(); await page.goto('/');
+  await page.clock.install({time:new Date('2026-12-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-12-01T01:00:00Z'));await page.goto('/');
   const initial = await page.evaluate(async () => {
     const {createResultSession,RESULT_SETS} = await import('/js/result-session.js');
     window.__resultExpires = 0; window.__resultTest = createResultSession(()=>window.__resultExpires++);
@@ -150,14 +215,14 @@ test('all result messages and reset warnings fit the compact QR layout',async ({
     document.querySelector('#result-ready-note').hidden=true;
     return RESULT_SETS.flat();
   });
-  for (const message of messages) {
-    await page.locator('#result-greeting').evaluate((el,value)=>el.textContent=value,message);
-    await expect(page.locator('#next-team')).toBeInViewport({ratio:1});
-    await expect(page.locator('#result-timeout')).toBeInViewport({ratio:1});
-    expect(await page.locator('.result-copy').evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true);
-    const title=await page.locator('#result-greeting').boundingBox(),qr=await page.locator('#qr-area').boundingBox();
-    expect(title.y+title.height).toBeLessThanOrEqual(qr.y);
-  }
+  const measurements=await page.evaluate(async messages=>{
+    const output=[];for(const message of messages){document.querySelector('#result-greeting').textContent=message;await document.fonts.ready;
+      const title=document.querySelector('#result-greeting').getBoundingClientRect(),qr=document.querySelector('#qr-area').getBoundingClientRect(),copy=document.querySelector('.result-copy');
+      const visible=selector=>{const r=document.querySelector(selector).getBoundingClientRect();return r.top>=0&&r.bottom<=innerHeight&&r.left>=0&&r.right<=innerWidth;};
+      output.push({message,fits:copy.scrollWidth<=copy.clientWidth+1,titleFits:title.bottom<=qr.top,button:visible('#next-team'),notice:visible('#result-timeout')});
+    }return output;
+  },messages);
+  for(const result of measurements)expect(result, result.message).toMatchObject({fits:true,titleFits:true,button:true,notice:true});
   expect(await page.locator('#result-timeout').evaluate(el=>getComputedStyle(el).color)).toBe('rgb(253, 230, 138)');
   await page.screenshot({path:info.outputPath('compact-result-warning.png')});
 });
@@ -242,7 +307,7 @@ test('120-second idle reset respects activity and operator modals and releases p
   await syntheticCamera(page);await pair(page);await design(page);await chooseCamera(page);
   const effects=await page.locator('#camera-filtered').getAttribute('data-render-state');
   await expect(page.locator('body')).toHaveAttribute('data-idle-expires-at',/^\d+$/);
-  await page.clock.pauseAt(await page.evaluate(()=>Date.now()+100));
+  await page.clock.pauseAt(await page.evaluate(()=>Date.now()+5000));
   const remaining=await page.locator('body').evaluate(el=>Number(el.dataset.idleExpiresAt)-Date.now());
   await page.clock.fastForward(remaining-1000);await expect(page.locator('#capture-start')).toBeVisible();
   await page.keyboard.press('ArrowRight');await page.clock.fastForward(119000);await expect(page.locator('#capture-start')).toBeVisible();

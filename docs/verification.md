@@ -1,6 +1,6 @@
 # 검증 기록
 
-최신 결과는 문서 마지막의 ‘v1.5 현장 운영·필터·자원 최적화’ 절을 참고합니다. 아래 초기 버전 기록과 구분합니다.
+최신 결과는 문서 마지막의 ‘v2.0 레이아웃·6컷 선택·선택적 Drive 백업’ 절을 참고합니다. 아래 초기 버전 기록과 구분합니다.
 
 환경: Windows, Node.js 24.22.1, Playwright 1.65.1. 브라우저 대상은 Chromium 159와 WebKit 27.2입니다. 로컬 테스트 서버는 `http://localhost:3210`에서 실행했습니다.
 
@@ -184,3 +184,33 @@ Windows Playwright WebKit의 실제 카메라·녹화 API는 제공되지 않으
 최신 화면: [6종 필터](evidence/live-filters-compact.png), [추천 문구](evidence/wizard-message.png), [보조광·정지 프리뷰](evidence/capture-fill-light.png), [QR 경고·연장](evidence/result-warning.png), [운영 설정](evidence/operator-settings.png), [사진 탭](evidence/mobile-pickup.png), [영상 탭](evidence/mobile-video.png).
 
 실제 iPadOS의 장시간 30fps·발열·오디오 출력과 iPhone 사진 앱 저장은 실기기 확인이 필요합니다. Windows WebKit에서 제공되지 않는 카메라/인코더 경로는 테스트 프레임과 사진 제공 대체 경로로 검사하며, 실제 영상 인코딩·무음·4회 반복·다운로드는 Chromium에서 확인합니다.
+
+## v2.0 레이아웃·6컷 선택·선택적 Drive 백업
+
+2026-12-01 최종 검증: `npm run build:client`, `node scripts/generate-assets.mjs` 성공. `npm test` **15개 통과**, 마지막 전체 `npm run test:e2e` **60개 통과**(Chromium 30 + WebKit 30, 18.2분, 실패·건너뜀 없음). 이전 실행에서 발견한 비공개/한글 경로 WebKit 저장 제약과 비동기 설정 저장·가상 시계 테스트 경합을 정리한 뒤 전체를 다시 실행했습니다.
+
+### 검증 범위
+
+- `slots[]` 기반 strip/grid/zigzag/poster/postcard의 좌표·비중첩·출력 규격을 확인합니다. 서버는 600×1800, 1200×1800, 1800×1200만 허용합니다. 6개 배경색, 내장 장식 5종과 PNG를 독립 조합하며 날짜 위치·문구 글꼴·완성형 PNG의 문구 생략도 검사합니다.
+- 기본 6컷의 모든 5초 카운트다운 뒤 3×2 선택 화면에서 순서 변경·해제·초기화를 확인합니다. `[2, 0, 5, 1]` 순서를 확정한 실제 PNG와 인코딩된 가로 영상의 네 칸 픽셀을 비교합니다. 미선택 스틸과 선택 화면 캔버스를 해제하고, 인코더는 같은 순서의 클립 네 개만 유지합니다.
+- 빠른 4컷, 업로드 없는 테스트 모드, 정상 결과 팀 수 증가·초기화, 미리보기 전용 구도 가이드를 검사합니다. 120초 선택 대기 만료 후 메인으로 돌아가며, 원래 활성 카메라 트랙은 재사용하고 WebGL·미리보기·클립 버퍼를 정리합니다.
+- Blob 전용 IndexedDB v2 frames 스토어, v1 Base64 자동 마이그레이션, 재시작 후 프레임·showCaption 유지와 배경색 보존을 확인합니다. 이미지 URL은 필요할 때 생성하고, 교체·삭제·페이지 종료 시 해제합니다.
+- 다섯 SVG 가이드의 실제 다운로드, 932×600의 복귀 버튼, 운영자 버전 v2.0, SW v10을 확인합니다. QR 수령 페이지는 실제 탭, 반복 영상, 1080×1920 스토리 PNG를 검사합니다.
+- 늦게 도착한 이전 미연결 응답이 새 PIN 연결 상태를 덮어쓰지 못하도록 네트워크 응답 순서를 뒤집어 검사합니다.
+- Drive 모의 REST API로 OAuth 토큰 갱신·캐시, KST 폴더 생성 promise lock, multipart 파일명, 원본 제외·완성본만 전송, 기존 응답 재시도의 중복 예약 방지를 확인합니다. Drive 500이나 느린 작업도 사진·영상 201 및 QR 응답을 막지 않습니다. Blob 완료 경로의 중복 요청도 백업을 한 번만 예약합니다.
+
+### 테스트 환경과 한계
+
+PIN 제한은 실제 서버에서 12회/15분으로 유지합니다. 확장된 브라우저 테스트는 테스트마다 별도의 신뢰 프록시 클라이언트 주소를 사용하며, 별도 서버 테스트에서 실제 제한도 검증합니다. 일반 오류 주입 테스트의 서비스 워커 차단 정책은 유지합니다.
+
+Windows WebKit의 비공개 컨텍스트는 IndexedDB Blob 커밋을 지원하지 않습니다. 저장 관련 세 테스트는 일반 영구 프로필을 사용합니다. 또한 Windows WebKit의 한글 경로 영구 프로필은 네이티브 HTTP 쿠키를 유지하지 못해, 검증한 영문 TEMP 경로의 고유 프로필을 사용하고 종료 후 삭제합니다. 쿠키를 주입하거나 Blob 저장을 모의 처리하지 않습니다.
+
+실제 영상 인코딩·무음·30fps 인코더 입력·1.5배속·4회 반복은 Chromium의 파일로 확인합니다. 고정 `VIDEO_TIMING`은 변경하지 않았고, 저장 영상에 엔딩 플래시/정지 화면을 추가하지 않습니다. 0.7초 현장 프리뷰는 클립 종료 후 노출합니다.
+
+개인 Google 계정 인증은 수행하지 않았으며 Drive는 모의 API로 검증합니다. 실제 Gmail 백업은 README의 OAuth 절차와 환경변수 네 개를 설정한 뒤 확인해야 합니다. iPadOS PWA의 장시간 카메라·발열·지속 30fps 및 iPhone의 사진 앱 공유 메뉴는 실기기 확인이 필요합니다.
+
+### 최신 화면 증거
+
+[5종 모양](evidence/wizard-layout.png), [배경·디자인](evidence/wizard-frame.png), [25가지 조합](evidence/design-combinations.png), [6컷 순서 선택](evidence/select-six.png), [가로 엽서 문구](evidence/postcard-message.png), [가로 결과](evidence/postcard-result.png), [테스트 모드](evidence/test-mode-result.png), [프레임 관리](evidence/custom-frame-settings.png), [운영 모드](evidence/operator-settings.png), [사진 수령](evidence/mobile-pickup.png), [영상 수령](evidence/mobile-video.png), [스토리 PNG 예시](evidence/story-example.png).
+
+모든 사진·영상 증거는 합성 테스트 카메라에서 생성했으며 학생 사진을 사용하지 않았습니다. `node scripts/refresh-evidence.mjs`로 현재 Chromium 실행에서 이름이 지정된 캡처를 갱신할 수 있습니다.

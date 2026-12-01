@@ -7,10 +7,11 @@ import { createApp } from '../server/app.js';
 import { fileStorage } from '../server/storage.js';
 import jsQR from 'jsqr';
 import { PNG } from 'pngjs';
+import { createDriveBackup } from '../server/drive-backup.js';
 
 async function booth(t, overrides = {}) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'four-shots-'));
-  const { app, cleanup } = await createApp({ dataDir, pin: 'test-pin-only', ...overrides });
+  const { app, cleanup } = await createApp({ dataDir, pin: 'test-pin-only', driveBackup:createDriveBackup({env:{}}), ...overrides });
   const server = app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
@@ -145,6 +146,7 @@ test('direct Blob upload completion and a fresh instance preserve the paired ses
     listIds: async () => []
   };
   const shared = { storage, secret: 'stable-signing-secret-for-cross-instance-test' };
+  const backups=[];shared.driveBackup={enabled:true,backup:async asset=>backups.push({kind:asset.kind,type:asset.type})};
   const first = await booth(t, shared);
   const uploadId = 'blob-direct-upload-request-0001';
   const headers = { Origin: first.origin, Cookie: first.cookie, 'Content-Type': 'application/json' };
@@ -156,6 +158,7 @@ test('direct Blob upload completion and a fresh instance preserve the paired ses
   images.set(id, image);
   const complete = await fetch(`${first.origin}/api/photos/complete`, { method: 'POST', headers, body: JSON.stringify({ uploadId }) });
   assert.equal(complete.status, 201);
+  assert.equal((await fetch(`${first.origin}/api/photos/complete`,{method:'POST',headers,body:JSON.stringify({uploadId})})).status,201);
   const photo = await complete.json();
   records.set(id,{...records.get(id),createdAt:Date.parse('2026-11-30T16:30:00Z')});
   const second = await booth(t, shared);
@@ -181,6 +184,8 @@ test('direct Blob upload completion and a fresh instance preserve the paired ses
   const bytes = Buffer.alloc(128); bytes.write('ftyp',4); movies.set(id,bytes);
   const completedMovie = await fetch(`${first.origin}/api/videos/complete`,{method:'POST',headers,body:movieBody});
   assert.equal(completedMovie.status,201);
+  assert.equal((await fetch(`${first.origin}/api/videos/complete`,{method:'POST',headers,body:movieBody})).status,201);
+  assert.deepEqual(backups,[{kind:'photo',type:'image/png'},{kind:'timelapse',type:'video/mp4'}]);
   const sharedMovie = await (await fetch(`${second.origin}/api/photos/${id}`)).json();
   assert.equal(sharedMovie.videoStatus,'ready'); assert.equal(sharedMovie.videoUrl,`/p/${id}/video`);
   const video = await fetch(`${second.origin}${sharedMovie.videoUrl}`);
@@ -195,4 +200,59 @@ test('file storage removes only the selected video and tolerates an already remo
   await storage.removeVideo(id,'video/mp4'); await storage.removeVideo(id,'video/mp4');
   assert.deepEqual((await readdir(path.join(b.dataDir,'photos'))).sort(),[`${id}.json`,`${id}.png`,`${id}.webm`].sort());
   assert.deepEqual(await storage.readMetadata(id),{createdAt:1});
+});
+
+test('all three print dimensions are accepted and other PNG sizes rejected',async t=>{
+  const b=await booth(t);
+  for(const [i,[width,height]] of [[600,1800],[1200,1800],[1800,1200],[1200,1200],[1800,1800]].entries()){
+    const bytes=PNG.sync.write(new PNG({width,height}));
+    assert.equal((await b.upload(`dimension-request-${i}-0000`,{body:bytes})).status,i<3?201:400);
+  }
+});
+
+const driveEnv={GOOGLE_CLIENT_ID:'mock-id',GOOGLE_CLIENT_SECRET:'mock-secret',GOOGLE_REFRESH_TOKEN:'mock-refresh',GOOGLE_DRIVE_FOLDER_ID:'root-folder'};
+function mockDrive({fail=false}={}){
+  const calls=[];let folders=0;
+  const fetch=async(url,options={})=>{
+    calls.push({url:String(url),...options});
+    if(String(url).includes('oauth2'))return Response.json({access_token:`token-${calls.length}`,expires_in:3600});
+    if(fail)return new Response('',{status:500});
+    if(options.method==='POST'&&String(url).includes('upload/'))return Response.json({id:'uploaded'});
+    if(options.method==='POST'){folders++;return Response.json({id:'day-folder'});}
+    return Response.json({files:[]});
+  };return {fetch,calls,get folders(){return folders;}};
+}
+test('Drive REST backup caches tokens, locks date folders and uses KST multipart names',async()=>{
+  let clock=Date.parse('2026-11-30T16:30:00Z');const mock=mockDrive(),drive=createDriveBackup({env:driveEnv,fetch:mock.fetch,now:()=>clock});
+  const config={id:'abcdef'+'0'.repeat(58),bytes:Buffer.from('PNG'),type:'image/png',kind:'photo',createdAt:clock};
+  await Promise.all([drive.backup(config),drive.backup({...config,kind:'timelapse',type:'video/mp4'})]);
+  assert.equal(mock.folders,1);assert.equal(mock.calls.filter(c=>c.url.includes('oauth2')).length,1);
+  const uploads=mock.calls.filter(c=>c.url.includes('upload/'));assert.equal(uploads.length,2);
+  assert.match(uploads[0].body.toString(),/20261201-0130-abcdef-photo.png/);assert.match(uploads[1].body.toString(),/20261201-0130-abcdef-timelapse.mp4/);
+  assert.match(uploads[0].headers['Content-Type'],/multipart\/related/);assert.match(mock.calls.find(c=>c.body?.includes?.('application/vnd.google-apps.folder'))?.body||'',/2026-12-01/);
+  clock+=3541000;await drive.backup({...config,id:'b'.repeat(64)});assert.equal(mock.calls.filter(c=>c.url.includes('oauth2')).length,2);
+  assert.equal(createDriveBackup({env:{...driveEnv,GOOGLE_REFRESH_TOKEN:''},fetch:()=>{throw Error('disabled called');}}).enabled,false);
+});
+test('photo/video retries trigger one backup per final asset and Drive 500 never changes 201',async t=>{
+  for(const fail of [false,true]){
+    const mock=mockDrive({fail}),background=[];const b=await booth(t,{driveBackup:createDriveBackup({env:driveEnv,fetch:mock.fetch}),scheduleBackground:job=>background.push(job)});
+    const uploadId=`drive-request-${fail}-0000`;const first=await b.upload(uploadId);assert.equal(first.status,201);const photo=await first.json();
+    assert.equal((await b.upload(uploadId)).status,201);
+    const movie=Buffer.alloc(128);movie.write('ftyp',4);const headers={Origin:b.origin,Cookie:b.cookie,'Content-Type':'video/mp4','X-Upload-Id':uploadId};
+    assert.equal((await fetch(b.origin+'/api/videos',{method:'POST',headers,body:movie})).status,201);
+    assert.equal((await fetch(b.origin+'/api/videos',{method:'POST',headers,body:movie})).status,201);
+    assert.equal(background.length,2);await Promise.all(background);
+    assert.equal(mock.calls.filter(c=>c.url.includes('upload/')).length,fail?0:2);
+    assert.equal((await fetch(photo.url+'/image')).status,200);
+  }
+});
+test('a slow background backup does not delay the QR HTTP response',async t=>{
+  let release;const pending=new Promise(resolve=>release=resolve),background=[];
+  const b=await booth(t,{driveBackup:{enabled:true,backup:()=>pending},scheduleBackground:job=>background.push(job)});
+  const response=await b.upload('slow-drive-background-0000');assert.equal(response.status,201);assert.equal(background.length,1);release();await Promise.all(background);
+});
+
+test('the real operating PIN rate limit remains twelve attempts per client',async t=>{
+  const b=await booth(t);for(let i=0;i<11;i++)assert.equal((await b.pair('wrong')).status,401);
+  assert.equal((await b.pair('wrong')).status,429);
 });

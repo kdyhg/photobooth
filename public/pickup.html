@@ -8,11 +8,11 @@
   <div id="pickup-loading" class="upload-status" role="status">사진을 불러오고 있어요.</div>
   <section id="pickup-content" hidden>
     <section id="pickup-photo-section" role="tabpanel" aria-labelledby="pickup-photo-tab"><div class="pickup-preview"><img id="pickup-image" alt="우리의 네컷 사진"></div>
-    <div class="pickup-actions"><button id="pickup-share" class="button primary" hidden>사진 앱에 저장</button><a id="pickup-download" class="button primary" download>파일로 다운로드</a></div></section>
+    <div class="pickup-actions"><button id="pickup-share" class="button primary" hidden>사진 앱에 저장</button><a id="pickup-download" class="button primary" download>파일로 다운로드</a><button id="pickup-story" class="button secondary">인스타 스토리용(9:16) 저장</button><a id="pickup-story-ready" class="button secondary" download="our-four-moments-story.png" hidden>완성된 스토리 이미지 저장</a></div></section>
     <section class="pickup-video-section" id="pickup-video-section" role="tabpanel" aria-labelledby="pickup-video-tab" hidden>
       <h2>움직이는 네컷</h2>
       <p id="pickup-video-status" class="pickup-video-status" role="status"></p>
-      <video id="pickup-video" controls muted playsinline preload="metadata" hidden></video>
+      <video id="pickup-video" controls muted playsinline loop preload="metadata" hidden></video>
       <div class="pickup-actions" id="pickup-video-actions" hidden><button id="pickup-video-share" class="button primary" disabled hidden>영상 공유 준비 중...</button><a id="pickup-video-download" class="button primary" download>파일로 다운로드</a></div>
       <button id="pickup-video-retry" class="button secondary" hidden>영상 다시 확인</button>
     </section>
