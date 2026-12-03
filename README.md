@@ -55,12 +55,16 @@
 - **화면 유지**: `/camera.html`은 지원 브라우저에서 Screen Wake Lock을 요청하지만, iOS Safari에서 화면을 잠그거나 다른 앱으로 전환하면 운영체제 정책상 카메라 송출이 중단됩니다. 아이폰의 **설정 → 디스플레이 및 밝기 → 자동 잠금 → 안 함**으로 두고 보조배터리·충전 케이블을 연결해 두는 것을 권장합니다.
 - **중단 감지**: 촬영 중 아이폰 화면이 잠기거나 연결이 끊기거나 프레임이 멈추면 아이패드가 즉시 촬영과 타임랩스를 중단하고 안내를 표시합니다(멈춘 마지막 프레임으로 6장을 중복 촬영하지 않습니다).
 
-### 학교 Wi-Fi · TURN 제한 사항
+### 학교 Wi-Fi · 핫스팟 · TURN 제한 사항
 
 - 시그널링은 기존 서버의 지속 저장소(Vercel 비공개 Blob 또는 로컬 디스크)를 사용하는 경량 same-origin 폴링으로 동작하며, 별도 WebSocket 서버나 유료 시그널링 SDK가 필요 없습니다.
-- 기본 설정(`WEBRTC_ICE_SERVERS` 비어 있음)에서는 같은 로컬 네트워크/핫스팟의 직접 연결(host 후보)을 우선 사용합니다.
-- **주의**: 아이패드와 아이폰이 같은 Wi-Fi SSID에 연결되어 있더라도 **학교 Wi-Fi의 클라이언트 격리(AP Isolation)나 엄격한 사설 NAT/방화벽 정책**이 켜져 있으면 기기 간 직접 WebRTC 연결이 차단될 수 있습니다. 같은 SSID만으로 연결이 보장되지는 않습니다.
-- 이런 환경에서는 (1) 휴대폰 개인용 핫스팟에 아이패드를 연결하거나, (2) 서버 환경변수 `WEBRTC_ICE_SERVERS`에 운영자가 준비한 STUN/TURN 서버 JSON 배열을 등록해 중계(TURN)를 사용하세요. 장기 TURN 자격 증명은 절대 `public/` 정적 파일에 넣지 마세요.
+- 기본 설정(`WEBRTC_ICE_SERVERS` 비어 있음)에서는 공개 STUN(`stun.l.google.com:19302`, `stun1.l.google.com:19302`)을 자동 포함해 로컬/mDNS 후보와 함께 NAT 주소(srflx) 탐색을 보조합니다. 오프라인 로컬 전용으로만 쓰려면 `WEBRTC_ICE_SERVERS=[]`로 지정할 수 있습니다.
+- **주의**: STUN은 NAT/mDNS 탐색을 돕지만 **TURN 중계를 대체하지 않습니다.** 아이패드와 아이폰이 같은 Wi-Fi SSID나 제3기기 핫스팟에 연결되어 있더라도 **클라이언트 격리(AP Isolation)·대칭 NAT·엄격한 방화벽**이 켜져 있으면 기기 간 직접 WebRTC 연결(ICE)이 차단될 수 있습니다. 같은 SSID만으로 연결이 보장되지는 않습니다.
+- 연결 진단에서 `신호 교환 완료` 후 `ICE: 연결 확인 중/실패`에서 멈춘다면 직접 통신이 막힌 환경일 가능성이 높습니다. 이 경우 (1) 촬영용 아이폰 자체의 개인용 핫스팟에 아이패드를 직접 연결해 보거나, (2) Vercel/서버 환경변수 `WEBRTC_ICE_SERVERS`에 운영자가 준비한 TURN 서버 JSON 배열을 등록해 중계(TURN)를 사용하세요. 장기 TURN 자격 증명은 절대 `public/` 정적 파일에 넣지 마세요.
+
+```dotenv
+WEBRTC_ICE_SERVERS=[{"urls":"stun:stun.l.google.com:19302"},{"urls":"turns:turn.your-provider.example:5349","username":"YOUR_USERNAME","credential":"YOUR_CREDENTIAL"}]
+```
 
 ### 실기기 점검 체크리스트 (운영 전 권장)
 

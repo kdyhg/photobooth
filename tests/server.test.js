@@ -8,7 +8,7 @@ import { fileStorage } from '../server/storage.js';
 import jsQR from 'jsqr';
 import { PNG } from 'pngjs';
 import { createDriveBackup } from '../server/drive-backup.js';
-import { parseIceServers } from '../server/signaling.js';
+import { parseIceServers, DEFAULT_STUN_SERVERS } from '../server/signaling.js';
 
 async function booth(t, overrides = {}) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'four-shots-'));
@@ -424,29 +424,60 @@ test('durable Blob signaling works across two stateless server instances with co
   const joined = await (await fetch(`${instanceB.origin}/api/camera/rooms/${room.roomId}/join`, { method: 'POST', headers: { Origin: instanceB.origin, 'X-Camera-Token': senderToken } })).json();
   assert.equal((await fetch(`${instanceA.origin}/api/camera/rooms/${room.roomId}/join`, { method: 'POST', headers: { Origin: instanceA.origin, 'X-Camera-Token': senderToken } })).status, 409);
 
-  // Concurrent ICE candidate posts across instanceA and instanceB must preserve both via ETag retry.
+  // Concurrent ICE candidate posts across instanceA and instanceB + simulated stale ETag read conflict must preserve all candidates.
+  let staleReadOnce = true;
+  const origRead = storage.readSignalDoc.bind(storage);
+  storage.readSignalDoc = async key => {
+    const doc = await origRead(key);
+    if (doc && key.endsWith('-box-sender') && staleReadOnce) {
+      staleReadOnce = false;
+      return { data: doc.data, etag: 'stale-etag-from-cache' };
+    }
+    return doc;
+  };
   const [p1, p2] = await Promise.all([
     fetch(`${instanceA.origin}/api/camera/rooms/${room.roomId}/signals`, {
       method: 'POST', headers: { Origin: instanceA.origin, 'Content-Type': 'application/json', 'X-Camera-Role': 'sender', 'X-Camera-Token': joined.senderSessionToken },
-      body: JSON.stringify({ messages: [{ type: 'ice', clientId: 'c-1', payload: { candidate: 'candidate:1', sdpMid: '0', sdpMLineIndex: 0 } }] })
+      body: JSON.stringify({ messages: [{ type: 'ice', gen: 1, clientId: 'c-1', payload: { candidate: 'candidate:1', sdpMid: '0', sdpMLineIndex: 0 } }] })
     }),
     fetch(`${instanceB.origin}/api/camera/rooms/${room.roomId}/signals`, {
       method: 'POST', headers: { Origin: instanceB.origin, 'Content-Type': 'application/json', 'X-Camera-Role': 'sender', 'X-Camera-Token': joined.senderSessionToken },
-      body: JSON.stringify({ messages: [{ type: 'ice', clientId: 'c-2', payload: { candidate: 'candidate:2', sdpMid: '0', sdpMLineIndex: 0 } }] })
+      body: JSON.stringify({ messages: [{ type: 'ice', gen: 1, clientId: 'c-2', payload: { candidate: 'candidate:2', sdpMid: '0', sdpMLineIndex: 0 } }] })
     })
   ]);
   assert.equal(p1.status, 200); assert.equal(p2.status, 200);
+  // Trigger another write so the stale-ETag retry path is explicitly exercised on an existing box.
+  const p3 = await fetch(`${instanceA.origin}/api/camera/rooms/${room.roomId}/signals`, {
+    method: 'POST', headers: { Origin: instanceA.origin, 'Content-Type': 'application/json', 'X-Camera-Role': 'sender', 'X-Camera-Token': joined.senderSessionToken },
+    body: JSON.stringify({ messages: [{ type: 'ice', gen: 1, clientId: 'c-3', payload: { candidate: 'candidate:3', sdpMid: '0', sdpMLineIndex: 0 } }] })
+  });
+  assert.equal(p3.status, 200);
+  assert.equal(staleReadOnce, false);
 
   const polled = await (await fetch(`${instanceB.origin}/api/camera/rooms/${room.roomId}/signals?after=0`, {
     headers: { Cookie: instanceA.cookie, 'X-Camera-Role': 'host', 'X-Camera-Token': room.hostToken }
   })).json();
-  assert.deepEqual(polled.messages.map(m => m.payload.candidate).sort(), ['candidate:1', 'candidate:2']);
+  assert.deepEqual(polled.messages.map(m => m.payload.candidate).sort(), ['candidate:1', 'candidate:2', 'candidate:3']);
+  assert.ok(polled.messages.every(m => m.gen === 1));
+  // Invalid generation number is rejected.
+  assert.equal((await fetch(`${instanceA.origin}/api/camera/rooms/${room.roomId}/signals`, {
+    method: 'POST', headers: { Origin: instanceA.origin, 'Content-Type': 'application/json', 'X-Camera-Role': 'sender', 'X-Camera-Token': joined.senderSessionToken },
+    body: JSON.stringify({ messages: [{ type: 'ice', gen: -1, payload: null }] })
+  })).status, 400);
 });
 
-test('WEBRTC_ICE_SERVERS validates configuration and never leaks TURN credentials into static files', async t => {
-  assert.deepEqual(parseIceServers({}), []);
+test('WEBRTC_ICE_SERVERS defaults to public STUN, supports [] override, validates config and never leaks TURN credentials', async t => {
+  assert.deepEqual(parseIceServers({}), DEFAULT_STUN_SERVERS.map(s => ({ urls: [...s.urls] })));
+  assert.deepEqual(parseIceServers({ WEBRTC_ICE_SERVERS: '[]' }), []);
   assert.throws(() => parseIceServers({ WEBRTC_ICE_SERVERS: 'not-json' }), /valid JSON/);
   assert.throws(() => parseIceServers({ WEBRTC_ICE_SERVERS: '[{"urls":"https://bad.example"}]' }), /stun:|turn:/i);
+
+  const defaultBooth = await booth(t, { iceServers: parseIceServers({}) });
+  const defaultRoom = await (await fetch(`${defaultBooth.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: defaultBooth.origin, Cookie: defaultBooth.cookie } })).json();
+  assert.equal(defaultRoom.hasStun, true);
+  assert.equal(defaultRoom.hasTurn, false);
+  assert.ok(defaultRoom.iceServers.length >= 1);
+
   const iceServers = parseIceServers({
     WEBRTC_ICE_SERVERS: JSON.stringify([
       { urls: 'stun:stun.example.org:3478' },
@@ -455,6 +486,7 @@ test('WEBRTC_ICE_SERVERS validates configuration and never leaks TURN credential
   });
   const b = await booth(t, { iceServers });
   const room = await (await fetch(`${b.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie } })).json();
+  assert.equal(room.hasStun, true);
   assert.equal(room.hasTurn, true);
   assert.equal(room.iceServers.length, 2);
   for (const staticPath of ['/camera.html', '/js/camera-sender.js', '/js/remote-camera.js', '/js/app.js']) {

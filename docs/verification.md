@@ -238,3 +238,20 @@ Windows WebKit의 비공개 컨텍스트는 IndexedDB Blob 커밋을 지원하�
 ### 신규 화면 증거 (합성 테스트)
 
 [아이폰 카메라 설정 및 연결 QR](evidence/remote-camera-settings.png), [모바일 아이폰 송출 화면](evidence/iphone-sender-streaming.png).
+
+## v2.2 실기기 WebRTC 연결성·진단·안정성 보강
+
+2026-12-04 실기기 보고(iPhone 13 Pro 프리뷰 정상·`아이패드 연결 중` 고정, 아이패드 `아이폰 연결을 다시 맞추고 있어요.` 및 `수신 해상도 1080×1920 · 30fps` 오표시)를 바탕으로 원인을 진단하고 수정한 뒤 재검증했습니다. `npm test` **19개 통과**, 전체 `npm run test:e2e` **66개 통과**(Chromium 33 + WebKit 33, 20.3분, 실패·건너뜀 없음). `public/js/timelapse.js` 불변 정책은 그대로 유지했습니다.
+
+### 진단 및 수정 항목
+
+- **기본 STUN 보강**: `WEBRTC_ICE_SERVERS` 미설정 시 빈 배열(`[]`) 대신 공개 STUN(`stun.l.google.com:19302`, `stun1.l.google.com:19302`)을 기본 포함해 iPad Safari의 mDNS(`.local`) 은닉 및 핫스팟 NAT 탐색을 보조하도록 했습니다(`WEBRTC_ICE_SERVERS=[]`로 비활성화 가능). 단, STUN은 TURN을 대체하지 않으므로 AP 격리·대칭 NAT 환경에서는 TURN 구성이 여전히 필요합니다.
+- **SDP 초기 후보 번들링 + 세대(`gen`) 격리 + Safari ICE 보강**: offer/answer 전송 전 최대 650ms 초기 ICE 수집을 기다려 `localDescription.sdp`에 초기 후보를 포함시키고, 모든 offer/answer/ice에 단조 세대 번호(`gen`)를 부여해 재연결 시 이전 세대 후보 유입과 Safari `addIceCandidate(null)`·사전 `setParameters()` 오류를 방지했습니다.
+- **시그널링 커서·오류·Blob 동시성 보강**: 폴링 커서(`after`)를 메시지 처리 성공 후 전진시키고, SDP 처리 오류·HTTP 401/403 인증 만료·반복 전송 실패를 삼키지 않고 UI에 명확히 노출했습니다. `blobStorage`에서 `BlobPreconditionFailedError` 인스턴스 판별과 `postSignals`의 점진 백오프 재시도를 추가했습니다.
+- **거짓 수신 해상도 제거 및 유한 타임아웃·단계 진단**: 송신 측 상태 메타데이터(`sourceWidth/Height/Fps`)와 실제 WebRTC `inbound-rtp`/디코드 수신 해상도(`receivedWidth/Height/Fps`)를 분리해, 실제 프레임 수신 전에는 `아이폰 카메라 1080×1920 · 30fps (영상 수신 대기 중)`으로만 표시합니다. 초기 연결(16초)·재연결(10초)에 유한 타임아웃을 두어 `재연결 중` 무한 대기를 제거하고, IP·SDP·토큰 노출 없이 신호/ICE/DTLS/후보 유형 단계 진단을 표시합니다. 아이폰 하단 Safari 주소창 겹침 방지를 위해 하단 여백도 보강했습니다. SW 캐시를 `four-shots-shell-v12`(앱 버전 `v2.2`)로 갱신했습니다.
+
+### 신규 회귀 테스트
+
+- 서버: 기본 STUN 및 `[]` 오버라이드 검증, 세대 `gen` 검증, Blob stale-ETag 충돌 재시도 테스트 통과.
+- 브라우저(Chromium): 번들 `a=candidate:`·`gen: 1` 포함 검증, ICE 차단 시 송신 메타데이터와 실제 수신 분리(`수신 해상도` 미표시)·단계 진단·유한 타임아웃·`다시 연결` 유한 타임아웃(`재연결 중`→`연결 끊김`)·HTTP 401 인증 오류 노출 검증 통과.
+- 실제 iPhone 13 Pro / iPadOS 실기기 및 제3기기 핫스팟·학교 Wi-Fi 현장 검증은 수행하지 않았으며, 배포 후 양쪽 앱 최신화/새로고침과 새 QR로 실기기 확인이 필요합니다.
