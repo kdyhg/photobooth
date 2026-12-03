@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { fileStorage } from './storage.js';
 import { createDriveBackup } from './drive-backup.js';
+import { createSignaling, parseIceServers } from './signaling.js';
 
 const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
 const TOKEN = /^[a-f0-9]{64}$/;
@@ -18,7 +19,7 @@ function downloadStamp(createdAt) {
   return `${part('year')}${part('month')}${part('day')}-${part('hour')}${part('minute')}`;
 }
 
-export async function createApp({ dataDir, storage, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false, scheduleBackground = () => {}, driveBackup = createDriveBackup() }) {
+export async function createApp({ dataDir, storage, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false, scheduleBackground = () => {}, driveBackup = createDriveBackup(), iceServers = parseIceServers(), signalingJoinTtlMs, signalingRoomTtlMs, signalingNow }) {
   if (!pin || pin.length < 6) throw new Error('BOOTH_PIN must have at least 6 characters.');
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new Error('PHOTO_TTL_HOURS must be positive.');
   let publicOrigin = '';
@@ -29,6 +30,21 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     publicOrigin = parsed.origin;
   }
   storage ||= await fileStorage(dataDir);
+  const signaling = createSignaling({
+    storage,
+    secret,
+    iceServers,
+    ...(signalingJoinTtlMs !== undefined ? { joinTtlMs: signalingJoinTtlMs } : {}),
+    ...(signalingRoomTtlMs !== undefined ? { roomTtlMs: signalingRoomTtlMs } : {}),
+    ...(signalingNow ? { now: signalingNow } : {})
+  });
+  function cameraToken(req) {
+    const header = req.get('x-camera-token');
+    if (header) return header.trim();
+    const auth = req.get('authorization');
+    if (auth && /^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
+    return '';
+  }
   function backup(id,bytes,type,meta,kind){
     if(!driveBackup.enabled)return;
     const job=Promise.resolve().then(()=>driveBackup.backup({id,bytes,type,createdAt:meta.createdAt,kind})).catch(error=>console.error('Drive backup failed:',error.message));
@@ -227,21 +243,68 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     res.set('Content-Disposition', `${req.query.download === '1' ? 'attachment' : 'inline'}; filename="our-four-moments-${downloadStamp(meta.createdAt)}.png"`);
     await storage.sendImage(req.params.id, res);
   });
+  app.post('/api/camera/rooms', sameOrigin, requireBooth, rateLimit('camera-room', 40, 15 * 60000), async (req, res) => {
+    const room = await signaling.createRoom({ boothCookie: cookieValue(req), origin: originFor(req) });
+    res.status(201).json(room);
+  });
+  app.post('/api/camera/rooms/:roomId/join', sameOrigin, rateLimit('camera-join', 40, 15 * 60000), async (req, res) => {
+    const joined = await signaling.joinRoom({ roomId: req.params.roomId, senderToken: cameraToken(req) });
+    res.json(joined);
+  });
+  app.post('/api/camera/rooms/:roomId/signals', sameOrigin, rateLimit('camera-signal-post', 400, 15 * 60000), express.json({ limit: '48kb' }), async (req, res) => {
+    const role = (req.get('x-camera-role') || '').trim();
+    const result = await signaling.postSignals({
+      roomId: req.params.roomId,
+      role,
+      token: cameraToken(req),
+      boothCookie: cookieValue(req),
+      isBoothAuthenticated: authenticated(req),
+      messages: req.body?.messages
+    });
+    res.json(result);
+  });
+  app.get('/api/camera/rooms/:roomId/signals', rateLimit('camera-signal-poll', 1800, 15 * 60000), async (req, res) => {
+    const role = (req.get('x-camera-role') || '').trim();
+    const after = req.query.after === undefined ? 0 : Number(req.query.after);
+    const result = await signaling.pollSignals({
+      roomId: req.params.roomId,
+      role,
+      token: cameraToken(req),
+      boothCookie: cookieValue(req),
+      isBoothAuthenticated: authenticated(req),
+      after
+    });
+    res.json(result);
+  });
+  app.post('/api/camera/rooms/:roomId/close', sameOrigin, rateLimit('camera-close', 60, 15 * 60000), async (req, res) => {
+    const role = (req.get('x-camera-role') || '').trim();
+    const result = await signaling.closeRoom({
+      roomId: req.params.roomId,
+      role,
+      token: cameraToken(req),
+      boothCookie: cookieValue(req),
+      isBoothAuthenticated: authenticated(req)
+    });
+    res.json(result);
+  });
+  app.get('/camera', (_req, res) => res.sendFile(path.join(PUBLIC_DIR, 'camera.html')));
   app.get('/p/:id', (req, res) => res.sendFile(path.join(PUBLIC_DIR, 'pickup.html')));
   app.get('/healthz', (_req, res) => res.json({ ok: true }));
   app.use(express.static(PUBLIC_DIR, { etag: true, maxAge: 0, setHeaders(res, filename) { if (filename.endsWith('sw.js')) res.set('Cache-Control', 'no-cache'); } }));
   app.use('/api', (_req, res) => res.status(404).json({ error: '요청한 기능을 찾지 못했어요.' }));
   app.use((_req, res) => res.status(404).type('text').send('페이지를 찾지 못했어요.'));
-  app.use((error, _req, res, _next) => {
+  app.use((error, req, res, _next) => {
     if (res.headersSent) return _next(error);
-    if (error.status === 404 || error.code === 'ENOENT') return res.status(404).json({ error: '사진이나 페이지를 찾지 못했어요.' });
-    if (error.type === 'entity.too.large') return res.status(413).json({ error: '사진 용량이 너무 커요. 최대 12MB까지 전송할 수 있어요.' });
-    if (error instanceof SyntaxError || error.status === 400) return res.status(400).json({ error: '요청 형식이 올바르지 않아요.' });
+    if (error.status === 404 || error.code === 'ENOENT') return res.status(404).json({ error: error.status === 404 && error.message ? error.message : '사진이나 페이지를 찾지 못했어요.' });
+    if (error.type === 'entity.too.large') return res.status(413).json({ error: req.path.startsWith('/api/camera/') ? '신호 요청 크기가 너무 커요.' : '사진 용량이 너무 커요. 최대 12MB까지 전송할 수 있어요.' });
+    if (error instanceof SyntaxError || error.status === 400) return res.status(400).json({ error: error.status === 400 && error.message ? error.message : '요청 형식이 올바르지 않아요.' });
+    if ([401, 403, 409, 410, 429, 503].includes(error.status)) return res.status(error.status).json({ error: error.message || '요청을 처리하지 못했어요.', ...(error.code ? { code: error.code } : {}) });
     console.error('Photo booth request failed:', error.code || error.name);
     res.status(500).json({ error: '사진 서버에 문제가 생겼어요. 잠시 후 다시 시도해 주세요.' });
   });
   async function cleanup() {
     for (const id of await storage.listIds()) await metadata(id);
+    await signaling.cleanup();
   }
   return { app, cleanup };
 }

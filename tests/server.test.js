@@ -8,6 +8,7 @@ import { fileStorage } from '../server/storage.js';
 import jsQR from 'jsqr';
 import { PNG } from 'pngjs';
 import { createDriveBackup } from '../server/drive-backup.js';
+import { parseIceServers } from '../server/signaling.js';
 
 async function booth(t, overrides = {}) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'four-shots-'));
@@ -255,4 +256,209 @@ test('a slow background backup does not delay the QR HTTP response',async t=>{
 test('the real operating PIN rate limit remains twelve attempts per client',async t=>{
   const b=await booth(t);for(let i=0;i<11;i++)assert.equal((await b.pair('wrong')).status,401);
   assert.equal((await b.pair('wrong')).status,429);
+});
+
+test('remote camera signaling enforces auth, QR fragment tokens, single sender, role isolation, cross-room isolation and payload limits', async t => {
+  const b = await booth(t);
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: b.origin } })).status, 401);
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: 'https://evil.example', Cookie: b.cookie } })).status, 403);
+
+  const created = await fetch(`${b.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie } });
+  assert.equal(created.status, 201);
+  assert.match(created.headers.get('cache-control'), /no-store/);
+  const room = await created.json();
+  assert.match(room.roomId, /^[a-f0-9]{32}$/);
+  assert.match(room.hostToken, /^[a-f0-9]{64}$/);
+  assert.match(room.senderUrl, new RegExp(`/camera\\.html#room=${room.roomId}&token=[a-f0-9]{64}$`));
+  assert.equal(new URL(room.senderUrl).search, '', 'sender capability must never appear in query string');
+  assert.doesNotMatch(room.senderUrl, /test-pin-only|booth_session/);
+  const qrPixels = PNG.sync.read(Buffer.from(room.qr.split(',')[1], 'base64'));
+  const decoded = jsQR(new Uint8ClampedArray(qrPixels.data), qrPixels.width, qrPixels.height);
+  assert.equal(decoded?.data, room.senderUrl);
+
+  const fragment = new URLSearchParams(new URL(room.senderUrl).hash.slice(1));
+  const senderToken = fragment.get('token');
+  assert.equal(fragment.get('room'), room.roomId);
+
+  // Invalid/query-only token rejected on join.
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/join?token=${senderToken}`, { method: 'POST', headers: { Origin: b.origin } })).status, 401);
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/join`, { method: 'POST', headers: { Origin: b.origin, 'X-Camera-Token': '0'.repeat(64) } })).status, 401);
+
+  // First sender claims the room; duplicate second sender is rejected with 409.
+  const joinRes = await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/join`, { method: 'POST', headers: { Origin: b.origin, 'X-Camera-Token': senderToken } });
+  assert.equal(joinRes.status, 200);
+  const joined = await joinRes.json();
+  assert.match(joined.senderSessionToken, /^[a-f0-9]{64}$/);
+  const secondSender = await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/join`, { method: 'POST', headers: { Origin: b.origin, 'X-Camera-Token': senderToken } });
+  assert.equal(secondSender.status, 409);
+
+  // Raw QR senderToken cannot post signals after claim; only claimed senderSessionToken works.
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, {
+    method: 'POST',
+    headers: { Origin: b.origin, 'Content-Type': 'application/json', 'X-Camera-Role': 'sender', 'X-Camera-Token': senderToken },
+    body: JSON.stringify({ messages: [{ type: 'offer', payload: { type: 'offer', sdp: 'v=0\r\n' } }] })
+  })).status, 403);
+
+  // Wrong role, missing booth cookie, second paired booth, and cross-room tokens are all rejected.
+  const secondPair = await b.pair();
+  const secondCookie = secondPair.headers.get('set-cookie').split(';')[0];
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, {
+    headers: { 'X-Camera-Role': 'host', 'X-Camera-Token': joined.senderSessionToken, Cookie: b.cookie }
+  })).status, 403);
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, {
+    headers: { 'X-Camera-Role': 'host', 'X-Camera-Token': room.hostToken }
+  })).status, 403);
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, {
+    headers: { 'X-Camera-Role': 'host', 'X-Camera-Token': room.hostToken, Cookie: secondCookie }
+  })).status, 403);
+
+  const otherRoom = await (await fetch(`${b.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie } })).json();
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, {
+    headers: { 'X-Camera-Role': 'host', 'X-Camera-Token': otherRoom.hostToken, Cookie: b.cookie }
+  })).status, 403);
+
+  // Message type role scoping and payload bounds.
+  const senderHeaders = { Origin: b.origin, 'Content-Type': 'application/json', 'X-Camera-Role': 'sender', 'X-Camera-Token': joined.senderSessionToken };
+  const hostHeaders = { Origin: b.origin, 'Content-Type': 'application/json', Cookie: b.cookie, 'X-Camera-Role': 'host', 'X-Camera-Token': room.hostToken };
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, { method: 'POST', headers: senderHeaders, body: JSON.stringify({ messages: [{ type: 'answer', payload: { type: 'answer', sdp: 'v=0' } }] }) })).status, 400);
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, { method: 'POST', headers: hostHeaders, body: JSON.stringify({ messages: [{ type: 'offer', payload: { type: 'offer', sdp: 'v=0' } }] }) })).status, 400);
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, { method: 'POST', headers: senderHeaders, body: JSON.stringify({ messages: [{ type: 'offer', payload: { type: 'offer', sdp: 'a'.repeat(25000) } }] }) })).status, 400);
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, { method: 'POST', headers: senderHeaders, body: JSON.stringify({ messages: Array.from({ length: 21 }, () => ({ type: 'ice', payload: null })) }) })).status, 400);
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, { method: 'POST', headers: senderHeaders, body: JSON.stringify({ messages: [{ type: 'offer', payload: { type: 'offer', sdp: 'x'.repeat(50000) } }] }) })).status, 413);
+
+  // Idempotent offer + answer exchange.
+  const firstPost = await (await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, {
+    method: 'POST', headers: senderHeaders,
+    body: JSON.stringify({ messages: [{ type: 'offer', clientId: 'offer-1', payload: { type: 'offer', sdp: 'v=0\r\ns=offer' } }] })
+  })).json();
+  assert.equal(firstPost.accepted, 1);
+  const dupPost = await (await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, {
+    method: 'POST', headers: senderHeaders,
+    body: JSON.stringify({ messages: [{ type: 'offer', clientId: 'offer-1', payload: { type: 'offer', sdp: 'v=0\r\ns=offer' } }] })
+  })).json();
+  assert.equal(dupPost.accepted, 0);
+
+  const hostPoll = await (await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals?after=0`, { headers: hostHeaders })).json();
+  assert.equal(hostPoll.senderJoined, true);
+  assert.equal(hostPoll.messages.length, 1);
+  assert.equal(hostPoll.messages[0].type, 'offer');
+
+  await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, {
+    method: 'POST', headers: hostHeaders,
+    body: JSON.stringify({ messages: [{ type: 'answer', clientId: 'ans-1', payload: { type: 'answer', sdp: 'v=0\r\ns=answer' } }] })
+  });
+  const senderPoll = await (await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals?after=0`, { headers: senderHeaders })).json();
+  assert.equal(senderPoll.messages.length, 1);
+  assert.equal(senderPoll.messages[0].type, 'answer');
+
+  // Sender shell page is served cleanly.
+  const senderPage = await fetch(`${b.origin}/camera.html`);
+  assert.equal(senderPage.status, 200);
+  assert.match(await senderPage.text(), /sender-start/);
+});
+
+test('remote camera rooms expire by join TTL and room TTL, notify peers on close and clean up files', async t => {
+  let clock = Date.parse('2026-12-04T00:00:00Z');
+  const b = await booth(t, { signalingJoinTtlMs: 1000, signalingRoomTtlMs: 5000, signalingNow: () => clock });
+  const r1 = await (await fetch(`${b.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie } })).json();
+  const r1Token = new URLSearchParams(new URL(r1.senderUrl).hash.slice(1)).get('token');
+  clock += 1100;
+  // Unclaimed room expires after join TTL and removes its metadata.
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${r1.roomId}/join`, { method: 'POST', headers: { Origin: b.origin, 'X-Camera-Token': r1Token } })).status, 410);
+  assert.equal((await readdir(path.join(b.dataDir, 'signaling'))).length, 0);
+
+  // Claimed room survives join TTL until room TTL, and host close returns 410 CLOSED to sender.
+  const r2 = await (await fetch(`${b.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie } })).json();
+  const r2Token = new URLSearchParams(new URL(r2.senderUrl).hash.slice(1)).get('token');
+  const joined = await (await fetch(`${b.origin}/api/camera/rooms/${r2.roomId}/join`, { method: 'POST', headers: { Origin: b.origin, 'X-Camera-Token': r2Token } })).json();
+  clock += 2000;
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${r2.roomId}/signals?after=0`, { headers: { 'X-Camera-Role': 'sender', 'X-Camera-Token': joined.senderSessionToken } })).status, 200);
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${r2.roomId}/close`, { method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie, 'X-Camera-Role': 'host', 'X-Camera-Token': r2.hostToken } })).status, 200);
+  const closedPoll = await fetch(`${b.origin}/api/camera/rooms/${r2.roomId}/signals?after=0`, { headers: { 'X-Camera-Role': 'sender', 'X-Camera-Token': joined.senderSessionToken } });
+  assert.equal(closedPoll.status, 410);
+  assert.equal((await closedPoll.json()).code, 'CLOSED');
+  clock += 35000;
+  await b.cleanup();
+  assert.equal((await readdir(path.join(b.dataDir, 'signaling'))).length, 0);
+});
+
+test('durable Blob signaling works across two stateless server instances with concurrent ETag writes', async t => {
+  const docs = new Map();
+  let etagSeq = 0;
+  const storage = {
+    mode: 'blob', token: 'mock-blob', ttlDays: 1,
+    imagePath: id => `photos/${id}.png`,
+    videoPath: id => `photos/${id}.mp4`,
+    readMetadata: async () => null, readImage: async () => null, readVideo: async () => null,
+    saveMetadata: async () => {}, remove: async () => {}, removeVideo: async () => {},
+    sendImage: async (_id, res) => res.status(404).end(), sendVideo: async (_id, _t, _q, res) => res.status(404).end(),
+    listIds: async () => [],
+    async readSignalDoc(key) {
+      const entry = docs.get(key);
+      return entry ? { data: structuredClone(entry.data), etag: entry.etag } : null;
+    },
+    async createSignalDoc(key, data) {
+      if (docs.has(key)) throw Object.assign(new Error('Already exists'), { code: 'EEXIST' });
+      const etag = `e-${++etagSeq}`;
+      docs.set(key, { data: structuredClone(data), etag });
+      return { etag };
+    },
+    async writeSignalDoc(key, data, { ifMatch } = {}) {
+      const current = docs.get(key);
+      if (ifMatch && (!current || current.etag !== ifMatch)) throw Object.assign(new Error('Conflict'), { code: 'CONFLICT' });
+      const etag = `e-${++etagSeq}`;
+      docs.set(key, { data: structuredClone(data), etag });
+      return { etag };
+    },
+    async removeSignalDocs(keys) { for (const key of keys) docs.delete(key); },
+    async listSignalKeys() { return []; }
+  };
+  const shared = { storage, secret: 'cross-instance-signaling-secret-0123456789' };
+  const instanceA = await booth(t, shared);
+  const instanceB = await booth(t, shared);
+
+  const room = await (await fetch(`${instanceA.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: instanceA.origin, Cookie: instanceA.cookie } })).json();
+  const senderToken = new URLSearchParams(new URL(room.senderUrl).hash.slice(1)).get('token');
+
+  // Sender joins via instanceB; duplicate join via instanceA is rejected with 409.
+  const joined = await (await fetch(`${instanceB.origin}/api/camera/rooms/${room.roomId}/join`, { method: 'POST', headers: { Origin: instanceB.origin, 'X-Camera-Token': senderToken } })).json();
+  assert.equal((await fetch(`${instanceA.origin}/api/camera/rooms/${room.roomId}/join`, { method: 'POST', headers: { Origin: instanceA.origin, 'X-Camera-Token': senderToken } })).status, 409);
+
+  // Concurrent ICE candidate posts across instanceA and instanceB must preserve both via ETag retry.
+  const [p1, p2] = await Promise.all([
+    fetch(`${instanceA.origin}/api/camera/rooms/${room.roomId}/signals`, {
+      method: 'POST', headers: { Origin: instanceA.origin, 'Content-Type': 'application/json', 'X-Camera-Role': 'sender', 'X-Camera-Token': joined.senderSessionToken },
+      body: JSON.stringify({ messages: [{ type: 'ice', clientId: 'c-1', payload: { candidate: 'candidate:1', sdpMid: '0', sdpMLineIndex: 0 } }] })
+    }),
+    fetch(`${instanceB.origin}/api/camera/rooms/${room.roomId}/signals`, {
+      method: 'POST', headers: { Origin: instanceB.origin, 'Content-Type': 'application/json', 'X-Camera-Role': 'sender', 'X-Camera-Token': joined.senderSessionToken },
+      body: JSON.stringify({ messages: [{ type: 'ice', clientId: 'c-2', payload: { candidate: 'candidate:2', sdpMid: '0', sdpMLineIndex: 0 } }] })
+    })
+  ]);
+  assert.equal(p1.status, 200); assert.equal(p2.status, 200);
+
+  const polled = await (await fetch(`${instanceB.origin}/api/camera/rooms/${room.roomId}/signals?after=0`, {
+    headers: { Cookie: instanceA.cookie, 'X-Camera-Role': 'host', 'X-Camera-Token': room.hostToken }
+  })).json();
+  assert.deepEqual(polled.messages.map(m => m.payload.candidate).sort(), ['candidate:1', 'candidate:2']);
+});
+
+test('WEBRTC_ICE_SERVERS validates configuration and never leaks TURN credentials into static files', async t => {
+  assert.deepEqual(parseIceServers({}), []);
+  assert.throws(() => parseIceServers({ WEBRTC_ICE_SERVERS: 'not-json' }), /valid JSON/);
+  assert.throws(() => parseIceServers({ WEBRTC_ICE_SERVERS: '[{"urls":"https://bad.example"}]' }), /stun:|turn:/i);
+  const iceServers = parseIceServers({
+    WEBRTC_ICE_SERVERS: JSON.stringify([
+      { urls: 'stun:stun.example.org:3478' },
+      { urls: 'turns:turn.example.org:5349', username: 'booth-user', credential: 'super-secret-turn-password' }
+    ])
+  });
+  const b = await booth(t, { iceServers });
+  const room = await (await fetch(`${b.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie } })).json();
+  assert.equal(room.hasTurn, true);
+  assert.equal(room.iceServers.length, 2);
+  for (const staticPath of ['/camera.html', '/js/camera-sender.js', '/js/remote-camera.js', '/js/app.js']) {
+    const body = await (await fetch(`${b.origin}${staticPath}`)).text();
+    assert.doesNotMatch(body, /super-secret-turn-password/);
+  }
 });

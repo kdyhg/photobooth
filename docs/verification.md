@@ -214,3 +214,27 @@ Windows WebKit의 비공개 컨텍스트는 IndexedDB Blob 커밋을 지원하�
 [5종 모양](evidence/wizard-layout.png), [배경·디자인](evidence/wizard-frame.png), [25가지 조합](evidence/design-combinations.png), [6컷 순서 선택](evidence/select-six.png), [가로 엽서 문구](evidence/postcard-message.png), [가로 결과](evidence/postcard-result.png), [테스트 모드](evidence/test-mode-result.png), [프레임 관리](evidence/custom-frame-settings.png), [운영 모드](evidence/operator-settings.png), [사진 수령](evidence/mobile-pickup.png), [영상 수령](evidence/mobile-video.png), [스토리 PNG 예시](evidence/story-example.png).
 
 모든 사진·영상 증거는 합성 테스트 카메라에서 생성했으며 학생 사진을 사용하지 않았습니다. `node scripts/refresh-evidence.mjs`로 현재 Chromium 실행에서 이름이 지정된 캡처를 갱신할 수 있습니다.
+
+## v2.1 아이폰 후면 카메라 원격 연결 (WebRTC)
+
+2026-12-04 최종 검증: `npm test` **19개 통과**, 전체 `npm run test:e2e` **64개 통과**(Chromium 32 + WebKit 32, 16.8분, 실패·건너뜀 없음). `public/js/timelapse.js`의 고정 정책 `VIDEO_TIMING = Object.freeze({ fps: 30, shotSeconds: 5, speed: 1.5, repeats: 4 })` 및 기존 촬영/합성/수령/Drive 불변 항목은 그대로 유지했습니다.
+
+### 검증 범위
+
+- **서버 시그널링(4개 신규 테스트)**: 인증(미인증 401/교차 출처 403), QR 프래그먼트 전용 송신 토큰(`#room=...&token=...`, 쿼리스트링·PIN 미포함), 1회성 송신자 선점(중복 두 번째 송신자 409 거절), 역할별 메시지 타입 제한(`sender`의 answer·`host`의 offer 거절), 타 기기 쿠키·교차 룸 토큰 차단, SDP/배치/본문 크기 제한(400/413), `clientId` 멱등성, 참여 TTL/세션 TTL 만료(410) 및 파일 정리, 호스트 종료 통지(410 `CLOSED`)를 검증했습니다.
+- **무상태 분산 인스턴스(Vercel Blob 모의)**: 메모리 공유 없는 두 Express 인스턴스가 동일 Blob 저장소를 공유하며, `allowOverwrite: false` 선점 및 `ifMatch` ETag 동시 ICE 기록 재시도로 후보 유실 없이 교환됨을 확인했습니다. `WEBRTC_ICE_SERVERS` 환경변수 검증과 정적 파일 내 TURN 자격 증명 미노출도 확인했습니다.
+- **실제 2-피어 브라우저 WebRTC(Chromium)**: 아이패드 키오스크(`/`)와 모바일 송신 페이지(`/camera.html`, 390×844)가 실제 `RTCPeerConnection`으로 연결됩니다. 송신 페이지가 URL 프래그먼트의 토큰을 즉시 제거하고 명시적 버튼 클릭 후 `audio: false`·`facingMode: { ideal: 'environment' }`로 합성 후면 카메라를 시작함을 확인했습니다. 아이패드 로컬 카메라 호출 0회 상태에서 원격 WebRTC 영상이 기존 WebGL 필터(`peach`)·600×1800 PNG 합성(네 슬롯 모두 아이폰 고유 에메랄드 색감 픽셀 검증)·무음 4칸 타임랩스(`videoStatus: ready`, 오디오 트랙 0개)까지 통과하고, 다음 팀 초기화 후에도 QR 재스캔 없이 연결이 유지됨을 확인했습니다.
+- **소스 전환·중단·화면 멈춤·재연결·명시적 해제(Chromium)**: 아이패드 기본 카메라↔아이폰 카메라 전환, 촬영 중 송신 중지 시 즉시 촬영 중단(로컬 카메라로 몰래 자동 전환 없음), `replaceTrack(null)`로 피어는 유지하되 프레임만 멈춘 상태(stalled frame)를 감지해 중복 스틸 없이 중단, 동일 세션 재연결 복구, 운영자의 명시적 `연결 끊기` 시 송신 측 `연결 종료됨` 수신·트랙 정지·아이패드 기본 카메라 복귀를 확인했습니다.
+- **Windows WebKit 대체 확인**: Windows Playwright WebKit에는 `RTCPeerConnection`이 제공되지 않으므로, 미지원 환경에서의 명확한 한국어 안내 표시와 `/camera.html` 모바일 셸·잘못된/누락된 프래그먼트 오류 처리가 예외 없이 동작함을 확인했습니다.
+- **서비스 워커 캐시**: `four-shots-shell-v11`에 `/camera.html`, `/js/camera-sender.js`, `/js/remote-camera.js` 정적 셸만 포함하고 `/api/` 및 쿼리 포함 요청은 캐시하지 않도록 확인했습니다. 운영자 버전 `v2.1`을 확인했습니다.
+
+### 한계 및 실기기 확인 필요 사항
+
+- 실제 iPhone 13 Pro(iOS Safari)와 실제 iPad(iPadOS Safari/홈 화면 PWA) 하드웨어에서의 실기기 테스트는 수행하지 않았습니다.
+- Chromium 테스트에서는 헤드리스 Windows의 mDNS(`.local`) 후보 해석 제약을 우회하기 위해 테스트 실행 옵션(`--disable-features=WebRtcHideLocalIpsWithMdns`)과 합성 Canvas 스트림을 사용했습니다.
+- 실제 학교 Wi-Fi의 클라이언트 격리(AP Isolation)·방화벽 환경에서는 같은 SSID여도 직접 P2P가 차단될 수 있으며, 이 경우 핫스팟 또는 `WEBRTC_ICE_SERVERS` TURN 중계 구성이 필요합니다.
+- 실제 iPhone 13 Pro의 1x 광각 렌즈 선택, Screen Wake Lock 동작, 화면 잠금/앱 전환 시 iOS 송출 중단 동작, 장시간 연속 촬영 발열·배터리는 현장 운영 전 실기기에서 확인해야 합니다.
+
+### 신규 화면 증거 (합성 테스트)
+
+[아이폰 카메라 설정 및 연결 QR](evidence/remote-camera-settings.png), [모바일 아이폰 송출 화면](evidence/iphone-sender-streaming.png).

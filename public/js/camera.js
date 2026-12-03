@@ -1,11 +1,26 @@
 import { createCameraEffects } from './camera-effects.js';
-let stream;
+let localStream;
+let sourceMode = 'local';
+let remoteProvider = null;
 let effects, effectsVideo;
 let pending;
 let wakeLock;
 
-function streamIsLive() {
-  return !!stream?.active && stream.getVideoTracks().some(track => track.readyState === 'live');
+export function configureRemoteCamera(provider) {
+  remoteProvider = provider;
+}
+export function setCameraSource(mode) {
+  sourceMode = mode === 'remote' ? 'remote' : 'local';
+}
+export function getCameraSource() {
+  return sourceMode;
+}
+function localStreamIsLive() {
+  return !!localStream?.active && localStream.getVideoTracks().some(track => track.readyState === 'live');
+}
+function streamIsLive({ strict = false } = {}) {
+  if (sourceMode === 'remote') return !!remoteProvider?.isStreamHealthy({ strict });
+  return localStreamIsLive();
 }
 function cameraError(error) {
   const messages = {
@@ -17,21 +32,35 @@ function cameraError(error) {
 }
 
 // First-touch warm-up and all later sessions share one in-flight permission request.
-// A live track is deliberately retained until the browser itself releases it.
+// A live local track is deliberately retained until the browser itself releases it.
 export function warmCamera() {
-  if (streamIsLive()) return Promise.resolve(stream);
+  if (sourceMode === 'remote') return Promise.resolve(remoteProvider?.getStream() || null);
+  if (localStreamIsLive()) return Promise.resolve(localStream);
   if (pending) return pending;
   if (!window.isSecureContext) return Promise.reject(new Error('카메라를 쓰려면 HTTPS 주소로 접속해 주세요.'));
   if (!navigator.mediaDevices?.getUserMedia) return Promise.reject(new Error('이 브라우저에서는 카메라를 사용할 수 없어요. Safari에서 열어주세요.'));
   pending = navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false })
-    .then(value => { stream = value; return value; })
+    .then(value => { localStream = value; return value; })
     .catch(error => { throw cameraError(error); })
     .finally(() => { pending = null; });
   return pending;
 }
 
+async function resolveActiveStream() {
+  if (sourceMode === 'local') return warmCamera();
+  const state = remoteProvider?.getState?.();
+  if (state?.status === 'reconnecting') {
+    await remoteProvider.reconnect({ timeoutMs: 6000 });
+  }
+  const activeStream = remoteProvider?.getStream?.();
+  if (!remoteProvider?.isStreamHealthy({ strict: false }) || !activeStream) {
+    throw new Error('아이폰 카메라가 연결되어 있지 않아요. 아이폰 화면을 확인하거나 운영 설정에서 아이폰 카메라를 연결해 주세요.');
+  }
+  return activeStream;
+}
+
 export async function startCamera(video) {
-  const activeStream = await warmCamera();
+  const activeStream = await resolveActiveStream();
   if (video.srcObject !== activeStream) video.srcObject = activeStream;
   video.muted = true;
   video.playsInline = true;
@@ -43,13 +72,16 @@ export async function startCamera(video) {
       function ready() { if (video.videoWidth && video.readyState >= 2) { cleanup(); resolve(); } }
       video.addEventListener('loadeddata', ready); video.addEventListener('playing', ready); ready();
     });
+    if (sourceMode === 'remote') remoteProvider?.attachHealthVideo?.(video);
     await keepAwake();
   } catch (error) { throw cameraError(error); }
 }
 
-// Detaching a preview saves rendering work without stopping its reusable tracks.
+// Detaching a preview saves rendering work without stopping reusable local tracks
+// or closing a live remote iPhone WebRTC connection across next-team resets.
 export function detachCamera(video) {
   releaseCameraEffects();
+  remoteProvider?.detachHealthVideo?.();
   video.pause(); video.srcObject = null;
   wakeLock?.release().catch(() => {}); wakeLock = null;
 }
@@ -64,7 +96,9 @@ export function setCameraFilter(id) { effects?.setFilter(id); }
 export function releaseCameraEffects() {
   effects?.dispose(); effects = null; effectsVideo = null;
 }
-export function isCameraLive(video) { return streamIsLive() && video.videoWidth > 0 && video.readyState >= 2 && !video.paused; }
+export function isCameraLive(video, { strict = false } = {}) {
+  return streamIsLive({ strict }) && video.videoWidth > 0 && video.readyState >= 2 && !video.paused;
+}
 export async function keepAwake() {
   if (navigator.wakeLock && !wakeLock) {
     try {
@@ -74,7 +108,11 @@ export async function keepAwake() {
   }
 }
 export function capture(video, ratio, mirror, width = 1000, targetCanvas = null) {
-  if (!isCameraLive(video)) throw new Error('카메라 연결이 끊겼어요. 다시 연결하고 촬영해 주세요.');
+  if (!isCameraLive(video, { strict: true })) {
+    throw new Error(sourceMode === 'remote'
+      ? '아이폰 카메라 연결이 끊겼거나 화면이 멈췄어요. 아이폰을 확인한 뒤 다시 촬영해 주세요.'
+      : '카메라 연결이 끊겼어요. 다시 연결하고 촬영해 주세요.');
+  }
   if (effects && effectsVideo === video) return effects.snapshot(width, targetCanvas);
   const canvas = targetCanvas || document.createElement('canvas'), height = Math.round(width / ratio);
   if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
