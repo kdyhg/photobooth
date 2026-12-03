@@ -104,7 +104,7 @@ export async function fileStorage(dataDir) {
 }
 
 export async function blobStorage({ token = process.env.BLOB_READ_WRITE_TOKEN, ttlMs = 86400000 } = {}) {
-  const { get, put, del } = await import('@vercel/blob');
+  const { get, put, del, BlobPreconditionFailedError } = await import('@vercel/blob');
   if (!token) throw new Error('BLOB_READ_WRITE_TOKEN is required. Connect a private Vercel Blob store.');
   const options = { token, access: 'private', addRandomSuffix: false, allowOverwrite: true, cacheControlMaxAge: 60, ttlDays: Math.max(1, Math.ceil(ttlMs / 86400000)) };
   const filename = (id, extension) => `photos/${id}.${extension}`;
@@ -158,7 +158,7 @@ export async function blobStorage({ token = process.env.BLOB_READ_WRITE_TOKEN, t
         const result = await put(signalPath(key), JSON.stringify(data), { token, access: 'private', addRandomSuffix: false, allowOverwrite: false, cacheControlMaxAge: 60, ttlDays: 1, contentType: 'application/json' });
         return { etag: result.etag };
       } catch (error) {
-        if (error?.name === 'BlobPreconditionFailedError' || /already exists|allowOverwrite|409/i.test(error?.message || '')) throw Object.assign(new Error('Already exists'), { code: 'EEXIST' });
+        if ((BlobPreconditionFailedError && error instanceof BlobPreconditionFailedError) || error?.name === 'BlobPreconditionFailedError' || /already exists|allowOverwrite|409/i.test(error?.message || '')) throw Object.assign(new Error('Already exists'), { code: 'EEXIST' });
         throw error;
       }
     },
@@ -167,7 +167,7 @@ export async function blobStorage({ token = process.env.BLOB_READ_WRITE_TOKEN, t
         const result = await put(signalPath(key), JSON.stringify(data), { token, access: 'private', addRandomSuffix: false, allowOverwrite: true, ...(ifMatch ? { ifMatch } : {}), cacheControlMaxAge: 60, ttlDays: 1, contentType: 'application/json' });
         return { etag: result.etag };
       } catch (error) {
-        if (error?.name === 'BlobPreconditionFailedError' || /precondition|ifMatch|412/i.test(error?.message || '')) throw Object.assign(new Error('Signal conflict'), { code: 'CONFLICT' });
+        if ((BlobPreconditionFailedError && error instanceof BlobPreconditionFailedError) || error?.name === 'BlobPreconditionFailedError' || /precondition|etag|ifMatch|412/i.test(error?.message || '')) throw Object.assign(new Error('Signal conflict'), { code: 'CONFLICT' });
         throw error;
       }
     },

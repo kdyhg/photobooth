@@ -97,7 +97,15 @@ test('remote iPhone WebRTC stream feeds iPad filters, capture, timelapse, QR pic
   await expect(page.locator('#remote-disconnect')).toBeVisible();
   await page.setViewportSize({ width: 1180, height: 820 });
 
+  const signalPosts = [];
+  const captureSignal = req => {
+    if (req.method() === 'POST' && /\/api\/camera\/rooms\/[a-f0-9]{32}\/signals$/.test(req.url())) {
+      try { signalPosts.push(req.postDataJSON()); } catch { /* ignore */ }
+    }
+  };
+  page.on('request', captureSignal);
   const phone = await context.newPage();
+  phone.on('request', captureSignal);
   const phoneErrors = errorsOn(phone);
   await phone.setViewportSize({ width: 390, height: 844 });
   await syntheticPhoneRearCamera(phone);
@@ -112,10 +120,21 @@ test('remote iPhone WebRTC stream feeds iPad filters, capture, timelapse, QR pic
   const constraints = await phone.evaluate(() => window.__senderConstraints);
   expect(constraints.audio).toBe(false);
   expect(constraints.video.facingMode).toEqual({ ideal: 'environment' });
+  await expect(phone.locator('#sender-diag')).toContainText('신호: 신호 교환 완료');
+  const senderDiagText = await phone.locator('#sender-diag').textContent();
+  expect(senderDiagText).not.toMatch(/v=0|127\.0\.0\.1|[a-f0-9]{32}/);
   await phone.screenshot({ path: info.outputPath('iphone-sender-streaming.png') });
 
   await expect(page.locator('#remote-badge')).toHaveText('연결됨', { timeout: 20000 });
   await expect(page.locator('#setting-camera-source')).toHaveValue('remote');
+  // Verify bundled initial ICE candidates and generation tags on offer/answer.
+  const allPostedMsgs = signalPosts.flatMap(body => body?.messages || []);
+  const offerMsg = allPostedMsgs.find(m => m.type === 'offer');
+  const answerMsg = allPostedMsgs.find(m => m.type === 'answer');
+  expect(offerMsg?.gen).toBe(1);
+  expect(answerMsg?.gen).toBe(1);
+  expect(offerMsg?.payload?.sdp).toContain('a=candidate:');
+  expect(answerMsg?.payload?.sdp).toContain('a=candidate:');
   await page.locator('#settings-close').click();
 
   // iPad local getUserMedia must never have been invoked while remote iPhone source is selected.
@@ -255,6 +274,88 @@ test('remote source switching, mid-capture disconnect abort without silent fallb
   await expect(page.locator('#camera-source-badge')).toBeHidden();
 
   await phone.close();
+  expect(phoneErrors).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test('blocked ICE separates source metadata from received video, bounds timeouts without infinite reconnect, and surfaces signaling auth failures', async ({ page, context }) => {
+  test.setTimeout(90000);
+  const errors = errorsOn(page);
+  await syntheticCamera(page);
+  await pair(page);
+
+  const supportsWebRTC = await page.evaluate(() => typeof window.RTCPeerConnection === 'function');
+  if (!supportsWebRTC) return;
+
+  await openSettings(page);
+  await page.getByRole('tab', { name: '아이폰 카메라', exact: true }).click();
+  await page.locator('#remote-create').click();
+  await expect(page.locator('#remote-qr-card')).toBeVisible();
+  const senderUrl = await page.locator('#remote-url').inputValue();
+
+  // Simulate an isolated network where signaling works but ICE candidates cannot connect.
+  const stripIceRoute = async route => {
+    const req = route.request();
+    if (req.method() !== 'POST') return route.continue();
+    const body = req.postDataJSON();
+    if (body?.messages) {
+      body.messages = body.messages
+        .filter(m => m.type !== 'ice')
+        .map(m => {
+          if (m.type === 'offer' || m.type === 'answer') {
+            return { ...m, payload: { ...m.payload, sdp: m.payload.sdp.split(/\r?\n/).filter(line => !line.startsWith('a=candidate:')).join('\r\n') } };
+          }
+          if (m.type === 'status') {
+            return { ...m, payload: { ...m.payload, width: 1080, height: 1920, fps: 30 } };
+          }
+          return m;
+        });
+      if (!body.messages.length) return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ accepted: 0, seq: 0 }) });
+      return route.continue({ postData: JSON.stringify(body) });
+    }
+    return route.continue();
+  };
+  await page.route('**/api/camera/rooms/*/signals', stripIceRoute);
+
+  const phone = await context.newPage();
+  const phoneErrors = errorsOn(phone);
+  await phone.setViewportSize({ width: 390, height: 844 });
+  await syntheticPhoneRearCamera(phone);
+  await phone.route('**/api/camera/rooms/*/signals', stripIceRoute);
+  await phone.goto(senderUrl);
+  await phone.locator('#sender-start').click();
+
+  // Wait for signaling exchange while ICE stays unable to connect.
+  await expect(page.locator('#remote-detail')).toContainText('아이폰 카메라 1080×1920 · 30fps (영상 수신 대기 중)', { timeout: 10000 });
+  const detailWhileConnecting = await page.locator('#remote-detail').textContent();
+  expect(detailWhileConnecting).not.toContain('수신 해상도');
+  expect(detailWhileConnecting).not.toContain('실제 수신');
+  expect(detailWhileConnecting).toContain('신호: 신호 교환 완료');
+  expect(detailWhileConnecting).not.toMatch(/v=0|127\.0\.0\.1|[a-f0-9]{32}/);
+
+  await expect(phone.locator('#sender-diag')).toContainText('신호: 신호 교환 완료', { timeout: 10000 });
+
+  // Bounded initial connection timeout must exit connecting cleanly on both sides (no infinite spinner).
+  await expect(page.locator('#remote-badge')).toHaveText('연결 끊김', { timeout: 22000 });
+  await expect(page.locator('#remote-status')).toContainText('영상(ICE) 연결');
+  await expect(phone.locator('#sender-badge')).toHaveText(/연결 시간 초과|연결 실패/, { timeout: 22000 });
+  await expect(phone.locator('#sender-retry')).toBeVisible();
+
+  // Clicking reconnect on iPad while ICE remains blocked must time out back to disconnected, never stuck in reconnecting.
+  await page.locator('#remote-reconnect').click();
+  await expect(page.locator('#remote-badge')).toHaveText('재연결 중');
+  await expect(page.locator('#remote-badge')).toHaveText('연결 끊김', { timeout: 16000 });
+  await expect(page.locator('#remote-reconnect')).toBeEnabled();
+
+  await phone.close();
+  await page.unroute('**/api/camera/rooms/*/signals', stripIceRoute);
+
+  // Signaling 401 auth expiry must surface cleanly rather than silently swallowing errors.
+  await page.locator('#remote-create').click();
+  await expect(page.locator('#remote-badge')).toHaveText('QR 대기 중');
+  await page.route('**/api/camera/rooms/*/signals*', route => route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: 'auth expired' }) }));
+  await expect(page.locator('#remote-badge')).toHaveText('세션 만료', { timeout: 10000 });
+  await expect(page.locator('#remote-status')).toContainText('운영 PIN');
   expect(phoneErrors).toEqual([]);
   expect(errors).toEqual([]);
 });

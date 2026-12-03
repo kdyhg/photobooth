@@ -3,13 +3,17 @@ const ROOM_ID = /^[a-f0-9]{32}$/;
 const CAP_TOKEN = /^[a-f0-9]{64}$/;
 const FAST_POLL_MS = 650;
 const STEADY_POLL_MS = 3500;
-const CONNECT_HINT_MS = 10000;
+const GATHER_WAIT_MS = 650;
+const CONNECT_TIMEOUT_MS = 16000;
+const RECONNECT_TIMEOUT_MS = 10000;
+const MAX_SIGNAL_ERRORS = 4;
 
 const preview = $('#sender-preview');
 const placeholder = $('#sender-placeholder');
 const badge = $('#sender-badge');
 const metrics = $('#sender-metrics');
 const statusEl = $('#sender-status');
+const diagEl = $('#sender-diag');
 const errorEl = $('#sender-error');
 const hintEl = $('#sender-network-hint');
 const startBtn = $('#sender-start');
@@ -21,6 +25,7 @@ let roomId = '';
 let senderToken = '';
 let senderSessionToken = '';
 let iceServers = [];
+let hasStun = false;
 let hasTurn = false;
 let stream = null;
 let pc = null;
@@ -28,16 +33,140 @@ let wakeLock = null;
 let pollTimer = null;
 let pollController = null;
 let flushTimer = null;
-let connectHintTimer = null;
+let connectTimeoutTimer = null;
 let reconnectTimer = null;
 let after = 0;
 let active = false;
 let stoppedByRemote = false;
 let autoRestarted = false;
 let msgCounter = 0;
+let currentGen = 0;
 let pendingOut = [];
 let flushing = false;
 let pendingRemoteIce = [];
+let consecutiveSignalErrors = 0;
+let encodingApplied = false;
+
+let diag = {
+  signalingStage: 'idle',
+  iceState: 'new',
+  connectionState: 'new',
+  localTypes: new Set(),
+  remoteTypes: new Set()
+};
+
+function classifyCandidate(candidateStr) {
+  if (typeof candidateStr !== 'string' || !candidateStr) return null;
+  if (/\.local\b/i.test(candidateStr)) return 'mdns';
+  const match = /\btyp\s+(host|srflx|prflx|relay)\b/i.exec(candidateStr);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function recordSdpCandidates(sdp, targetSet) {
+  if (typeof sdp !== 'string') return;
+  for (const line of sdp.split(/\r?\n/)) {
+    if (line.startsWith('a=candidate:')) {
+      const kind = classifyCandidate(line);
+      if (kind) targetSet.add(kind);
+    }
+  }
+}
+
+function formatCandidateKinds(types) {
+  if (!types || !types.size) return '없음';
+  const labels = { host: '로컬', mdns: 'mDNS', srflx: 'STUN', prflx: 'P2P', relay: 'TURN' };
+  return [...types].map(t => labels[t] || t).join('+');
+}
+
+function resetDiagnostics(stage = 'idle') {
+  diag = {
+    signalingStage: stage,
+    iceState: 'new',
+    connectionState: 'new',
+    localTypes: new Set(),
+    remoteTypes: new Set()
+  };
+  renderDiagnostics();
+}
+
+function renderDiagnostics() {
+  if (!diagEl) return;
+  if (!active && diag.signalingStage === 'idle') {
+    diagEl.hidden = true;
+    diagEl.textContent = '';
+    return;
+  }
+  const sigLabels = {
+    idle: '대기',
+    joined: '세션 참여',
+    'offer-sent': '연결 제안 전송(아이패드 응답 대기)',
+    'answer-received': '신호 교환 완료',
+    error: '신호 오류'
+  };
+  const iceLabels = {
+    new: '준비',
+    checking: '연결 확인 중',
+    connected: '연결됨',
+    completed: '연결 완료',
+    disconnected: '일시 끊김',
+    failed: '연결 실패',
+    closed: '종료'
+  };
+  const connLabels = {
+    new: '준비',
+    connecting: '보안(DTLS) 연결 중',
+    connected: '전송 중',
+    disconnected: '일시 끊김',
+    failed: '연결 실패',
+    closed: '종료'
+  };
+  const parts = [
+    `신호: ${sigLabels[diag.signalingStage] || diag.signalingStage}`,
+    `ICE: ${iceLabels[diag.iceState] || diag.iceState}`
+  ];
+  if (diag.connectionState && diag.connectionState !== 'new') {
+    parts.push(`상태: ${connLabels[diag.connectionState] || diag.connectionState}`);
+  }
+  if (diag.localTypes.size || diag.remoteTypes.size) {
+    parts.push(`후보(내 기기 ${formatCandidateKinds(diag.localTypes)} / 아이패드 ${formatCandidateKinds(diag.remoteTypes)})`);
+  }
+  diagEl.textContent = parts.join(' · ');
+  diagEl.hidden = false;
+}
+
+function diagnoseConnectionFailure() {
+  if (diag.signalingStage === 'error') {
+    return {
+      error: '신호 서버와 통신하지 못했어요. 인터넷 연결을 확인한 뒤 다시 연결을 눌러 주세요.',
+      hint: ''
+    };
+  }
+  if (diag.signalingStage !== 'answer-received') {
+    return {
+      error: '아이패드로부터 연결 응답(Answer)을 받지 못했어요.',
+      hint: '아이패드 운영 설정 화면이 열려 있는지 확인하고, 필요하면 아이패드에서 새 연결 QR을 만들어 주세요.'
+    };
+  }
+  if (['connected', 'completed'].includes(diag.iceState) && diag.connectionState !== 'connected') {
+    return {
+      error: '네트워크 경로는 열렸지만 보안(DTLS) 연결이 완료되지 않았어요.',
+      hint: '다시 연결 시도를 눌러 주세요.'
+    };
+  }
+  if (hasTurn) {
+    return {
+      error: '아이패드와의 영상(ICE) 연결이 시간 내에 완료되지 않았어요.',
+      hint: '네트워크 방화벽이나 TURN 서버 설정을 확인한 뒤 다시 연결을 눌러 주세요.'
+    };
+  }
+  const onlyLocalOrMdns = ![...diag.localTypes, ...diag.remoteTypes].some(t => t === 'srflx' || t === 'relay');
+  return {
+    error: '신호는 교환되었지만 기기 간 직접 영상(ICE) 연결이 완료되지 않았어요.',
+    hint: onlyLocalOrMdns && !hasStun
+      ? 'STUN/TURN이 비어 있어 로컬 주소로만 시도했어요. 네트워크 환경에 따라 STUN 또는 TURN 설정이 필요해요.'
+      : '현재 TURN 중계가 미설정 상태예요. 핫스팟·학교 Wi-Fi에서 기기 간 직접 통신(AP 격리/NAT)이 차단된 경우 TURN 서버(WEBRTC_ICE_SERVERS) 설정이 필요해요.'
+  };
+}
 
 function parseFragment() {
   const params = new URLSearchParams(location.hash.replace(/^#/, ''));
@@ -66,6 +195,7 @@ function setState(state, label, statusText, { error = '', hint = '' } = {}) {
   retryBtn.hidden = !(['error', 'stopped'].includes(state) && !stoppedByRemote && !!roomId && !!senderToken);
   stopBtn.hidden = !streaming;
   placeholder.hidden = !!(stream && stream.active && preview.srcObject);
+  renderDiagnostics();
 }
 
 function updateMetrics() {
@@ -155,9 +285,10 @@ function nextClientId() {
   return `s-${Date.now().toString(36)}-${++msgCounter}`;
 }
 
-function queueSignal(type, payload) {
+function queueSignal(type, payload, gen = undefined) {
   if (!roomId || !senderSessionToken) return;
-  pendingOut.push({ type, payload, clientId: nextClientId() });
+  const entry = { type, payload, clientId: nextClientId(), ...(gen !== undefined ? { gen } : {}) };
+  pendingOut.push(entry);
   if (type === 'offer' || type === 'bye') {
     clearTimeout(flushTimer);
     flushTimer = null;
@@ -166,8 +297,27 @@ function queueSignal(type, payload) {
     flushTimer = setTimeout(() => {
       flushTimer = null;
       flushSignals();
-    }, 120);
+    }, 140);
   }
+}
+
+function handleAuthFailure() {
+  stoppedByRemote = true;
+  diag.signalingStage = 'error';
+  teardown({ notifyBye: false });
+  setState('expired', '인증 오류', '카메라 세션 인증에 실패했어요.', {
+    error: '아이패드 운영 설정에서 새 연결 QR을 만들어 다시 스캔해 주세요.'
+  });
+}
+
+function handleSignalingError(detail) {
+  diag.signalingStage = 'error';
+  closePeer();
+  stopPolling();
+  active = false;
+  setState('error', '신호 오류', '아이패드와 연결 신호를 주고받지 못했어요.', {
+    error: detail || '네트워크 상태를 확인한 뒤 다시 연결 시도를 눌러 주세요.'
+  });
 }
 
 async function flushSignals() {
@@ -190,10 +340,20 @@ async function flushSignals() {
         handleSessionGone(body);
         return;
       }
+      if (response.status === 401 || response.status === 403) {
+        handleAuthFailure();
+        return;
+      }
       if (!response.ok) throw new Error(`Signal HTTP ${response.status}`);
+      consecutiveSignalErrors = 0;
       pendingOut.splice(0, batch.length);
     }
   } catch {
+    consecutiveSignalErrors += 1;
+    if (active && consecutiveSignalErrors >= MAX_SIGNAL_ERRORS) {
+      handleSignalingError('신호 서버 전송이 반복 실패했어요. Wi-Fi·인터넷 연결을 확인한 뒤 다시 시도해 주세요.');
+      return;
+    }
     if (active && pendingOut.length) {
       clearTimeout(flushTimer);
       flushTimer = setTimeout(() => { flushTimer = null; flushSignals(); }, 800);
@@ -216,13 +376,15 @@ function handleSessionGone(body = {}) {
 }
 
 function closePeer() {
-  clearTimeout(connectHintTimer); connectHintTimer = null;
+  clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
   clearTimeout(reconnectTimer); reconnectTimer = null;
   pendingRemoteIce = [];
+  encodingApplied = false;
   if (pc) {
     pc.onicecandidate = null;
     pc.oniceconnectionstatechange = null;
     pc.onconnectionstatechange = null;
+    pc.onicegatheringstatechange = null;
     try { pc.close(); } catch { /* Already closed. */ }
     pc = null;
   }
@@ -272,27 +434,109 @@ function teardown({ notifyBye = false, keepalive = false } = {}) {
   }
 }
 
-function scheduleConnectHint() {
-  clearTimeout(connectHintTimer);
-  connectHintTimer = setTimeout(() => {
+function scheduleConnectTimeout(timeoutMs = CONNECT_TIMEOUT_MS) {
+  clearTimeout(connectTimeoutTimer);
+  connectTimeoutTimer = setTimeout(() => {
+    connectTimeoutTimer = null;
     if (!active || !pc) return;
-    if (!['connected', 'completed'].includes(pc.iceConnectionState)) {
-      hintEl.textContent = hasTurn
-        ? '아이패드와 연결하는 데 시간이 걸리고 있어요. Wi-Fi 연결 상태를 확인해 주세요.'
-        : '연결이 지연되고 있어요. 같은 학교 Wi-Fi라도 기기 간 직접 통신(AP 격리)이 차단되어 있으면 핫스팟 또는 TURN 서버 설정이 필요할 수 있어요.';
-      hintEl.hidden = false;
-    }
-  }, CONNECT_HINT_MS);
+    if (isPeerConnected()) return;
+    const diagnosis = diagnoseConnectionFailure();
+    closePeer();
+    stopPolling();
+    active = false;
+    setState('error', '연결 시간 초과', '아이패드와 시간 내에 연결되지 않았어요.', diagnosis);
+  }, timeoutMs);
 }
 
-async function createAndSendOffer({ iceRestart = false } = {}) {
+function isPeerConnected() {
+  if (!pc) return false;
+  const ice = pc.iceConnectionState;
+  const conn = pc.connectionState;
+  const iceReady = ice === 'connected' || ice === 'completed';
+  if (conn !== undefined) return conn === 'connected' || (iceReady && conn !== 'failed' && conn !== 'closed' && conn !== 'disconnected' && conn !== 'connecting');
+  return iceReady;
+}
+
+function waitInitialGathering(peer, maxMs = GATHER_WAIT_MS) {
+  if (!peer || peer.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      peer.removeEventListener('icegatheringstatechange', onGather);
+      resolve();
+    };
+    const onGather = () => {
+      if (peer.iceGatheringState === 'complete') finish();
+    };
+    const timer = setTimeout(finish, maxMs);
+    peer.addEventListener('icegatheringstatechange', onGather);
+  });
+}
+
+async function applyVideoEncodingHint() {
+  if (encodingApplied || !pc) return;
+  encodingApplied = true;
+  try {
+    const rtpSender = pc.getSenders?.().find(s => s.track?.kind === 'video');
+    if (!rtpSender) return;
+    const params = rtpSender.getParameters();
+    if (!params.encodings?.length) return;
+    params.encodings[0].maxFramerate = 30;
+    params.encodings[0].maxBitrate = 4500000;
+    await rtpSender.setParameters(params);
+  } catch { /* Optional encoding hint; Safari may restrict parameters. */ }
+}
+
+async function createAndSendOffer({ iceRestart = false, timeoutMs = CONNECT_TIMEOUT_MS } = {}) {
   if (!pc || !active) return;
-  const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
-  await pc.setLocalDescription(offer);
-  queueSignal('offer', { type: offer.type, sdp: offer.sdp });
+  const gen = ++currentGen;
+  const peer = pc;
+  let sdpSent = false;
+  const sentCandidates = new Set();
+
+  peer.onicecandidate = event => {
+    if (!active || pc !== peer || currentGen !== gen) return;
+    if (event.candidate) {
+      const candidateText = event.candidate.candidate || '';
+      if (!candidateText) return;
+      const kind = classifyCandidate(candidateText);
+      if (kind) { diag.localTypes.add(kind); renderDiagnostics(); }
+      if (!sdpSent) return; // Initial candidates are bundled inside localDescription.sdp.
+      if (sentCandidates.has(candidateText)) return;
+      sentCandidates.add(candidateText);
+      queueSignal('ice', {
+        candidate: candidateText,
+        sdpMid: event.candidate.sdpMid ?? null,
+        sdpMLineIndex: event.candidate.sdpMLineIndex ?? null,
+        usernameFragment: event.candidate.usernameFragment ?? null
+      }, gen);
+    } else if (sdpSent) {
+      queueSignal('ice', null, gen);
+    }
+  };
+
+  const offer = await peer.createOffer(iceRestart ? { iceRestart: true } : undefined);
+  await peer.setLocalDescription(offer);
+  // Wait briefly so initial host/STUN candidates are bundled inside the offer SDP itself.
+  await waitInitialGathering(peer, GATHER_WAIT_MS);
+  if (!active || pc !== peer || currentGen !== gen) return;
+  const localDesc = peer.localDescription || offer;
+  recordSdpCandidates(localDesc.sdp, diag.localTypes);
+  for (const line of (localDesc.sdp || '').split(/\r?\n/)) {
+    if (line.startsWith('a=candidate:')) sentCandidates.add(line.slice(2));
+  }
+  sdpSent = true;
+  diag.signalingStage = 'offer-sent';
+  renderDiagnostics();
+  queueSignal('offer', { type: localDesc.type, sdp: localDesc.sdp }, gen);
+  if (peer.iceGatheringState === 'complete') queueSignal('ice', null, gen);
+  scheduleConnectTimeout(timeoutMs);
 }
 
-async function setupPeerConnection() {
+async function setupPeerConnection({ timeoutMs = CONNECT_TIMEOUT_MS } = {}) {
   closePeer();
   if (typeof window.RTCPeerConnection !== 'function') {
     throw new Error('이 브라우저에서는 WebRTC 실시간 카메라 연결을 지원하지 않아요. 최신 iOS Safari를 사용해 주세요.');
@@ -300,61 +544,56 @@ async function setupPeerConnection() {
   const videoTrack = stream?.getVideoTracks?.()[0];
   if (!videoTrack || videoTrack.readyState !== 'live') throw new Error('활성 카메라 영상이 없어요.');
 
-  pc = new RTCPeerConnection({ iceServers });
-  const rtpSender = pc.addTrack(videoTrack, stream);
-  try {
-    const params = rtpSender.getParameters();
-    if (!params.encodings?.length) params.encodings = [{}];
-    params.encodings[0].maxFramerate = 30;
-    params.encodings[0].maxBitrate = 4500000;
-    await rtpSender.setParameters(params);
-  } catch { /* Optional encoding hint. */ }
+  diag.iceState = 'new';
+  diag.connectionState = 'new';
+  diag.localTypes = new Set();
+  diag.remoteTypes = new Set();
 
-  pc.onicecandidate = event => {
-    if (!active) return;
-    if (event.candidate) {
-      queueSignal('ice', {
-        candidate: event.candidate.candidate,
-        sdpMid: event.candidate.sdpMid ?? null,
-        sdpMLineIndex: event.candidate.sdpMLineIndex ?? null,
-        usernameFragment: event.candidate.usernameFragment ?? null
-      });
-    } else {
-      queueSignal('ice', null);
-    }
-  };
+  pc = new RTCPeerConnection({ iceServers });
+  pc.addTrack(videoTrack, stream);
 
   const handleStateChange = () => {
     if (!pc || !active) return;
     const ice = pc.iceConnectionState;
-    const conn = pc.connectionState;
-    if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
-      clearTimeout(connectHintTimer); connectHintTimer = null;
+    const conn = pc.connectionState || 'new';
+    diag.iceState = ice;
+    diag.connectionState = conn;
+    renderDiagnostics();
+
+    if (isPeerConnected()) {
+      clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
       clearTimeout(reconnectTimer); reconnectTimer = null;
       autoRestarted = false;
+      applyVideoEncodingHint();
       setState('streaming', '송출 중', '아이패드로 후면 카메라 영상을 실시간 전송하고 있어요.');
+      return;
+    }
+    if ((ice === 'connected' || ice === 'completed') && conn === 'connecting') {
+      setState('connecting', '보안 연결 중', '네트워크가 연결되어 보안(DTLS) 연결을 마무리하고 있어요.');
       return;
     }
     if (ice === 'disconnected' || conn === 'disconnected') {
       setState('reconnecting', '재연결 중', '네트워크가 잠시 흔들렸어요. 자동으로 다시 연결하고 있어요.');
+      scheduleConnectTimeout(RECONNECT_TIMEOUT_MS);
       if (!reconnectTimer) {
         reconnectTimer = setTimeout(() => {
           reconnectTimer = null;
           if (!active || !pc) return;
           if (pc.iceConnectionState === 'disconnected' && !autoRestarted) {
             autoRestarted = true;
-            createAndSendOffer({ iceRestart: true }).catch(() => {});
+            createAndSendOffer({ iceRestart: true, timeoutMs: RECONNECT_TIMEOUT_MS }).catch(() => {});
           }
         }, 2500);
       }
       return;
     }
     if (ice === 'failed' || conn === 'failed') {
-      clearTimeout(connectHintTimer); connectHintTimer = null;
-      const hint = hasTurn
-        ? 'Wi-Fi 연결이 끊겼거나 방화벽에 막혔어요. 네트워크를 확인한 뒤 다시 연결을 눌러 주세요.'
-        : '아이패드와 직접 연결하지 못했어요. 학교 Wi-Fi에서 기기 간 통신이 차단된 경우(AP 격리) 핫스팟 또는 TURN 서버가 필요해요.';
-      setState('error', '연결 실패', '아이패드와의 영상 연결이 끊겼어요.', { error: '다시 연결 시도를 눌러 주세요.', hint });
+      clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
+      const diagnosis = diagnoseConnectionFailure();
+      closePeer();
+      stopPolling();
+      active = false;
+      setState('error', '연결 실패', '아이패드와의 영상 연결에 실패했어요.', diagnosis);
     }
   };
 
@@ -369,8 +608,19 @@ async function setupPeerConnection() {
     height: settings.height || preview.videoHeight || 0,
     fps: settings.frameRate ? Math.round(settings.frameRate) : 30
   });
-  scheduleConnectHint();
-  await createAndSendOffer();
+  await createAndSendOffer({ timeoutMs });
+}
+
+async function applyRemoteIce(payload) {
+  if (!pc || !pc.remoteDescription) return;
+  if (payload === null) {
+    try { await pc.addIceCandidate(null); } catch { /* Safari may reject null end-of-candidates; safe to ignore. */ }
+    return;
+  }
+  if (!payload?.candidate) return;
+  const kind = classifyCandidate(payload.candidate);
+  if (kind) { diag.remoteTypes.add(kind); renderDiagnostics(); }
+  await pc.addIceCandidate(payload).catch(() => {});
 }
 
 async function handleIncomingMessage(msg) {
@@ -382,35 +632,49 @@ async function handleIncomingMessage(msg) {
   if (msg.type === 'restart') {
     setState('reconnecting', '재연결 중', '아이패드 요청으로 연결을 다시 맞추고 있어요.');
     if (!stream?.active || !stream.getVideoTracks().some(t => t.readyState === 'live')) {
+      active = false;
+      stopPolling();
+      closePeer();
       setState('error', '카메라 재시작 필요', '카메라가 중지되어 있어요.', { error: '아래 ‘다시 연결 시도’ 버튼을 눌러 카메라를 다시 시작해 주세요.' });
       return;
     }
     try {
-      if (pc && pc.signalingState === 'stable' && !['failed', 'closed'].includes(pc.iceConnectionState) && !['failed', 'closed'].includes(pc.connectionState)) {
-        await createAndSendOffer({ iceRestart: true });
-      } else {
-        await setupPeerConnection();
-      }
+      await setupPeerConnection({ timeoutMs: RECONNECT_TIMEOUT_MS });
     } catch (error) {
+      closePeer();
+      stopPolling();
+      active = false;
       setState('error', '연결 오류', '재연결에 실패했어요.', { error: error.message });
     }
     return;
   }
   if (!pc) return;
   if (msg.type === 'answer') {
+    if (msg.gen !== undefined && msg.gen !== currentGen) return;
     if (pc.signalingState === 'have-local-offer') {
+      recordSdpCandidates(msg.payload?.sdp, diag.remoteTypes);
       await pc.setRemoteDescription(msg.payload);
-      for (const candidate of pendingRemoteIce.splice(0)) {
-        await pc.addIceCandidate(candidate).catch(() => {});
+      diag.signalingStage = 'answer-received';
+      renderDiagnostics();
+      const matching = pendingRemoteIce.filter(item => item.gen === undefined || item.gen === currentGen);
+      pendingRemoteIce = [];
+      for (const item of matching) {
+        await applyRemoteIce(item.payload);
+      }
+      if (isPeerConnected()) {
+        clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
+        applyVideoEncodingHint();
+        setState('streaming', '송출 중', '아이패드로 후면 카메라 영상을 실시간 전송하고 있어요.');
       }
     }
     return;
   }
   if (msg.type === 'ice') {
+    if (msg.gen !== undefined && msg.gen !== currentGen) return;
     if (pc.remoteDescription) {
-      await pc.addIceCandidate(msg.payload).catch(() => {});
+      await applyRemoteIce(msg.payload);
     } else {
-      pendingRemoteIce.push(msg.payload);
+      pendingRemoteIce.push({ gen: msg.gen, payload: msg.payload });
     }
   }
 }
@@ -432,20 +696,42 @@ async function pollLoop() {
       handleSessionGone(body);
       return;
     }
+    if (response.status === 401 || response.status === 403) {
+      handleAuthFailure();
+      return;
+    }
     if (!response.ok) throw new Error(`Poll HTTP ${response.status}`);
+    consecutiveSignalErrors = 0;
     const data = await response.json();
-    after = Math.max(after, Number(data.nextAfter) || 0);
-    for (const msg of data.messages || []) {
-      await handleIncomingMessage(msg);
+    const messages = Array.isArray(data.messages) ? data.messages : [];
+    for (const msg of messages) {
+      try {
+        await handleIncomingMessage(msg);
+      } catch (msgError) {
+        if (msg.type === 'answer') {
+          after = Math.max(after, Number(msg.seq) || 0);
+          handleSignalingError('아이패드 연결 응답(SDP)을 처리하지 못했어요. 다시 연결 시도를 눌러 주세요.');
+          return;
+        }
+      }
+      after = Math.max(after, Number(msg.seq) || 0);
       if (!active) return;
+    }
+    if (!messages.length) {
+      after = Math.max(after, Number(data.nextAfter) || 0);
     }
   } catch (error) {
     if (error?.name === 'AbortError' || !active) return;
+    consecutiveSignalErrors += 1;
+    if (consecutiveSignalErrors >= MAX_SIGNAL_ERRORS) {
+      handleSignalingError('신호 서버 응답이 반복 실패했어요. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.');
+      return;
+    }
   } finally {
     pollController = null;
   }
   if (!active) return;
-  const connected = pc && ['connected', 'completed'].includes(pc.iceConnectionState);
+  const connected = isPeerConnected();
   pollTimer = setTimeout(pollLoop, connected ? STEADY_POLL_MS : FAST_POLL_MS);
 }
 
@@ -454,6 +740,8 @@ async function startStreaming() {
   stoppedByRemote = false;
   active = true;
   autoRestarted = false;
+  consecutiveSignalErrors = 0;
+  resetDiagnostics('idle');
   setState('starting', '카메라 준비 중', '후면 카메라 권한을 확인하고 있어요.');
   try {
     await acquireWakeLock();
@@ -490,12 +778,14 @@ async function startStreaming() {
       }
       senderSessionToken = data.senderSessionToken;
       iceServers = Array.isArray(data.iceServers) ? data.iceServers : [];
+      hasStun = !!data.hasStun;
       hasTurn = !!data.hasTurn;
     }
 
     if (!active) return;
+    diag.signalingStage = 'joined';
     setState('connecting', '아이패드 연결 중', '아이패드로 영상을 연결하고 있어요. 잠시만 기다려 주세요.');
-    await setupPeerConnection();
+    await setupPeerConnection({ timeoutMs: CONNECT_TIMEOUT_MS });
     pollLoop();
   } catch (error) {
     const expired = stoppedByRemote;

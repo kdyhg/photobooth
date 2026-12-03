@@ -29,9 +29,13 @@ function isPlainObject(value) {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+export const DEFAULT_STUN_SERVERS = Object.freeze([
+  Object.freeze({ urls: Object.freeze(['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302']) })
+]);
+
 export function parseIceServers(env = process.env) {
   const raw = typeof env?.WEBRTC_ICE_SERVERS === 'string' ? env.WEBRTC_ICE_SERVERS.trim() : '';
-  if (!raw) return [];
+  if (!raw) return DEFAULT_STUN_SERVERS.map(entry => ({ urls: [...entry.urls] }));
   let parsed;
   try { parsed = JSON.parse(raw); }
   catch { throw new Error('WEBRTC_ICE_SERVERS must be a valid JSON array.'); }
@@ -55,6 +59,13 @@ export function parseIceServers(env = process.env) {
   });
 }
 
+export function hasStunServer(iceServers = []) {
+  return iceServers.some(entry => {
+    const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
+    return urls.some(url => /^stuns?:/i.test(String(url)));
+  });
+}
+
 export function hasTurnServer(iceServers = []) {
   return iceServers.some(entry => {
     const urls = Array.isArray(entry.urls) ? entry.urls : [entry.urls];
@@ -68,15 +79,21 @@ function sanitizeMessage(role, raw) {
   }
   const clientId = raw.clientId === undefined ? undefined : String(raw.clientId);
   if (clientId !== undefined && !CLIENT_ID.test(clientId)) throw httpError(400, '신호 식별자가 올바르지 않아요.');
+  let gen;
+  if (raw.gen !== undefined) {
+    if (!Number.isInteger(raw.gen) || raw.gen < 0 || raw.gen > 10000) throw httpError(400, '신호 세대 번호가 올바르지 않아요.');
+    gen = raw.gen;
+  }
+  const metaFields = { ...(clientId ? { clientId } : {}), ...(gen !== undefined ? { gen } : {}) };
   const { type, payload } = raw;
   if (type === 'offer' || type === 'answer') {
     if (!isPlainObject(payload) || payload.type !== type || typeof payload.sdp !== 'string' || !payload.sdp.length || payload.sdp.length > MAX_SDP_LENGTH) {
       throw httpError(400, '연결 SDP 정보가 올바르지 않아요.');
     }
-    return { type, payload: { type, sdp: payload.sdp }, ...(clientId ? { clientId } : {}) };
+    return { type, payload: { type, sdp: payload.sdp }, ...metaFields };
   }
   if (type === 'ice') {
-    if (payload === null) return { type, payload: null, ...(clientId ? { clientId } : {}) };
+    if (payload === null) return { type, payload: null, ...metaFields };
     if (!isPlainObject(payload) || typeof payload.candidate !== 'string' || payload.candidate.length > MAX_CANDIDATE_LENGTH) {
       throw httpError(400, '네트워크 후보 정보가 올바르지 않아요.');
     }
@@ -93,11 +110,11 @@ function sanitizeMessage(role, raw) {
       if (typeof payload.usernameFragment !== 'string' || payload.usernameFragment.length > 64) throw httpError(400, '네트워크 후보 정보가 올바르지 않아요.');
       candidate.usernameFragment = payload.usernameFragment;
     }
-    return { type, payload: candidate, ...(clientId ? { clientId } : {}) };
+    return { type, payload: candidate, ...metaFields };
   }
   if (type === 'restart' || type === 'bye') {
     const reason = isPlainObject(payload) && typeof payload.reason === 'string' ? payload.reason.slice(0, 64) : '';
-    return { type, payload: reason ? { reason } : {}, ...(clientId ? { clientId } : {}) };
+    return { type, payload: reason ? { reason } : {}, ...metaFields };
   }
   if (type === 'status') {
     if (!isPlainObject(payload)) throw httpError(400, '상태 신호 형식이 올바르지 않아요.');
@@ -108,7 +125,7 @@ function sanitizeMessage(role, raw) {
     if (Number.isFinite(payload.height) && payload.height >= 0 && payload.height <= 8192) safe.height = Math.round(payload.height);
     if (Number.isFinite(payload.fps) && payload.fps >= 0 && payload.fps <= 240) safe.fps = Math.round(payload.fps);
     if (JSON.stringify(safe).length > 512) throw httpError(400, '상태 신호 크기가 너무 커요.');
-    return { type, payload: safe, ...(clientId ? { clientId } : {}) };
+    return { type, payload: safe, ...metaFields };
   }
   throw httpError(400, '지원하지 않는 신호 형식이에요.');
 }
@@ -171,6 +188,7 @@ export function createSignaling({
 
   return {
     iceServers,
+    hasStun: hasStunServer(iceServers),
     hasTurn: hasTurnServer(iceServers),
     async createRoom({ boothCookie, origin }) {
       requireStore();
@@ -193,7 +211,7 @@ export function createSignaling({
       // Keep the sender capability strictly in the URL fragment, never in query strings or server logs.
       const senderUrl = `${origin}/camera.html#room=${roomId}&token=${senderToken}`;
       const qr = await QRCode.toDataURL(senderUrl, { width: 320, margin: 4, errorCorrectionLevel: 'M', color: { dark: '#111111', light: '#ffffff' } });
-      return { roomId, hostToken, senderUrl, qr, createdAt, joinExpiresAt, expiresAt, iceServers, hasTurn: hasTurnServer(iceServers) };
+      return { roomId, hostToken, senderUrl, qr, createdAt, joinExpiresAt, expiresAt, iceServers, hasStun: hasStunServer(iceServers), hasTurn: hasTurnServer(iceServers) };
     },
 
     async joinRoom({ roomId, senderToken }) {
@@ -212,7 +230,7 @@ export function createSignaling({
         }
         throw error;
       }
-      return { roomId, senderSessionToken, expiresAt: meta.expiresAt, iceServers, hasTurn: hasTurnServer(iceServers) };
+      return { roomId, senderSessionToken, expiresAt: meta.expiresAt, iceServers, hasStun: hasStunServer(iceServers), hasTurn: hasTurnServer(iceServers) };
     },
 
     async postSignals({ roomId, role, token, boothCookie, isBoothAuthenticated, messages }) {
@@ -224,7 +242,7 @@ export function createSignaling({
       }
       const clean = messages.map(entry => sanitizeMessage(role, entry));
       const boxKey = `${roomId}-box-${role}`;
-      for (let attempt = 0; attempt < 5; attempt++) {
+      for (let attempt = 0; attempt < 6; attempt++) {
         const existing = await storage.readSignalDoc(boxKey);
         const box = existing?.data ? {
           seq: Number(existing.data.seq) || 0,
@@ -256,7 +274,10 @@ export function createSignaling({
           else await storage.createSignalDoc(boxKey, box);
           return { accepted: toAppend.length, seq: box.seq };
         } catch (error) {
-          if ((error?.code === 'CONFLICT' || error?.code === 'EEXIST') && attempt < 4) continue;
+          if ((error?.code === 'CONFLICT' || error?.code === 'EEXIST') && attempt < 5) {
+            await new Promise(resolve => setTimeout(resolve, 35 * (attempt + 1)));
+            continue;
+          }
           throw error;
         }
       }

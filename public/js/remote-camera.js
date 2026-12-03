@@ -1,8 +1,29 @@
 const FAST_POLL_MS = 650;
 const STEADY_POLL_MS = 3500;
+const GATHER_WAIT_MS = 650;
+const CONNECT_TIMEOUT_MS = 16000;
+const RECONNECT_TIMEOUT_MS = 10000;
 const STANDBY_GRACE_MS = 4500;
 const CAPTURE_STALL_MS = 2600;
 const MUTE_GRACE_MS = 2200;
+const MAX_SIGNAL_ERRORS = 4;
+
+function classifyCandidate(candidateStr) {
+  if (typeof candidateStr !== 'string' || !candidateStr) return null;
+  if (/\.local\b/i.test(candidateStr)) return 'mdns';
+  const match = /\btyp\s+(host|srflx|prflx|relay)\b/i.exec(candidateStr);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function recordSdpCandidates(sdp, targetSet) {
+  if (typeof sdp !== 'string') return;
+  for (const line of sdp.split(/\r?\n/)) {
+    if (line.startsWith('a=candidate:')) {
+      const kind = classifyCandidate(line);
+      if (kind) targetSet.add(kind);
+    }
+  }
+}
 
 export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt = () => {} } = {}) {
   let state = {
@@ -12,12 +33,26 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     qr: '',
     joinExpiresAt: 0,
     expiresAt: 0,
+    hasStun: false,
     hasTurn: false,
     senderJoined: false,
-    width: 0,
-    height: 0,
-    fps: 0,
-    error: ''
+    signalingStage: 'idle',
+    iceState: 'new',
+    connectionState: 'new',
+    mediaState: 'none',
+    localCandidateTypes: [],
+    remoteCandidateTypes: [],
+    // Source-reported metadata from sender signaling (never labeled as received video).
+    sourceWidth: 0,
+    sourceHeight: 0,
+    sourceFps: 0,
+    // Actual received video dimensions/telemetry from WebRTC inbound-rtp or decoded <video>.
+    receivedWidth: 0,
+    receivedHeight: 0,
+    receivedFps: 0,
+    framesReceived: 0,
+    error: '',
+    hint: ''
   };
 
   let hostToken = '';
@@ -28,12 +63,14 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
   let pollTimer = null;
   let pollController = null;
   let flushTimer = null;
+  let connectTimer = null;
   let graceTimer = null;
   let statsTimer = null;
   let healthVideo = null;
   let videoFrameHandle = 0;
   let after = 0;
   let msgCounter = 0;
+  let currentGen = 0;
   let pendingOut = [];
   let flushing = false;
   let pendingRemoteIce = [];
@@ -43,7 +80,17 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
   let lastStatsFrames = -1;
   let lastStatsBytes = -1;
   let mutedSince = 0;
+  let consecutiveSignalErrors = 0;
+  let localTypes = new Set();
+  let remoteTypes = new Set();
   let reconnectWaiters = [];
+
+  function snapshotCandidateTypes() {
+    return {
+      localCandidateTypes: [...localTypes],
+      remoteCandidateTypes: [...remoteTypes]
+    };
+  }
 
   function emit(patch) {
     state = { ...state, ...patch };
@@ -60,15 +107,49 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     return `h-${Date.now().toString(36)}-${++msgCounter}`;
   }
 
-  function queueSignal(type, payload) {
+  function queueSignal(type, payload, gen = undefined) {
     if (!state.roomId || !hostToken) return;
-    pendingOut.push({ type, payload, clientId: nextClientId() });
+    pendingOut.push({ type, payload, clientId: nextClientId(), ...(gen !== undefined ? { gen } : {}) });
     if (type === 'answer' || type === 'restart' || type === 'bye') {
       clearTimeout(flushTimer); flushTimer = null;
       flushSignals();
     } else if (!flushTimer) {
-      flushTimer = setTimeout(() => { flushTimer = null; flushSignals(); }, 120);
+      flushTimer = setTimeout(() => { flushTimer = null; flushSignals(); }, 140);
     }
+  }
+
+  function diagnoseFailure() {
+    if (state.signalingStage === 'error') {
+      return {
+        error: '신호 서버와 통신하지 못했어요. 인터넷 연결이나 운영 PIN 로그인 상태를 확인해 주세요.',
+        hint: ''
+      };
+    }
+    if (state.signalingStage === 'sender-joined' || state.signalingStage === 'room-created') {
+      return {
+        error: '아이폰은 접속했지만 연결 제안(Offer)을 받지 못했어요.',
+        hint: '아이폰에서 ‘다시 연결 시도’를 누르거나 새 QR로 다시 연결해 주세요.'
+      };
+    }
+    if (['connected', 'completed'].includes(state.iceState) && state.connectionState !== 'connected') {
+      return {
+        error: '네트워크 경로는 연결되었지만 보안(DTLS) 또는 첫 영상 프레임을 받지 못했어요.',
+        hint: '‘다시 연결’을 누르거나 아이폰 화면이 켜져 있는지 확인해 주세요.'
+      };
+    }
+    if (state.hasTurn) {
+      return {
+        error: '신호는 교환되었지만 아이폰과의 영상(ICE/TURN) 연결에 실패했어요.',
+        hint: '네트워크 방화벽 또는 서버의 TURN 설정을 확인한 뒤 다시 연결해 주세요.'
+      };
+    }
+    const hasReflexiveOrRelay = [...localTypes, ...remoteTypes].some(t => t === 'srflx' || t === 'relay');
+    return {
+      error: '신호는 교환되었지만 기기 간 직접 영상(ICE) 연결이 시간 내에 완료되지 않았어요.',
+      hint: !hasReflexiveOrRelay && !state.hasStun
+        ? 'STUN/TURN이 비어 있어 로컬 후보로만 시도했어요. 핫스팟/Wi-Fi 환경에 따라 STUN 또는 TURN 설정이 필요해요.'
+        : '현재 TURN 중계가 미설정 상태예요. 핫스팟이나 학교 Wi-Fi에서 기기 간 직접 통신(AP 격리/NAT)이 차단된 경우 TURN 서버(WEBRTC_ICE_SERVERS)가 필요해요.'
+    };
   }
 
   async function flushSignals() {
@@ -91,10 +172,21 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
           handleRoomExpired(body);
           return;
         }
+        if (response.status === 401 || response.status === 403) {
+          failStream('부스 연결 인증이 만료되었어요. ‘기기 연결’ 탭에서 운영 PIN을 다시 확인한 뒤 새 QR을 만들어 주세요.', { status: 'expired' });
+          return;
+        }
         if (!response.ok) throw new Error(`Signal HTTP ${response.status}`);
+        consecutiveSignalErrors = 0;
         pendingOut.splice(0, batch.length);
       }
     } catch {
+      consecutiveSignalErrors += 1;
+      if (consecutiveSignalErrors >= MAX_SIGNAL_ERRORS) {
+        emit({ signalingStage: 'error' });
+        failStream('신호 서버 전송이 반복 실패했어요. 인터넷 연결을 확인한 뒤 다시 연결해 주세요.');
+        return;
+      }
       if (state.roomId && hostToken && pendingOut.length) {
         clearTimeout(flushTimer);
         flushTimer = setTimeout(() => { flushTimer = null; flushSignals(); }, 800);
@@ -119,15 +211,20 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
       if (!healthVideo || healthVideo.srcObject !== remoteStream) return;
       lastFrameAt = performance.now();
       hasSeenFrame = true;
-      if (healthVideo.videoWidth && (healthVideo.videoWidth !== state.width || healthVideo.videoHeight !== state.height)) {
-        emit({ width: healthVideo.videoWidth, height: healthVideo.videoHeight });
+      const patch = {};
+      if (state.mediaState !== 'frames-flowing') patch.mediaState = 'frames-flowing';
+      if (healthVideo.videoWidth && (healthVideo.videoWidth !== state.receivedWidth || healthVideo.videoHeight !== state.receivedHeight)) {
+        patch.receivedWidth = healthVideo.videoWidth;
+        patch.receivedHeight = healthVideo.videoHeight;
       }
+      if (Object.keys(patch).length) emit(patch);
       videoFrameHandle = healthVideo.requestVideoFrameCallback(tick);
     };
     videoFrameHandle = healthVideo.requestVideoFrameCallback(tick);
   }
 
   function stopHealthTimers() {
+    clearTimeout(connectTimer); connectTimer = null;
     clearTimeout(graceTimer); graceTimer = null;
     clearInterval(statsTimer); statsTimer = null;
     stopVideoFrameWatch();
@@ -161,6 +258,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
       pc.onicecandidate = null;
       pc.oniceconnectionstatechange = null;
       pc.onconnectionstatechange = null;
+      pc.onicegatheringstatechange = null;
       try { pc.close(); } catch { /* Ignore. */ }
       pc = null;
     }
@@ -171,15 +269,48 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     mutedSince = 0;
   }
 
-  function failStream(message, { status = 'disconnected' } = {}) {
+  function failStream(message, { status = 'disconnected', hint = '' } = {}) {
     const wasActive = ['connected', 'connecting', 'reconnecting'].includes(state.status);
     disposePeer({ clearStream: true });
     if (status === 'expired') {
       stopPolling();
       hostToken = '';
-      emit({ status: 'expired', roomId: '', senderUrl: '', qr: '', senderJoined: false, width: 0, height: 0, fps: 0, error: message });
+      localTypes = new Set();
+      remoteTypes = new Set();
+      emit({
+        status: 'expired',
+        roomId: '',
+        senderUrl: '',
+        qr: '',
+        senderJoined: false,
+        signalingStage: 'idle',
+        iceState: 'closed',
+        connectionState: 'closed',
+        mediaState: 'none',
+        localCandidateTypes: [],
+        remoteCandidateTypes: [],
+        sourceWidth: 0,
+        sourceHeight: 0,
+        sourceFps: 0,
+        receivedWidth: 0,
+        receivedHeight: 0,
+        receivedFps: 0,
+        framesReceived: 0,
+        error: message,
+        hint
+      });
     } else {
-      emit({ status, width: 0, height: 0, fps: 0, error: message });
+      emit({
+        status,
+        mediaState: 'none',
+        receivedWidth: 0,
+        receivedHeight: 0,
+        receivedFps: 0,
+        framesReceived: 0,
+        error: message,
+        hint,
+        ...snapshotCandidateTypes()
+      });
     }
     if (wasActive || captureActive) onStreamInterrupt(new Error(message));
   }
@@ -192,23 +323,45 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     );
   }
 
+  function scheduleConnectTimeout(timeoutMs = CONNECT_TIMEOUT_MS) {
+    clearTimeout(connectTimer);
+    connectTimer = setTimeout(() => {
+      connectTimer = null;
+      if (!['connecting', 'reconnecting'].includes(state.status)) return;
+      const diagnosis = diagnoseFailure();
+      failStream(diagnosis.error, { status: 'disconnected', hint: diagnosis.hint });
+    }, timeoutMs);
+  }
+
+  function isPeerReadyForMedia() {
+    if (!pc || !remoteStream?.active || !remoteTrack || remoteTrack.readyState !== 'live') return false;
+    const ice = pc.iceConnectionState;
+    const conn = pc.connectionState;
+    const iceReady = ice === 'connected' || ice === 'completed';
+    const dtlsReady = conn === 'connected' || (conn === undefined && iceReady);
+    return dtlsReady || (iceReady && !remoteTrack.muted);
+  }
+
   function startStatsMonitor() {
     clearInterval(statsTimer);
     statsTimer = setInterval(async () => {
-      if (!pc || !['connected', 'reconnecting'].includes(state.status)) return;
+      if (!pc || !['connecting', 'connected', 'reconnecting'].includes(state.status)) return;
       const now = performance.now();
-      if (!remoteTrack || remoteTrack.readyState !== 'live' || !remoteStream?.active) {
-        failStream('아이폰 카메라 영상이 종료되었어요. 아이폰 화면을 확인한 뒤 다시 연결해 주세요.');
-        return;
-      }
-      if (remoteTrack.muted) {
-        if (!mutedSince) mutedSince = now;
-        if (now - mutedSince >= (captureActive ? MUTE_GRACE_MS : STANDBY_GRACE_MS)) {
-          failStream('아이폰 카메라 입력이 일시 정지되었어요. 아이폰 화면을 켜 두고 다시 연결해 주세요.');
+
+      if (state.status === 'connected') {
+        if (!remoteTrack || remoteTrack.readyState !== 'live' || !remoteStream?.active) {
+          failStream('아이폰 카메라 영상이 종료되었어요. 아이폰 화면을 확인한 뒤 다시 연결해 주세요.');
           return;
         }
-      } else {
-        mutedSince = 0;
+        if (remoteTrack.muted) {
+          if (!mutedSince) mutedSince = now;
+          if (now - mutedSince >= (captureActive ? MUTE_GRACE_MS : STANDBY_GRACE_MS)) {
+            failStream('아이폰 카메라 입력이 일시 정지되었어요. 아이폰 화면을 켜 두고 다시 연결해 주세요.');
+            return;
+          }
+        } else {
+          mutedSince = 0;
+        }
       }
 
       try {
@@ -218,10 +371,10 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
           if (report.type === 'inbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) inbound = report;
         });
         if (inbound) {
-          const decoded = Number(inbound.framesDecoded ?? inbound.framesReceived ?? 0);
-          const received = Number(inbound.framesReceived ?? 0);
+          const decoded = Number(inbound.framesDecoded ?? 0);
+          const received = Number(inbound.framesReceived ?? decoded);
           const bytes = Number(inbound.bytesReceived ?? 0);
-          const frameCount = healthVideo ? decoded : Math.max(decoded, received);
+          const frameCount = healthVideo ? Math.max(decoded, received) : Math.max(decoded, received);
           const progressed = (frameCount > lastStatsFrames && frameCount > 0) || (!healthVideo && bytes > lastStatsBytes && bytes > 0);
           if (progressed) {
             lastStatsFrames = Math.max(lastStatsFrames, frameCount);
@@ -229,21 +382,33 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
             lastFrameAt = now;
             hasSeenFrame = true;
           }
-          if (inbound.frameWidth && inbound.frameHeight && (inbound.frameWidth !== state.width || inbound.frameHeight !== state.height)) {
-            emit({ width: inbound.frameWidth, height: inbound.frameHeight, fps: Math.round(inbound.framesPerSecond || state.fps || 0) });
+          const patch = {};
+          if (received > 0 || bytes > 0) {
+            if (state.mediaState !== 'frames-flowing') patch.mediaState = 'frames-flowing';
+            if (received !== state.framesReceived) patch.framesReceived = received;
+            if (inbound.frameWidth && inbound.frameHeight && (inbound.frameWidth !== state.receivedWidth || inbound.frameHeight !== state.receivedHeight)) {
+              patch.receivedWidth = inbound.frameWidth;
+              patch.receivedHeight = inbound.frameHeight;
+            }
+            const fps = Math.round(Number(inbound.framesPerSecond) || 0);
+            if (fps && fps !== state.receivedFps) patch.receivedFps = fps;
+          }
+          if (Object.keys(patch).length) emit(patch);
+          if (['connecting', 'reconnecting'].includes(state.status) && isPeerReadyForMedia()) {
+            markConnected();
           }
         }
       } catch { /* Stats unavailable while closing. */ }
 
-      if (captureActive && hasSeenFrame && now - lastFrameAt > CAPTURE_STALL_MS) {
+      if (captureActive && state.status === 'connected' && hasSeenFrame && now - lastFrameAt > CAPTURE_STALL_MS) {
         failStream('아이폰 카메라 화면이 멈춰 촬영을 중단했어요. 아이폰 연결을 확인한 뒤 다시 시도해 주세요.');
       }
-    }, captureActive ? 500 : 1200);
+    }, captureActive ? 500 : 1000);
   }
 
   function enterReconnecting(reason) {
     if (state.status !== 'connected') return;
-    emit({ status: 'reconnecting', error: reason });
+    emit({ status: 'reconnecting', error: reason, hint: '' });
     clearTimeout(graceTimer);
     graceTimer = setTimeout(() => {
       graceTimer = null;
@@ -254,12 +419,40 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
   }
 
   function markConnected() {
+    clearTimeout(connectTimer); connectTimer = null;
     clearTimeout(graceTimer); graceTimer = null;
     if (!remoteStream?.active || !remoteTrack || remoteTrack.readyState !== 'live') return;
     if (!lastFrameAt) lastFrameAt = performance.now();
-    emit({ status: 'connected', error: '' });
+    emit({
+      status: 'connected',
+      iceState: pc?.iceConnectionState || 'connected',
+      connectionState: pc?.connectionState || 'connected',
+      mediaState: hasSeenFrame ? 'frames-flowing' : 'track-received',
+      error: '',
+      hint: '',
+      ...snapshotCandidateTypes()
+    });
     if (healthVideo && healthVideo.srcObject === remoteStream) scheduleVideoFrameWatch();
     startStatsMonitor();
+  }
+
+  function waitInitialGathering(peer, maxMs = GATHER_WAIT_MS) {
+    if (!peer || peer.iceGatheringState === 'complete') return Promise.resolve();
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        peer.removeEventListener('icegatheringstatechange', onGather);
+        resolve();
+      };
+      const onGather = () => {
+        if (peer.iceGatheringState === 'complete') finish();
+      };
+      const timer = setTimeout(finish, maxMs);
+      peer.addEventListener('icegatheringstatechange', onGather);
+    });
   }
 
   function createPeerConnection() {
@@ -267,25 +460,16 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     if (typeof window.RTCPeerConnection !== 'function') {
       throw new Error('이 브라우저에서는 WebRTC 원격 카메라를 지원하지 않아요.');
     }
+    localTypes = new Set();
+    remoteTypes = new Set();
     pc = new RTCPeerConnection({ iceServers });
-    pc.onicecandidate = event => {
-      if (!state.roomId || !hostToken) return;
-      if (event.candidate) {
-        queueSignal('ice', {
-          candidate: event.candidate.candidate,
-          sdpMid: event.candidate.sdpMid ?? null,
-          sdpMLineIndex: event.candidate.sdpMLineIndex ?? null,
-          usernameFragment: event.candidate.usernameFragment ?? null
-        });
-      } else {
-        queueSignal('ice', null);
-      }
-    };
+
     pc.ontrack = event => {
       if (event.track.kind !== 'video') return;
       remoteTrack = event.track;
       remoteStream = event.streams?.[0] || new MediaStream([event.track]);
       lastFrameAt = performance.now();
+      emit({ mediaState: remoteTrack.muted ? 'muted' : 'track-received' });
       remoteTrack.onended = () => {
         if (remoteTrack === event.track) {
           failStream('아이폰 카메라 송출이 종료되었어요.');
@@ -294,6 +478,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
       remoteTrack.onmute = () => {
         if (remoteTrack === event.track && state.status === 'connected') {
           mutedSince = performance.now();
+          emit({ mediaState: 'muted' });
           enterReconnecting('아이폰 카메라 영상이 잠시 멈췄어요. 복구를 기다리고 있어요.');
         }
       };
@@ -301,19 +486,20 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
         if (remoteTrack === event.track) {
           mutedSince = 0;
           lastFrameAt = performance.now();
-          if (['connecting', 'reconnecting'].includes(state.status)) markConnected();
+          emit({ mediaState: hasSeenFrame ? 'frames-flowing' : 'track-received' });
+          if (['connecting', 'reconnecting'].includes(state.status) && isPeerReadyForMedia()) markConnected();
         }
       };
-      if (['connected', 'completed'].includes(pc.iceConnectionState) || pc.connectionState === 'connected') {
-        markConnected();
-      }
+      if (isPeerReadyForMedia()) markConnected();
     };
+
     const handleState = () => {
       if (!pc) return;
       const ice = pc.iceConnectionState;
-      const conn = pc.connectionState;
-      if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
-        if (remoteStream && remoteTrack?.readyState === 'live') markConnected();
+      const conn = pc.connectionState || 'new';
+      emit({ iceState: ice, connectionState: conn, ...snapshotCandidateTypes() });
+      if (isPeerReadyForMedia()) {
+        markConnected();
         return;
       }
       if (ice === 'disconnected' || conn === 'disconnected') {
@@ -321,15 +507,28 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
         return;
       }
       if (ice === 'failed' || conn === 'failed' || ice === 'closed' || conn === 'closed') {
-        const hint = state.hasTurn
-          ? '아이폰 카메라 연결이 끊겼어요. 다시 연결을 눌러 주세요.'
-          : '아이폰 카메라 연결이 끊겼어요. 학교 Wi-Fi 기기 격리가 있으면 핫스팟 또는 TURN 서버가 필요해요.';
-        failStream(hint);
+        const diagnosis = diagnoseFailure();
+        failStream(diagnosis.error, { status: 'disconnected', hint: diagnosis.hint });
       }
     };
     pc.oniceconnectionstatechange = handleState;
     pc.onconnectionstatechange = handleState;
     return pc;
+  }
+
+  async function applyRemoteIce(payload) {
+    if (!pc || !pc.remoteDescription) return;
+    if (payload === null) {
+      try { await pc.addIceCandidate(null); } catch { /* Safari may reject null end-of-candidates; safe to ignore. */ }
+      return;
+    }
+    if (!payload?.candidate) return;
+    const kind = classifyCandidate(payload.candidate);
+    if (kind) {
+      remoteTypes.add(kind);
+      emit(snapshotCandidateTypes());
+    }
+    await pc.addIceCandidate(payload).catch(() => {});
   }
 
   async function handleIncomingMessage(msg) {
@@ -345,34 +544,102 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
         return;
       }
       if (p.width || p.height || p.fps) {
-        emit({ width: p.width || state.width, height: p.height || state.height, fps: p.fps || state.fps });
+        // Store sender-reported metadata separately; never claim as received video until RTP arrives.
+        emit({
+          sourceWidth: p.width || state.sourceWidth,
+          sourceHeight: p.height || state.sourceHeight,
+          sourceFps: p.fps || state.sourceFps
+        });
       }
       return;
     }
     if (msg.type === 'offer') {
+      if (msg.gen !== undefined && msg.gen < currentGen) return;
+      const gen = msg.gen !== undefined ? msg.gen : currentGen + 1;
+      currentGen = gen;
       const needNewPeer = !pc || ['failed', 'closed'].includes(pc.iceConnectionState) || ['failed', 'closed'].includes(pc.connectionState);
       if (needNewPeer) createPeerConnection();
-      emit({ status: state.status === 'connected' ? 'reconnecting' : 'connecting', senderJoined: true, error: '' });
+      let sdpSent = false;
+      const sentCandidates = new Set();
+
+      function attachIceHandler(targetPeer) {
+        targetPeer.onicecandidate = event => {
+          if (!state.roomId || !hostToken || pc !== targetPeer || currentGen !== gen) return;
+          if (event.candidate) {
+            const candidateText = event.candidate.candidate || '';
+            if (!candidateText) return;
+            const kind = classifyCandidate(candidateText);
+            if (kind) { localTypes.add(kind); emit(snapshotCandidateTypes()); }
+            if (!sdpSent) return;
+            if (sentCandidates.has(candidateText)) return;
+            sentCandidates.add(candidateText);
+            queueSignal('ice', {
+              candidate: candidateText,
+              sdpMid: event.candidate.sdpMid ?? null,
+              sdpMLineIndex: event.candidate.sdpMLineIndex ?? null,
+              usernameFragment: event.candidate.usernameFragment ?? null
+            }, gen);
+          } else if (sdpSent) {
+            queueSignal('ice', null, gen);
+          }
+        };
+      }
+
+      attachIceHandler(pc);
+      recordSdpCandidates(msg.payload?.sdp, remoteTypes);
+      emit({
+        status: state.status === 'connected' ? 'reconnecting' : 'connecting',
+        senderJoined: true,
+        signalingStage: 'offer-received',
+        error: '',
+        hint: '',
+        ...snapshotCandidateTypes()
+      });
+
       try {
         await pc.setRemoteDescription(msg.payload);
       } catch {
         // Fresh sender PeerConnection (e.g., after stop/retry) has new DTLS parameters; recreate receiver cleanly.
-        createPeerConnection();
-        await pc.setRemoteDescription(msg.payload);
+        const fresh = createPeerConnection();
+        attachIceHandler(fresh);
+        recordSdpCandidates(msg.payload?.sdp, remoteTypes);
+        await fresh.setRemoteDescription(msg.payload);
       }
-      for (const candidate of pendingRemoteIce.splice(0)) {
-        await pc.addIceCandidate(candidate).catch(() => {});
+      const activePeer = pc;
+      const matching = pendingRemoteIce.filter(item => item.gen === undefined || item.gen === gen);
+      pendingRemoteIce = [];
+      for (const item of matching) {
+        await applyRemoteIce(item.payload);
       }
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      queueSignal('answer', { type: answer.type, sdp: answer.sdp });
+      const answer = await activePeer.createAnswer();
+      await activePeer.setLocalDescription(answer);
+      // Wait briefly so initial host/STUN candidates are bundled inside the answer SDP itself.
+      await waitInitialGathering(activePeer, GATHER_WAIT_MS);
+      if (!state.roomId || !hostToken || pc !== activePeer || currentGen !== gen) return;
+      const localDesc = activePeer.localDescription || answer;
+      recordSdpCandidates(localDesc.sdp, localTypes);
+      for (const line of (localDesc.sdp || '').split(/\r?\n/)) {
+        if (line.startsWith('a=candidate:')) sentCandidates.add(line.slice(2));
+      }
+      sdpSent = true;
+      emit({
+        signalingStage: 'answer-sent',
+        iceState: activePeer.iceConnectionState,
+        connectionState: activePeer.connectionState || 'new',
+        ...snapshotCandidateTypes()
+      });
+      queueSignal('answer', { type: localDesc.type, sdp: localDesc.sdp }, gen);
+      if (activePeer.iceGatheringState === 'complete') queueSignal('ice', null, gen);
+      startStatsMonitor();
+      scheduleConnectTimeout(state.status === 'reconnecting' ? RECONNECT_TIMEOUT_MS : CONNECT_TIMEOUT_MS);
       return;
     }
     if (msg.type === 'ice') {
+      if (msg.gen !== undefined && currentGen > 0 && msg.gen !== currentGen) return;
       if (pc?.remoteDescription) {
-        await pc.addIceCandidate(msg.payload).catch(() => {});
+        await applyRemoteIce(msg.payload);
       } else {
-        pendingRemoteIce.push(msg.payload);
+        pendingRemoteIce.push({ gen: msg.gen, payload: msg.payload });
       }
     }
   }
@@ -394,18 +661,43 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
         handleRoomExpired(body);
         return;
       }
-      if (!response.ok) throw new Error(`Poll HTTP ${response.status}`);
-      const data = await response.json();
-      after = Math.max(after, Number(data.nextAfter) || 0);
-      if (data.senderJoined && !state.senderJoined && state.status === 'waiting') {
-        emit({ senderJoined: true, status: 'connecting', error: '' });
+      if (response.status === 401 || response.status === 403) {
+        failStream('부스 연결 인증이 만료되었어요. ‘기기 연결’ 탭에서 운영 PIN을 다시 확인한 뒤 새 QR을 만들어 주세요.', { status: 'expired' });
+        return;
       }
-      for (const msg of data.messages || []) {
-        await handleIncomingMessage(msg);
+      if (!response.ok) throw new Error(`Poll HTTP ${response.status}`);
+      consecutiveSignalErrors = 0;
+      const data = await response.json();
+      if (data.senderJoined && !state.senderJoined && state.status === 'waiting') {
+        emit({ senderJoined: true, status: 'connecting', signalingStage: 'sender-joined', error: '', hint: '' });
+        scheduleConnectTimeout(CONNECT_TIMEOUT_MS);
+      }
+      const messages = Array.isArray(data.messages) ? data.messages : [];
+      for (const msg of messages) {
+        try {
+          await handleIncomingMessage(msg);
+        } catch {
+          if (msg.type === 'offer') {
+            after = Math.max(after, Number(msg.seq) || 0);
+            emit({ signalingStage: 'error' });
+            failStream('아이폰 연결 제안(SDP)을 처리하지 못했어요. ‘다시 연결’ 또는 새 QR 만들기를 눌러 주세요.');
+            return;
+          }
+        }
+        after = Math.max(after, Number(msg.seq) || 0);
         if (!state.roomId || !hostToken) return;
+      }
+      if (!messages.length) {
+        after = Math.max(after, Number(data.nextAfter) || 0);
       }
     } catch (error) {
       if (error?.name === 'AbortError' || !state.roomId || !hostToken) return;
+      consecutiveSignalErrors += 1;
+      if (consecutiveSignalErrors >= MAX_SIGNAL_ERRORS && ['connecting', 'reconnecting'].includes(state.status)) {
+        emit({ signalingStage: 'error' });
+        failStream('신호 서버 응답이 반복 실패했어요. 인터넷 연결을 확인한 뒤 다시 연결해 주세요.');
+        return;
+      }
     } finally {
       pollController = null;
     }
@@ -425,6 +717,10 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     hostToken = data.hostToken;
     iceServers = Array.isArray(data.iceServers) ? data.iceServers : [];
     after = 0;
+    currentGen = 0;
+    consecutiveSignalErrors = 0;
+    localTypes = new Set();
+    remoteTypes = new Set();
     emit({
       status: 'waiting',
       roomId: data.roomId,
@@ -432,30 +728,46 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
       qr: data.qr,
       joinExpiresAt: data.joinExpiresAt,
       expiresAt: data.expiresAt,
+      hasStun: !!data.hasStun,
       hasTurn: !!data.hasTurn,
       senderJoined: false,
-      width: 0,
-      height: 0,
-      fps: 0,
-      error: ''
+      signalingStage: 'room-created',
+      iceState: 'new',
+      connectionState: 'new',
+      mediaState: 'none',
+      localCandidateTypes: [],
+      remoteCandidateTypes: [],
+      sourceWidth: 0,
+      sourceHeight: 0,
+      sourceFps: 0,
+      receivedWidth: 0,
+      receivedHeight: 0,
+      receivedFps: 0,
+      framesReceived: 0,
+      error: '',
+      hint: ''
     });
     pollLoop();
     return { ...state };
   }
 
-  async function reconnect({ timeoutMs = 8000 } = {}) {
+  async function reconnect({ timeoutMs = RECONNECT_TIMEOUT_MS } = {}) {
     if (!state.roomId || !hostToken) throw new Error('활성화된 아이폰 연결 세션이 없어요. 운영 설정에서 새 QR을 만들어 주세요.');
     if (state.status === 'connected' && isStreamHealthy({ strict: false })) return remoteStream;
     if (!state.senderJoined) throw new Error('아직 아이폰이 연결되지 않았어요. 아이폰에서 연결 QR을 스캔하고 후면 카메라를 시작해 주세요.');
-    emit({ status: 'reconnecting', error: '' });
+    emit({ status: 'reconnecting', error: '', hint: '' });
     queueSignal('restart', { reason: 'host-reconnect' });
-    // Trigger immediate faster polling while negotiating restart.
+    scheduleConnectTimeout(timeoutMs);
     clearTimeout(pollTimer); pollTimer = null;
     if (!pollController) pollLoop();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         reconnectWaiters = reconnectWaiters.filter(item => item !== waiter);
-        reject(new Error('아이폰 카메라에 다시 연결하지 못했어요. 아이폰 화면을 확인하거나 새 QR로 연결해 주세요.'));
+        if (state.status === 'reconnecting') {
+          const diagnosis = diagnoseFailure();
+          failStream(diagnosis.error, { status: 'disconnected', hint: diagnosis.hint });
+        }
+        reject(new Error(state.error || '아이폰 카메라에 다시 연결하지 못했어요. 아이폰 화면을 확인하거나 새 QR로 연결해 주세요.'));
       }, timeoutMs);
       const waiter = {
         resolve: () => { clearTimeout(timer); resolve(remoteStream); },
@@ -471,6 +783,10 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     hostToken = '';
     iceServers = [];
     after = 0;
+    currentGen = 0;
+    consecutiveSignalErrors = 0;
+    localTypes = new Set();
+    remoteTypes = new Set();
     stopPolling();
     disposePeer({ clearStream: true });
     emit({
@@ -480,12 +796,24 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
       qr: '',
       joinExpiresAt: 0,
       expiresAt: 0,
+      hasStun: false,
       hasTurn: false,
       senderJoined: false,
-      width: 0,
-      height: 0,
-      fps: 0,
-      error: ''
+      signalingStage: 'idle',
+      iceState: 'new',
+      connectionState: 'new',
+      mediaState: 'none',
+      localCandidateTypes: [],
+      remoteCandidateTypes: [],
+      sourceWidth: 0,
+      sourceHeight: 0,
+      sourceFps: 0,
+      receivedWidth: 0,
+      receivedHeight: 0,
+      receivedFps: 0,
+      framesReceived: 0,
+      error: '',
+      hint: ''
     });
     if (notifyServer && prevRoom && prevToken) {
       await fetch(`/api/camera/rooms/${prevRoom}/close`, {
@@ -528,7 +856,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     if (captureActive && remoteStream) {
       lastFrameAt = performance.now();
       startStatsMonitor();
-    } else if (pc && ['connected', 'reconnecting'].includes(state.status)) {
+    } else if (pc && ['connecting', 'connected', 'reconnecting'].includes(state.status)) {
       startStatsMonitor();
     }
   }

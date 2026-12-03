@@ -49,6 +49,12 @@ function updateRemoteExpiryText(rs = remoteCamera.getState()) {
   $('#remote-expiry').textContent = `QR 유효 시간: ${min}:${sec} 남음`;
 }
 
+function formatCandidateKinds(types = []) {
+  if (!types.length) return '없음';
+  const labels = { host: '로컬', mdns: 'mDNS', srflx: 'STUN', prflx: 'P2P', relay: 'TURN' };
+  return types.map(t => labels[t] || t).join('+');
+}
+
 function renderRemoteUI(rs = remoteCamera.getState()) {
   const labels = {
     idle: '연결 안 됨',
@@ -59,10 +65,29 @@ function renderRemoteUI(rs = remoteCamera.getState()) {
     disconnected: '연결 끊김',
     expired: '세션 만료'
   };
+  const sigLabels = {
+    idle: '대기',
+    'room-created': 'QR 생성',
+    'sender-joined': '아이폰 접속(제안 대기)',
+    'offer-received': '제안 수신(응답 준비)',
+    'answer-sent': '신호 교환 완료',
+    error: '신호 오류'
+  };
+  const iceLabels = {
+    new: '준비',
+    checking: '연결 확인 중',
+    connected: '연결됨',
+    completed: '연결 완료',
+    disconnected: '일시 끊김',
+    failed: '연결 실패',
+    closed: '종료'
+  };
   const descriptions = {
     idle: session.paired ? '연결 QR을 만들고 아이폰으로 스캔해 후면 카메라를 연결하세요.' : '먼저 ‘기기 연결’ 탭에서 운영 PIN으로 부스를 연결해 주세요.',
     waiting: '아이폰 카메라로 오른쪽 QR을 스캔한 뒤 ‘후면 카메라 시작’을 눌러 주세요.',
-    connecting: '아이폰과 실시간 영상 연결을 맞추고 있어요.',
+    connecting: rs.signalingStage === 'answer-sent'
+      ? (['connected', 'completed'].includes(rs.iceState) ? '네트워크 연결됨 · 보안(DTLS) 및 첫 영상 프레임을 기다리고 있어요.' : '신호 교환 완료 · 아이폰과 영상 경로(ICE)를 연결하고 있어요.')
+      : '아이폰 접속을 확인하고 연결 신호를 주고받고 있어요.',
     connected: '아이폰 후면 카메라가 연결되었어요. 필터·합성·타임랩스는 아이패드에서 처리돼요.',
     reconnecting: rs.error || '아이폰 연결을 다시 맞추고 있어요.',
     disconnected: rs.error || '아이폰 카메라 연결이 끊겼어요. 다시 연결하거나 새 QR을 만들어 주세요.',
@@ -72,16 +97,33 @@ function renderRemoteUI(rs = remoteCamera.getState()) {
   $('#remote-badge').textContent = labels[rs.status] || '연결 안 됨';
   $('#remote-status').textContent = descriptions[rs.status] || descriptions.idle;
   const details = [];
-  if (rs.width && rs.height) details.push(`수신 해상도 ${rs.width}×${rs.height}${rs.fps ? ` · ${rs.fps}fps` : ''}`);
-  if (getCameraSource() === 'remote' && rs.status !== 'connected') details.push('현재 아이폰 카메라가 선택되어 있어요. 연결 전까지 아이패드 카메라로 자동 전환되지 않아요.');
-  if (rs.roomId && !rs.hasTurn && ['waiting', 'connecting', 'reconnecting', 'disconnected'].includes(rs.status)) {
-    details.push('TURN 미설정(동일 네트워크 직접 연결 우선). 학교 Wi-Fi 기기 격리 시 핫스팟 또는 TURN이 필요해요.');
+  const hasRealInbound = rs.receivedWidth > 0 && rs.receivedHeight > 0 && (rs.framesReceived > 0 || rs.mediaState === 'frames-flowing');
+  if (hasRealInbound) {
+    details.push(`실제 수신 ${rs.receivedWidth}×${rs.receivedHeight}${rs.receivedFps ? ` · ${rs.receivedFps}fps` : ''}`);
+  } else if (rs.sourceWidth && rs.sourceHeight && rs.status !== 'idle' && rs.status !== 'expired') {
+    details.push(`아이폰 카메라 ${rs.sourceWidth}×${rs.sourceHeight}${rs.sourceFps ? ` · ${rs.sourceFps}fps` : ''} (영상 수신 대기 중)`);
+  }
+  if (['connecting', 'reconnecting', 'disconnected'].includes(rs.status) && rs.roomId) {
+    const diagParts = [`신호: ${sigLabels[rs.signalingStage] || rs.signalingStage}`, `ICE: ${iceLabels[rs.iceState] || rs.iceState}`];
+    if (rs.localCandidateTypes?.length || rs.remoteCandidateTypes?.length) {
+      diagParts.push(`후보(아이패드 ${formatCandidateKinds(rs.localCandidateTypes)} / 아이폰 ${formatCandidateKinds(rs.remoteCandidateTypes)})`);
+    }
+    details.push(diagParts.join(' · '));
+  }
+  if (rs.hint) {
+    details.push(rs.hint);
+  } else if (rs.roomId && !rs.hasTurn && rs.status === 'waiting') {
+    details.push(rs.hasStun ? '기본 STUN 사용 · TURN 미설정(격리 네트워크 시 TURN 필요)' : '직접 연결 우선 · TURN 미설정');
+  }
+  if (getCameraSource() === 'remote' && rs.status !== 'connected') {
+    details.push('현재 아이폰 카메라가 선택되어 있어요. 연결 전까지 아이패드 카메라로 자동 전환되지 않아요.');
   }
   $('#remote-detail').textContent = details.join(' · ');
   $('#remote-detail').hidden = !details.length;
   $('#remote-create').disabled = !session.paired;
   $('#remote-create').textContent = rs.roomId ? '새 QR 만들기' : '연결 QR 만들기';
-  $('#remote-reconnect').hidden = !(rs.roomId && rs.senderJoined && ['disconnected', 'reconnecting', 'connecting'].includes(rs.status));
+  $('#remote-reconnect').hidden = !(rs.roomId && rs.senderJoined && ['disconnected', 'connecting', 'reconnecting'].includes(rs.status));
+  $('#remote-reconnect').disabled = rs.status === 'reconnecting';
   $('#remote-disconnect').hidden = !rs.roomId && rs.status === 'idle';
   const showQr = !!(rs.roomId && rs.qr && ['waiting', 'connecting', 'connected', 'reconnecting', 'disconnected'].includes(rs.status));
   $('#remote-qr-card').hidden = !showQr;
