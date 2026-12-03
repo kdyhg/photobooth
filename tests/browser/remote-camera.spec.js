@@ -1,0 +1,260 @@
+import { expect } from '@playwright/test';
+import { test, syntheticCamera, pair, openSettings, design, chooseCamera, noOverflow, errorsOn, canRecord } from './helpers.js';
+
+async function syntheticPhoneRearCamera(page) {
+  await page.addInitScript(() => {
+    window.__senderCameraCalls = 0;
+    window.__senderConstraints = null;
+    window.__senderStoppedTracks = 0;
+    const mediaDevices = navigator.mediaDevices || {};
+    Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: mediaDevices });
+    Object.defineProperty(mediaDevices, 'getUserMedia', {
+      configurable: true,
+      value: async constraints => {
+        window.__senderCameraCalls++;
+        window.__senderConstraints = constraints;
+        const canvas = document.createElement('canvas');
+        canvas.width = 1280;
+        canvas.height = 720;
+        const ctx = canvas.getContext('2d');
+        let frame = 0;
+        function paint() {
+          // Distinct vivid emerald frame with moving bar to prove real WebRTC video frames reach the iPad.
+          ctx.fillStyle = '#189e68';
+          ctx.fillRect(0, 0, 1280, 720);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(140 + (frame % 48) * 18, 490, 90, 120);
+          ctx.fillStyle = '#0d2b1f';
+          ctx.font = '64px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(`IPHONE REAR ${frame++}`, 640, 340);
+        }
+        paint();
+        const timer = setInterval(paint, 100);
+        const stream = canvas.captureStream(15);
+        const track = stream.getVideoTracks()[0];
+        const origStop = track.stop.bind(track);
+        track.stop = () => {
+          clearInterval(timer);
+          window.__senderStoppedTracks++;
+          origStop();
+        };
+        return stream;
+      }
+    });
+    // Expose active peer connection for stalled-frame simulation in tests only.
+    const NativePC = window.RTCPeerConnection;
+    if (NativePC) {
+      window.RTCPeerConnection = class extends NativePC {
+        constructor(...args) { super(...args); window.__senderPC = this; }
+      };
+    }
+  });
+}
+
+test('remote iPhone WebRTC stream feeds iPad filters, capture, timelapse, QR pickup and survives next-team reset', async ({ page, context, browserName }, info) => {
+  test.setTimeout(120000);
+  const errors = errorsOn(page);
+  await syntheticCamera(page);
+  await pair(page);
+
+  await openSettings(page);
+  await page.getByRole('tab', { name: '아이폰 카메라', exact: true }).click();
+  await expect(page.locator('#settings-remote')).toBeVisible();
+  await expect(page.locator('#setting-camera-source')).toHaveValue('local');
+
+  const supportsWebRTC = await page.evaluate(() => typeof window.RTCPeerConnection === 'function');
+  if (!supportsWebRTC) {
+    // Windows Playwright WebKit lacks RTCPeerConnection; verify honest unsupported UI and sender page shell.
+    expect(browserName).toBe('webkit');
+    await page.locator('#remote-create').click();
+    await expect(page.locator('#remote-error')).toContainText('WebRTC');
+    await page.locator('#settings-close').click();
+
+    const phone = await context.newPage();
+    const phoneErrors = errorsOn(phone);
+    await phone.setViewportSize({ width: 390, height: 844 });
+    await phone.goto('/camera.html');
+    await expect(phone.locator('#sender-badge')).toHaveText('QR 필요');
+    await expect(phone.locator('#sender-error')).toContainText('아이패드 운영 설정');
+    await phone.close();
+    expect(phoneErrors).toEqual([]);
+    expect(errors).toEqual([]);
+    return;
+  }
+
+  await page.locator('#remote-create').click();
+  await expect(page.locator('#remote-qr-card')).toBeVisible();
+  await expect(page.locator('#remote-badge')).toHaveText('QR 대기 중');
+  const senderUrl = await page.locator('#remote-url').inputValue();
+  expect(senderUrl).toMatch(/\/camera\.html#room=[a-f0-9]{32}&token=[a-f0-9]{64}$/);
+  expect(new URL(senderUrl).search).toBe('');
+  expect(senderUrl).not.toContain('automated-test-pin');
+  await page.screenshot({ path: info.outputPath('remote-camera-settings.png') });
+  // Compact iPad landscape check: settings actions stay reachable without horizontal overflow.
+  await page.setViewportSize({ width: 932, height: 600 });
+  await expect(page.locator('#remote-qr')).toBeVisible();
+  await expect(page.locator('#remote-disconnect')).toBeVisible();
+  await page.setViewportSize({ width: 1180, height: 820 });
+
+  const phone = await context.newPage();
+  const phoneErrors = errorsOn(phone);
+  await phone.setViewportSize({ width: 390, height: 844 });
+  await syntheticPhoneRearCamera(phone);
+  await phone.goto(senderUrl);
+  // Secret fragment must be scrubbed from the address bar immediately.
+  expect(await phone.evaluate(() => location.hash)).toBe('');
+  expect(await phone.evaluate(() => window.__senderCameraCalls)).toBe(0);
+  await expect(phone.locator('#sender-start')).toBeVisible();
+
+  await phone.locator('#sender-start').click();
+  await expect(phone.locator('#sender-badge')).toHaveText('송출 중', { timeout: 20000 });
+  const constraints = await phone.evaluate(() => window.__senderConstraints);
+  expect(constraints.audio).toBe(false);
+  expect(constraints.video.facingMode).toEqual({ ideal: 'environment' });
+  await phone.screenshot({ path: info.outputPath('iphone-sender-streaming.png') });
+
+  await expect(page.locator('#remote-badge')).toHaveText('연결됨', { timeout: 20000 });
+  await expect(page.locator('#setting-camera-source')).toHaveValue('remote');
+  await page.locator('#settings-close').click();
+
+  // iPad local getUserMedia must never have been invoked while remote iPhone source is selected.
+  await design(page, 'strip');
+  await page.locator('#message').fill('아이폰 원격 촬영');
+  await chooseCamera(page);
+  expect(await page.evaluate(() => window.__cameraCalls)).toBe(0);
+  await expect(page.locator('#camera-source-badge')).toBeVisible();
+  await expect(page.locator('#camera-source-badge')).toHaveText('아이폰 카메라');
+  await noOverflow(page);
+
+  // Switch live WebGL filter on the remote stream and confirm real pixels arrive.
+  await page.locator('#filter-options [data-filter="peach"]').click();
+  await expect(page.locator('#camera-filtered')).toHaveAttribute('data-filter', 'peach');
+
+  const photoResp = page.waitForResponse(r => r.url().endsWith('/api/photos') && r.request().method() === 'POST');
+  await page.locator('#capture-start').click();
+  await expect(page.locator('#result-screen')).toBeVisible({ timeout: 55000 });
+  const photoData = await (await photoResp).json();
+
+  // Confirm all 4 frames in the composed 600x1800 PNG carry the iPhone synthetic camera's vivid green signature.
+  const resultCheck = await page.locator('#result-image').evaluate(async img => {
+    await img.decode();
+    const c = document.createElement('canvas');
+    c.width = img.naturalWidth; c.height = img.naturalHeight;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    const { geometry } = await import('/js/compositor.js');
+    const g = geometry('strip');
+    const samples = g.slots.map(s => Array.from(ctx.getImageData(Math.round(s.x + g.photoWidth * 0.15), Math.round(s.y + g.photoHeight * 0.15), 1, 1).data).slice(0, 3));
+    return { size: [c.width, c.height], samples };
+  });
+  expect(resultCheck.size).toEqual([600, 1800]);
+  for (const [r, g, b] of resultCheck.samples) {
+    expect(g).toBeGreaterThan(r + 40);
+    expect(g).toBeGreaterThan(b + 15);
+  }
+  if (await canRecord(page)) {
+    expect(await page.evaluate(() => window.__recordingAudioTracks)).toEqual([0]);
+    const meta = await (await page.request.get(`/api/photos/${photoData.url.split('/').at(-1)}`)).json();
+    expect(meta.videoStatus).toBe('ready');
+  }
+
+  // Next-team reset must preserve the remote WebRTC connection without requiring a new QR.
+  await page.locator('#next-team').click();
+  await expect(page.locator('#welcome-screen')).toBeVisible();
+  await expect(phone.locator('#sender-badge')).toHaveText('송출 중');
+  expect(await page.evaluate(() => window.__cameraCalls)).toBe(0);
+
+  // Team 2 immediately gets live remote camera preview without re-pairing.
+  await design(page, 'grid');
+  await chooseCamera(page);
+  await expect(page.locator('#camera-source-badge')).toBeVisible();
+  expect(await page.evaluate(() => window.__cameraCalls)).toBe(0);
+
+  await phone.close();
+  expect(phoneErrors).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test('remote source switching, mid-capture disconnect abort without silent fallback, reconnect and explicit disconnect work cleanly', async ({ page, context }) => {
+  test.setTimeout(120000);
+  const errors = errorsOn(page);
+  await syntheticCamera(page);
+  await pair(page);
+
+  const supportsWebRTC = await page.evaluate(() => typeof window.RTCPeerConnection === 'function');
+  if (!supportsWebRTC) return;
+
+  await openSettings(page);
+  await page.getByRole('tab', { name: '아이폰 카메라', exact: true }).click();
+  await page.locator('#remote-create').click();
+  await expect(page.locator('#remote-qr-card')).toBeVisible();
+  const senderUrl = await page.locator('#remote-url').inputValue();
+
+  const phone = await context.newPage();
+  const phoneErrors = errorsOn(phone);
+  await phone.setViewportSize({ width: 390, height: 844 });
+  await syntheticPhoneRearCamera(phone);
+  await phone.goto(senderUrl);
+  await phone.locator('#sender-start').click();
+  await expect(page.locator('#remote-badge')).toHaveText('연결됨', { timeout: 20000 });
+
+  // Explicit source switching to iPad local camera and back to remote iPhone.
+  await page.locator('#setting-camera-source').selectOption('local');
+  await page.locator('#settings-close').click();
+  await design(page, 'strip');
+  await chooseCamera(page);
+  expect(await page.evaluate(() => window.__cameraCalls)).toBe(1);
+  await expect(page.locator('#camera-source-badge')).toBeHidden();
+
+  await openSettings(page);
+  await page.getByRole('tab', { name: '아이폰 카메라', exact: true }).click();
+  await page.locator('#setting-camera-source').selectOption('remote');
+  await page.locator('#settings-close').click();
+  await expect(page.locator('#capture-start')).toBeVisible();
+  await expect(page.locator('#camera-source-badge')).toBeVisible();
+
+  // Mid-capture disconnect: stopping iPhone must immediately abort capture without silently falling back to iPad camera.
+  await page.locator('#capture-start').click();
+  await expect(page.locator('#countdown')).toHaveText('5', { timeout: 10000 });
+  await phone.locator('#sender-stop').click();
+  await expect(phone.locator('#sender-badge')).toHaveText('송출 중지됨');
+  await expect(page.locator('#camera-error')).toBeVisible({ timeout: 15000 });
+  await expect(page.locator('body')).toHaveAttribute('data-capture-state', 'error');
+  await expect(page.locator('#capture-abort')).toBeHidden();
+  expect(await page.evaluate(() => window.__cameraCalls)).toBe(1);
+
+  // Reconnect from iPhone in the same session and verify iPad recovers cleanly.
+  await phone.locator('#sender-retry').click();
+  await expect(phone.locator('#sender-badge')).toHaveText('송출 중', { timeout: 20000 });
+  await expect(page.locator('#capture-start')).toBeVisible({ timeout: 20000 });
+  await expect(page.locator('#camera-source-badge')).toBeVisible();
+
+  // Frozen/stalled frames mid-capture (peer stays open but stops sending video frames) must abort instead of taking duplicate stills.
+  await page.locator('#capture-start').click();
+  await expect(page.locator('#countdown')).toHaveText('5', { timeout: 10000 });
+  await phone.evaluate(async () => {
+    const sender = window.__senderPC?.getSenders?.().find(s => s.track?.kind === 'video');
+    if (sender) await sender.replaceTrack(null);
+  });
+  await expect(page.locator('#camera-error')).toContainText(/멈췄|멈춰/, { timeout: 12000 });
+  await expect(page.locator('body')).toHaveAttribute('data-capture-state', 'error');
+  expect(await page.evaluate(() => window.__cameraCalls)).toBe(1);
+
+  // Explicit operator disconnect closes room, notifies iPhone, stops sender tracks and restores iPad default camera.
+  await openSettings(page);
+  await page.getByRole('tab', { name: '아이폰 카메라', exact: true }).click();
+  await page.locator('#remote-disconnect').click();
+  await expect(page.locator('#remote-badge')).toHaveText('연결 안 됨');
+  await expect(page.locator('#setting-camera-source')).toHaveValue('local');
+  await expect(phone.locator('#sender-badge')).toHaveText('연결 종료됨', { timeout: 15000 });
+  expect(await phone.evaluate(() => window.__senderStoppedTracks)).toBeGreaterThanOrEqual(2);
+
+  await page.locator('#settings-close').click();
+  await expect(page.locator('#capture-start')).toBeVisible();
+  await expect(page.locator('#camera-source-badge')).toBeHidden();
+
+  await phone.close();
+  expect(phoneErrors).toEqual([]);
+  expect(errors).toEqual([]);
+});

@@ -1,0 +1,547 @@
+const $ = selector => document.querySelector(selector);
+const ROOM_ID = /^[a-f0-9]{32}$/;
+const CAP_TOKEN = /^[a-f0-9]{64}$/;
+const FAST_POLL_MS = 650;
+const STEADY_POLL_MS = 3500;
+const CONNECT_HINT_MS = 10000;
+
+const preview = $('#sender-preview');
+const placeholder = $('#sender-placeholder');
+const badge = $('#sender-badge');
+const metrics = $('#sender-metrics');
+const statusEl = $('#sender-status');
+const errorEl = $('#sender-error');
+const hintEl = $('#sender-network-hint');
+const startBtn = $('#sender-start');
+const retryBtn = $('#sender-retry');
+const stopBtn = $('#sender-stop');
+const wakeLockEl = $('#sender-wakelock');
+
+let roomId = '';
+let senderToken = '';
+let senderSessionToken = '';
+let iceServers = [];
+let hasTurn = false;
+let stream = null;
+let pc = null;
+let wakeLock = null;
+let pollTimer = null;
+let pollController = null;
+let flushTimer = null;
+let connectHintTimer = null;
+let reconnectTimer = null;
+let after = 0;
+let active = false;
+let stoppedByRemote = false;
+let autoRestarted = false;
+let msgCounter = 0;
+let pendingOut = [];
+let flushing = false;
+let pendingRemoteIce = [];
+
+function parseFragment() {
+  const params = new URLSearchParams(location.hash.replace(/^#/, ''));
+  const room = (params.get('room') || '').trim();
+  const token = (params.get('token') || '').trim();
+  // Remove the pairing secret from the URL bar and history immediately.
+  if (location.hash) {
+    try { history.replaceState(null, '', '/camera.html'); } catch { /* Ignore restricted history contexts. */ }
+  }
+  if (!ROOM_ID.test(room) || !CAP_TOKEN.test(token)) return false;
+  roomId = room;
+  senderToken = token;
+  return true;
+}
+
+function setState(state, label, statusText, { error = '', hint = '' } = {}) {
+  badge.dataset.state = state;
+  badge.textContent = label;
+  if (statusText !== undefined) statusEl.textContent = statusText;
+  errorEl.textContent = error;
+  errorEl.hidden = !error;
+  hintEl.textContent = hint;
+  hintEl.hidden = !hint;
+  const streaming = ['starting', 'connecting', 'streaming', 'reconnecting'].includes(state);
+  startBtn.hidden = streaming || state === 'invalid' || state === 'expired' || state === 'error' || state === 'stopped';
+  retryBtn.hidden = !(['error', 'stopped'].includes(state) && !stoppedByRemote && !!roomId && !!senderToken);
+  stopBtn.hidden = !streaming;
+  placeholder.hidden = !!(stream && stream.active && preview.srcObject);
+}
+
+function updateMetrics() {
+  const track = stream?.getVideoTracks?.()[0];
+  if (!track || track.readyState !== 'live') {
+    metrics.hidden = true;
+    metrics.textContent = '';
+    return;
+  }
+  const settings = track.getSettings?.() || {};
+  const width = settings.width || preview.videoWidth;
+  const height = settings.height || preview.videoHeight;
+  const fps = settings.frameRate ? Math.round(settings.frameRate) : null;
+  const parts = [];
+  if (width && height) parts.push(`${width}×${height}`);
+  if (fps) parts.push(`${fps}fps`);
+  parts.push('무음');
+  metrics.textContent = parts.join(' · ');
+  metrics.hidden = false;
+}
+
+function cameraErrorMessage(error) {
+  const map = {
+    NotAllowedError: '카메라 권한이 거부되었어요. Safari 설정에서 이 사이트의 카메라 접근을 허용한 뒤 다시 시도해 주세요.',
+    NotFoundError: '후면 카메라를 찾지 못했어요. 기기 카메라 상태를 확인해 주세요.',
+    NotReadableError: '다른 앱이 카메라를 사용 중이에요. 다른 앱을 닫고 다시 시도해 주세요.',
+    OverconstrainedError: '요청한 카메라 해상도를 지원하지 않아 기본 설정으로 다시 시도해 주세요.'
+  };
+  return map[error?.name] || error?.message || '카메라를 시작하지 못했어요.';
+}
+
+async function acquireWakeLock() {
+  if (!('wakeLock' in navigator)) {
+    wakeLockEl.textContent = '화면 켜짐 유지: 이 브라우저에서는 자동 유지가 지원되지 않아 자동 잠금을 꺼 두는 것을 권장해요.';
+    return;
+  }
+  if (wakeLock || document.hidden) return;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    wakeLock = lock;
+    wakeLockEl.textContent = '화면 켜짐 유지: 활성화됨 (화면이 자동으로 꺼지지 않아요).';
+    lock.addEventListener('release', () => {
+      if (wakeLock === lock) {
+        wakeLock = null;
+        if (!active) wakeLockEl.textContent = '화면 켜짐 유지: 중지됨.';
+      }
+    });
+  } catch {
+    wakeLockEl.textContent = '화면 켜짐 유지: 요청하지 못했어요. 아이폰 설정에서 자동 잠금을 해제해 두면 안정적이에요.';
+  }
+}
+
+function releaseWakeLock() {
+  const current = wakeLock;
+  wakeLock = null;
+  current?.release().catch(() => {});
+  if ('wakeLock' in navigator) wakeLockEl.textContent = '화면 켜짐 유지: 중지됨.';
+}
+
+async function acquireRearCamera() {
+  if (!window.isSecureContext) throw new Error('카메라를 사용하려면 HTTPS 주소로 접속해야 해요.');
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error('이 브라우저에서는 카메라 API를 사용할 수 없어요. iOS Safari에서 열어 주세요.');
+  const attempts = [
+    { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30, max: 30 } }, audio: false },
+    { video: { facingMode: 'environment' }, audio: false },
+    { video: true, audio: false }
+  ];
+  let lastError;
+  for (const constraints of attempts) {
+    try {
+      const acquired = await navigator.mediaDevices.getUserMedia(constraints);
+      // Enforce video-only strictly: never transmit microphone audio.
+      acquired.getAudioTracks().forEach(track => track.stop());
+      const videoTrack = acquired.getVideoTracks()[0];
+      if (!videoTrack) throw new Error('후면 카메라 영상 트랙을 찾지 못했어요.');
+      try { if ('contentHint' in videoTrack) videoTrack.contentHint = 'motion'; } catch { /* Optional hint. */ }
+      return acquired;
+    } catch (error) {
+      lastError = error;
+      if (error?.name !== 'OverconstrainedError') break;
+    }
+  }
+  throw new Error(cameraErrorMessage(lastError));
+}
+
+function nextClientId() {
+  return `s-${Date.now().toString(36)}-${++msgCounter}`;
+}
+
+function queueSignal(type, payload) {
+  if (!roomId || !senderSessionToken) return;
+  pendingOut.push({ type, payload, clientId: nextClientId() });
+  if (type === 'offer' || type === 'bye') {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+    flushSignals();
+  } else if (!flushTimer) {
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flushSignals();
+    }, 120);
+  }
+}
+
+async function flushSignals() {
+  if (flushing || !pendingOut.length || !roomId || !senderSessionToken) return;
+  flushing = true;
+  try {
+    while (pendingOut.length && roomId && senderSessionToken) {
+      const batch = pendingOut.slice(0, 20);
+      const response = await fetch(`/api/camera/rooms/${roomId}/signals`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Camera-Role': 'sender',
+          'X-Camera-Token': senderSessionToken
+        },
+        body: JSON.stringify({ messages: batch })
+      });
+      if (response.status === 410) {
+        const body = await response.json().catch(() => ({}));
+        handleSessionGone(body);
+        return;
+      }
+      if (!response.ok) throw new Error(`Signal HTTP ${response.status}`);
+      pendingOut.splice(0, batch.length);
+    }
+  } catch {
+    if (active && pendingOut.length) {
+      clearTimeout(flushTimer);
+      flushTimer = setTimeout(() => { flushTimer = null; flushSignals(); }, 800);
+    }
+  } finally {
+    flushing = false;
+  }
+}
+
+function handleSessionGone(body = {}) {
+  const closed = body.code === 'CLOSED';
+  stoppedByRemote = true;
+  teardown({ notifyBye: false });
+  setState(
+    'expired',
+    closed ? '연결 종료됨' : '세션 만료됨',
+    closed ? '아이패드에서 카메라 연결을 종료했어요.' : '연결 QR의 유효 시간이 지났어요.',
+    { error: '아이패드 운영 설정에서 새 연결 QR을 만들어 다시 스캔해 주세요.' }
+  );
+}
+
+function closePeer() {
+  clearTimeout(connectHintTimer); connectHintTimer = null;
+  clearTimeout(reconnectTimer); reconnectTimer = null;
+  pendingRemoteIce = [];
+  if (pc) {
+    pc.onicecandidate = null;
+    pc.oniceconnectionstatechange = null;
+    pc.onconnectionstatechange = null;
+    try { pc.close(); } catch { /* Already closed. */ }
+    pc = null;
+  }
+}
+
+function stopLocalStream() {
+  if (stream) {
+    stream.getTracks().forEach(track => {
+      track.onended = null;
+      track.onmute = null;
+      track.onunmute = null;
+      try { track.stop(); } catch { /* Ignore. */ }
+    });
+    stream = null;
+  }
+  preview.pause();
+  preview.srcObject = null;
+  updateMetrics();
+}
+
+function stopPolling() {
+  clearTimeout(pollTimer); pollTimer = null;
+  clearTimeout(flushTimer); flushTimer = null;
+  pollController?.abort(); pollController = null;
+  pendingOut = [];
+}
+
+function teardown({ notifyBye = false, keepalive = false } = {}) {
+  active = false;
+  const byeRoom = roomId;
+  const byeToken = senderSessionToken;
+  stopPolling();
+  closePeer();
+  stopLocalStream();
+  releaseWakeLock();
+  if (notifyBye && byeRoom && byeToken) {
+    fetch(`/api/camera/rooms/${byeRoom}/signals`, {
+      method: 'POST',
+      keepalive,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Camera-Role': 'sender',
+        'X-Camera-Token': byeToken
+      },
+      body: JSON.stringify({ messages: [{ type: 'bye', payload: { reason: keepalive ? 'pagehide' : 'user-stop' }, clientId: nextClientId() }] })
+    }).catch(() => {});
+  }
+}
+
+function scheduleConnectHint() {
+  clearTimeout(connectHintTimer);
+  connectHintTimer = setTimeout(() => {
+    if (!active || !pc) return;
+    if (!['connected', 'completed'].includes(pc.iceConnectionState)) {
+      hintEl.textContent = hasTurn
+        ? '아이패드와 연결하는 데 시간이 걸리고 있어요. Wi-Fi 연결 상태를 확인해 주세요.'
+        : '연결이 지연되고 있어요. 같은 학교 Wi-Fi라도 기기 간 직접 통신(AP 격리)이 차단되어 있으면 핫스팟 또는 TURN 서버 설정이 필요할 수 있어요.';
+      hintEl.hidden = false;
+    }
+  }, CONNECT_HINT_MS);
+}
+
+async function createAndSendOffer({ iceRestart = false } = {}) {
+  if (!pc || !active) return;
+  const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
+  await pc.setLocalDescription(offer);
+  queueSignal('offer', { type: offer.type, sdp: offer.sdp });
+}
+
+async function setupPeerConnection() {
+  closePeer();
+  if (typeof window.RTCPeerConnection !== 'function') {
+    throw new Error('이 브라우저에서는 WebRTC 실시간 카메라 연결을 지원하지 않아요. 최신 iOS Safari를 사용해 주세요.');
+  }
+  const videoTrack = stream?.getVideoTracks?.()[0];
+  if (!videoTrack || videoTrack.readyState !== 'live') throw new Error('활성 카메라 영상이 없어요.');
+
+  pc = new RTCPeerConnection({ iceServers });
+  const rtpSender = pc.addTrack(videoTrack, stream);
+  try {
+    const params = rtpSender.getParameters();
+    if (!params.encodings?.length) params.encodings = [{}];
+    params.encodings[0].maxFramerate = 30;
+    params.encodings[0].maxBitrate = 4500000;
+    await rtpSender.setParameters(params);
+  } catch { /* Optional encoding hint. */ }
+
+  pc.onicecandidate = event => {
+    if (!active) return;
+    if (event.candidate) {
+      queueSignal('ice', {
+        candidate: event.candidate.candidate,
+        sdpMid: event.candidate.sdpMid ?? null,
+        sdpMLineIndex: event.candidate.sdpMLineIndex ?? null,
+        usernameFragment: event.candidate.usernameFragment ?? null
+      });
+    } else {
+      queueSignal('ice', null);
+    }
+  };
+
+  const handleStateChange = () => {
+    if (!pc || !active) return;
+    const ice = pc.iceConnectionState;
+    const conn = pc.connectionState;
+    if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+      clearTimeout(connectHintTimer); connectHintTimer = null;
+      clearTimeout(reconnectTimer); reconnectTimer = null;
+      autoRestarted = false;
+      setState('streaming', '송출 중', '아이패드로 후면 카메라 영상을 실시간 전송하고 있어요.');
+      return;
+    }
+    if (ice === 'disconnected' || conn === 'disconnected') {
+      setState('reconnecting', '재연결 중', '네트워크가 잠시 흔들렸어요. 자동으로 다시 연결하고 있어요.');
+      if (!reconnectTimer) {
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          if (!active || !pc) return;
+          if (pc.iceConnectionState === 'disconnected' && !autoRestarted) {
+            autoRestarted = true;
+            createAndSendOffer({ iceRestart: true }).catch(() => {});
+          }
+        }, 2500);
+      }
+      return;
+    }
+    if (ice === 'failed' || conn === 'failed') {
+      clearTimeout(connectHintTimer); connectHintTimer = null;
+      const hint = hasTurn
+        ? 'Wi-Fi 연결이 끊겼거나 방화벽에 막혔어요. 네트워크를 확인한 뒤 다시 연결을 눌러 주세요.'
+        : '아이패드와 직접 연결하지 못했어요. 학교 Wi-Fi에서 기기 간 통신이 차단된 경우(AP 격리) 핫스팟 또는 TURN 서버가 필요해요.';
+      setState('error', '연결 실패', '아이패드와의 영상 연결이 끊겼어요.', { error: '다시 연결 시도를 눌러 주세요.', hint });
+    }
+  };
+
+  pc.oniceconnectionstatechange = handleStateChange;
+  pc.onconnectionstatechange = handleStateChange;
+
+  const settings = videoTrack.getSettings?.() || {};
+  queueSignal('status', {
+    state: 'streaming',
+    facingMode: settings.facingMode || 'environment',
+    width: settings.width || preview.videoWidth || 0,
+    height: settings.height || preview.videoHeight || 0,
+    fps: settings.frameRate ? Math.round(settings.frameRate) : 30
+  });
+  scheduleConnectHint();
+  await createAndSendOffer();
+}
+
+async function handleIncomingMessage(msg) {
+  if (!active || !msg) return;
+  if (msg.type === 'bye') {
+    handleSessionGone({ code: 'CLOSED' });
+    return;
+  }
+  if (msg.type === 'restart') {
+    setState('reconnecting', '재연결 중', '아이패드 요청으로 연결을 다시 맞추고 있어요.');
+    if (!stream?.active || !stream.getVideoTracks().some(t => t.readyState === 'live')) {
+      setState('error', '카메라 재시작 필요', '카메라가 중지되어 있어요.', { error: '아래 ‘다시 연결 시도’ 버튼을 눌러 카메라를 다시 시작해 주세요.' });
+      return;
+    }
+    try {
+      if (pc && pc.signalingState === 'stable' && !['failed', 'closed'].includes(pc.iceConnectionState) && !['failed', 'closed'].includes(pc.connectionState)) {
+        await createAndSendOffer({ iceRestart: true });
+      } else {
+        await setupPeerConnection();
+      }
+    } catch (error) {
+      setState('error', '연결 오류', '재연결에 실패했어요.', { error: error.message });
+    }
+    return;
+  }
+  if (!pc) return;
+  if (msg.type === 'answer') {
+    if (pc.signalingState === 'have-local-offer') {
+      await pc.setRemoteDescription(msg.payload);
+      for (const candidate of pendingRemoteIce.splice(0)) {
+        await pc.addIceCandidate(candidate).catch(() => {});
+      }
+    }
+    return;
+  }
+  if (msg.type === 'ice') {
+    if (pc.remoteDescription) {
+      await pc.addIceCandidate(msg.payload).catch(() => {});
+    } else {
+      pendingRemoteIce.push(msg.payload);
+    }
+  }
+}
+
+async function pollLoop() {
+  if (!active || !roomId || !senderSessionToken) return;
+  pollController = new AbortController();
+  try {
+    const response = await fetch(`/api/camera/rooms/${roomId}/signals?after=${after}`, {
+      cache: 'no-store',
+      signal: pollController.signal,
+      headers: {
+        'X-Camera-Role': 'sender',
+        'X-Camera-Token': senderSessionToken
+      }
+    });
+    if (response.status === 410) {
+      const body = await response.json().catch(() => ({}));
+      handleSessionGone(body);
+      return;
+    }
+    if (!response.ok) throw new Error(`Poll HTTP ${response.status}`);
+    const data = await response.json();
+    after = Math.max(after, Number(data.nextAfter) || 0);
+    for (const msg of data.messages || []) {
+      await handleIncomingMessage(msg);
+      if (!active) return;
+    }
+  } catch (error) {
+    if (error?.name === 'AbortError' || !active) return;
+  } finally {
+    pollController = null;
+  }
+  if (!active) return;
+  const connected = pc && ['connected', 'completed'].includes(pc.iceConnectionState);
+  pollTimer = setTimeout(pollLoop, connected ? STEADY_POLL_MS : FAST_POLL_MS);
+}
+
+async function startStreaming() {
+  if (!roomId || !senderToken || active) return;
+  stoppedByRemote = false;
+  active = true;
+  autoRestarted = false;
+  setState('starting', '카메라 준비 중', '후면 카메라 권한을 확인하고 있어요.');
+  try {
+    await acquireWakeLock();
+    stream = await acquireRearCamera();
+    if (!active) { stopLocalStream(); return; }
+    preview.srcObject = stream;
+    preview.muted = true;
+    preview.playsInline = true;
+    await preview.play().catch(() => {});
+    updateMetrics();
+    const videoTrack = stream.getVideoTracks()[0];
+    videoTrack.onended = () => {
+      if (!active) return;
+      teardown({ notifyBye: true });
+      setState('stopped', '카메라 중지됨', '기기에서 카메라 입력이 종료되었어요.', { error: '다시 연결 시도를 눌러 카메라를 켜 주세요.' });
+    };
+    videoTrack.onmute = () => {
+      if (active) queueSignal('status', { state: 'muted' });
+    };
+    videoTrack.onunmute = () => {
+      if (active) { updateMetrics(); queueSignal('status', { state: 'streaming' }); }
+    };
+
+    if (!senderSessionToken) {
+      setState('connecting', '세션 확인 중', '아이패드 부스 세션에 연결하고 있어요.');
+      const response = await fetch(`/api/camera/rooms/${roomId}/join`, {
+        method: 'POST',
+        headers: { 'X-Camera-Token': senderToken }
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        if (response.status === 410 || response.status === 409) stoppedByRemote = true;
+        throw new Error(data.error || '아이패드 연결 세션에 접속하지 못했어요.');
+      }
+      senderSessionToken = data.senderSessionToken;
+      iceServers = Array.isArray(data.iceServers) ? data.iceServers : [];
+      hasTurn = !!data.hasTurn;
+    }
+
+    if (!active) return;
+    setState('connecting', '아이패드 연결 중', '아이패드로 영상을 연결하고 있어요. 잠시만 기다려 주세요.');
+    await setupPeerConnection();
+    pollLoop();
+  } catch (error) {
+    const expired = stoppedByRemote;
+    teardown({ notifyBye: false });
+    setState(
+      expired ? 'expired' : 'error',
+      expired ? '연결 불가' : '연결 오류',
+      expired ? '이 QR 코드로는 연결할 수 없어요.' : '카메라 송출을 시작하지 못했어요.',
+      { error: error.message }
+    );
+  }
+}
+
+startBtn.addEventListener('click', startStreaming);
+retryBtn.addEventListener('click', startStreaming);
+stopBtn.addEventListener('click', () => {
+  teardown({ notifyBye: true });
+  setState('stopped', '송출 중지됨', '카메라 송출을 멈췄어요. 같은 세션에서 다시 시작할 수 있어요.');
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!active) return;
+  if (document.hidden) {
+    queueSignal('status', { state: 'backgrounded' });
+    flushSignals();
+  } else {
+    acquireWakeLock();
+    const live = stream?.active && stream.getVideoTracks().some(track => track.readyState === 'live');
+    if (live) {
+      preview.play().catch(() => {});
+      queueSignal('status', { state: 'streaming' });
+    } else {
+      teardown({ notifyBye: true });
+      setState('stopped', '카메라 중지됨', '화면 전환 또는 잠금으로 카메라가 멈췄어요.', { error: '아래 ‘다시 연결 시도’ 버튼을 눌러 주세요.' });
+    }
+  }
+});
+
+window.addEventListener('pagehide', () => {
+  if (active) teardown({ notifyBye: true, keepalive: true });
+});
+
+if (!parseFragment()) {
+  setState('invalid', 'QR 필요', '유효한 카메라 연결 정보가 없어요.', {
+    error: '아이패드 운영 설정 → 아이폰 카메라 탭에서 연결 QR을 만들어 스캔해 주세요.'
+  });
+} else {
+  setState('idle', '대기 중', '아이패드 연결 준비가 됐어요. 아래 버튼을 눌러 후면 카메라를 시작해 주세요.');
+}

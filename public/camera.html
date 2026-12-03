@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <meta name="robots" content="noindex,nofollow,noarchive">
+  <meta name="referrer" content="no-referrer">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="icon" href="/icons/icon.svg" type="image/svg+xml">
+  <title>아이폰 카메라 연결 · 우리의 네컷</title>
+</head>
+<body class="pickup-body sender-body">
+<main class="pickup-shell sender-shell">
+  <header class="sender-header">
+    <p class="eyebrow">REMOTE CAMERA</p>
+    <h1 class="pickup-wordmark sender-title">아이폰 카메라 송출</h1>
+    <div class="sender-badge-row">
+      <span id="sender-badge" class="sender-badge" data-state="idle">대기 중</span>
+      <span id="sender-metrics" class="sender-metrics" hidden></span>
+    </div>
+  </header>
+
+  <section class="sender-preview-card" aria-label="후면 카메라 미리보기">
+    <div class="sender-preview-box">
+      <video id="sender-preview" autoplay muted playsinline></video>
+      <div id="sender-placeholder" class="sender-placeholder">
+        <p>아래 버튼을 누르면 아이폰 후면 카메라 영상을<br>아이패드 부스로 실시간 전송해요.</p>
+      </div>
+    </div>
+  </section>
+
+  <p id="sender-status" class="sender-status" role="status">아이패드의 연결 QR을 확인했어요. 후면 카메라 시작을 눌러 주세요.</p>
+  <p id="sender-error" class="form-error sender-error" role="alert" hidden></p>
+  <p id="sender-network-hint" class="sender-hint" hidden></p>
+
+  <div class="pickup-actions sender-actions">
+    <button type="button" id="sender-start" class="button primary">후면 카메라 시작</button>
+    <button type="button" id="sender-retry" class="button primary" hidden>다시 연결 시도</button>
+    <button type="button" id="sender-stop" class="button secondary" hidden>송출 중지</button>
+  </div>
+
+  <section class="sender-tips" aria-label="촬영 중 안내">
+    <p id="sender-wakelock" class="small-note">화면 켜짐 유지: 시작 후 자동으로 요청해요.</p>
+    <p class="small-note">영상만 전송하며 마이크 권한은 요청하지 않아요. 필터·합성·QR 발급은 모두 아이패드에서 처리돼요.</p>
+    <p class="small-note">화면을 잠그거나 다른 앱으로 전환하면 iOS 정책상 카메라 송출이 중단돼요. 촬영 중에는 이 화면을 켜 두고 유지해 주세요.</p>
+  </section>
+</main>
+<script type="module" src="/js/camera-sender.js"></script>
+</body>
+</html>
