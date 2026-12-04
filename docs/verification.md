@@ -255,3 +255,20 @@ Windows WebKit의 비공개 컨텍스트는 IndexedDB Blob 커밋을 지원하�
 - 서버: 기본 STUN 및 `[]` 오버라이드 검증, 세대 `gen` 검증, Blob stale-ETag 충돌 재시도 테스트 통과.
 - 브라우저(Chromium): 번들 `a=candidate:`·`gen: 1` 포함 검증, ICE 차단 시 송신 메타데이터와 실제 수신 분리(`수신 해상도` 미표시)·단계 진단·유한 타임아웃·`다시 연결` 유한 타임아웃(`재연결 중`→`연결 끊김`)·HTTP 401 인증 오류 노출 검증 통과.
 - 실제 iPhone 13 Pro / iPadOS 실기기 및 제3기기 핫스팟·학교 Wi-Fi 현장 검증은 수행하지 않았으며, 배포 후 양쪽 앱 최신화/새로고침과 새 QR로 실기기 확인이 필요합니다.
+
+## v2.3 Vercel Blob 방 생성(500) 진단·복원력 보강
+
+2026-12-04 운영자 보고(아이패드 설정에서 `연결 QR 만들기` 호출 시 페어링 이전 단계에서 `'사진 서버에 문제가 생겼어요. 잠시 후 다시 시도해 주세요.'` 500 응답 발생)를 진단하고 수정했습니다. `npm test` **20개 통과**, 관련 브라우저 회귀(`tests/browser/remote-camera.spec.js` 6개 + `tests/browser/booth.spec.js` SW/버전 2개) **8개 모두 통과**(Chromium + WebKit, 실패·건너뜀 없음)했습니다. 전체 브라우저 스위트(`npm run test:e2e`) 재실행과는 구분하며, `public/js/timelapse.js` 불변 정책은 그대로 유지했습니다.
+
+### 원인 분석 및 수정 항목
+
+- **Blob SDK 예외의 무분별한 500 은닉 해소**: `@vercel/blob@2.9.0`의 `BlobError` 및 하위 예외(`BlobStoreSuspendedError`, `BlobServiceRateLimited`, `BlobAccessError`, `BlobStoreNotFoundError`, `BlobServiceNotAvailable` 등)는 `error.status`와 `error.code`를 설정하지 않고 `error.name === 'Error'`를 유지하므로, 기존 `server/app.js`가 이를 모두 일반 HTTP 500과 무의미한 로그(`Error`)로 축소했습니다. `server/storage.js`에 `mapBlobError()`를 도입해 실제 예외 유형에 따라 HTTP `503`/`429`(`Retry-After`)와 안전한 운영자 진단 코드(`BLOB_STORE_SUSPENDED`, `BLOB_RATE_LIMITED`, `BLOB_ACCESS_DENIED`, `BLOB_STORE_NOT_FOUND`, `BLOB_ACCESS_MODE_MISMATCH`, `BLOB_UNAVAILABLE`, `BLOB_STORAGE_ERROR`)를 반환하고, 서버 로그에는 16자 이상 16진 토큰을 `:id`로 마스킹한 경로·상태·코드만 남기도록 했습니다. 참가자 사진 수령 경로(`/api/photos/:id`, `/p/:id`)에서는 내부 Blob 진단 코드를 숨기고 일반 안내 문구만 표시합니다.
+- **Vercel Blob Hobby Advanced Operations 절감 및 옵션 폴백**: `@vercel/blob`에서 `ttlDays`를 전달하면 `put()`당 Advanced Operation이 추가 소모됩니다. 시그널링 문서 중 방 메타데이터(`-meta`)에만 `ttlDays: 1`을 적용하고 `-claim`·`-box-host`·`-box-sender`에는 생략하며, 호스트 `closeRoom()` 시 메일박스 블롭을 즉시 정리하도록 개선했습니다. 또한 선택 헤더(`ttlDays`/`cacheControlMaxAge`)가 거부될 경우 최소 옵션으로 1회 자동 재시도합니다.
+- **방 생성 `EEXIST` 복원력**: `@vercel/blob` 내부 재시도 중 응답 유실 뒤 재전송으로 `allowOverwrite: false`가 `EEXIST`를 반환할 때 500으로 떨어지던 경로를 보강해 `signaling.createRoom()`이 새 방 ID로 최대 3회 자동 재시도하도록 했습니다.
+- **운영자 UI 진단 표시 및 SW 갱신**: `public/js/remote-camera.js`가 `POST /api/camera/rooms` 실패 시 안전한 참조 코드(`[BLOB_*]`)를 함께 표시하도록 보강하고, 앱 버전을 `v2.3`, 서비스 워커 캐시를 `four-shots-shell-v13`으로 갱신했습니다.
+
+### 검증 범위 및 한계
+
+- **실제 `@vercel/blob@2.9.0` SDK 계약 테스트(서버)**: `VERCEL_BLOB_API_URL` 로컬 모의 서버를 통해 실제 SDK의 `put()`/`del()` 호출을 실행하여 `-meta` 헤더(`private`, `allowOverwrite=0`, `addRandomSuffix=0`, `x-ttl-days=1`), `-claim`/`-box-sender`의 `x-ttl-days` 미전송, `412 precondition_failed` 충돌 재시도, `EEXIST` 자동 방 ID 재시도, `x-ttl-days` 거부 폴백, 6종 Blob 오류 매핑(`503`/`429` + `Retry-After` + 비밀값 미노출), 참가자 경로 비노출을 검증했습니다.
+- **브라우저(Chromium + WebKit)**: `POST /api/camera/rooms`가 `503 BLOB_STORE_SUSPENDED`를 반환할 때 운영자 설정 화면(`#remote-error`)에 조치 안내와 `[BLOB_STORE_SUSPENDED]` 코드가 노출되고 페이지 예외가 없음을 확인했습니다.
+- **한계**: 로컬 환경에 Vercel CLI 권한 및 운영 PIN이 없어 프로덕션 런타임 로그 조회와 인증된 `POST /api/camera/rooms` 실호출, 실기기 iPad/iPhone 테스트는 수행하지 못했습니다. 프로덕션 공개 엔드포인트(`/`, `/sw.js`, `/api/session`, `/healthz`, 미인증 `/api/camera/rooms` 401) 배포 마커만 확인했습니다.

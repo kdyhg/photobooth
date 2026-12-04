@@ -298,8 +298,24 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     if (error.status === 404 || error.code === 'ENOENT') return res.status(404).json({ error: error.status === 404 && error.message ? error.message : '사진이나 페이지를 찾지 못했어요.' });
     if (error.type === 'entity.too.large') return res.status(413).json({ error: req.path.startsWith('/api/camera/') ? '신호 요청 크기가 너무 커요.' : '사진 용량이 너무 커요. 최대 12MB까지 전송할 수 있어요.' });
     if (error instanceof SyntaxError || error.status === 400) return res.status(400).json({ error: error.status === 400 && error.message ? error.message : '요청 형식이 올바르지 않아요.' });
-    if ([401, 403, 409, 410, 429, 503].includes(error.status)) return res.status(error.status).json({ error: error.message || '요청을 처리하지 못했어요.', ...(error.code ? { code: error.code } : {}) });
-    console.error('Photo booth request failed:', error.code || error.name);
+    if (error.status === 429 && Number.isFinite(Number(error.retryAfter)) && Number(error.retryAfter) > 0) {
+      res.set('Retry-After', String(Math.ceil(Number(error.retryAfter))));
+    }
+    const safePath = String(req.path || '').replace(/[a-f0-9]{16,}/gi, ':id');
+    if ([401, 403, 409, 410, 429, 503].includes(error.status)) {
+      if (error.status === 503 || error.status === 429) {
+        console.error('Photo booth request failed:', req.method, safePath, error.status, error.code || error.constructor?.name || error.name);
+      }
+      const isParticipantPickup = req.path.startsWith('/p/') || (req.method === 'GET' && req.path.startsWith('/api/photos/'));
+      if (isParticipantPickup && error.status === 503 && String(error.code || '').startsWith('BLOB_')) {
+        return res.status(503).json({ error: '사진을 불러오는 중 잠시 문제가 생겼어요. 잠시 후 다시 시도해 주세요.' });
+      }
+      return res.status(error.status).json({ error: error.message || '요청을 처리하지 못했어요.', ...(error.code ? { code: error.code } : {}) });
+    }
+    console.error('Photo booth request failed:', req.method, safePath, error.code || error.constructor?.name || error.name);
+    if (req.path.startsWith('/api/camera/')) {
+      return res.status(500).json({ error: '카메라 연결 서버 처리 중 오류가 발생했어요. 잠시 후 다시 시도해 주세요.', code: 'CAMERA_SERVER_ERROR' });
+    }
     res.status(500).json({ error: '사진 서버에 문제가 생겼어요. 잠시 후 다시 시도해 주세요.' });
   });
   async function cleanup() {

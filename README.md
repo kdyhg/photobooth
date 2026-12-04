@@ -166,6 +166,8 @@ Vercel 프로젝트의 **Storage → Create Database → Blob**에서 **Private*
 
 **‘접속 주소가 일치하지 않아요’가 나올 때:** `PUBLIC_URL`이 실제 HTTPS 주소인지 확인하고 재배포합니다. Vercel 진입점은 프록시 HTTPS 정보를 신뢰하도록 설정되어 있습니다. 로컬/Docker 진입점에서는 HTTPS 프록시 환경에 맞춰 `TRUST_PROXY=1`도 필요합니다.
 
+**아이폰 연결 QR 생성 시 `[BLOB_*]` 오류가 나올 때:** 운영 설정에 표시되는 참조 코드로 원인을 바로 확인할 수 있습니다. `[BLOB_STORE_SUSPENDED]`는 Vercel Blob 무료(Hobby) 월간 한도 초과 또는 저장소 일시 정지 상태이므로 Vercel 대시보드 → **Storage → Blob**에서 사용량·상태를 확인하세요. `[BLOB_ACCESS_DENIED]`/`[BLOB_STORE_NOT_FOUND]`는 프로젝트의 `BLOB_READ_WRITE_TOKEN` 연결을, `[BLOB_ACCESS_MODE_MISMATCH]`는 저장소가 **Private** 모드인지 확인하세요.
+
 Blob 브라우저 SDK 번들은 저장소에 포함되어 있습니다. SDK를 갱신했다면 `npm run build:client`로 다시 생성합니다.
 
 ### 움직이는 네컷

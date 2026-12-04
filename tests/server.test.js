@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../server/app.js';
-import { fileStorage } from '../server/storage.js';
+import { fileStorage, blobStorage } from '../server/storage.js';
 import jsQR from 'jsqr';
 import { PNG } from 'pngjs';
 import { createDriveBackup } from '../server/drive-backup.js';
@@ -493,4 +494,219 @@ test('WEBRTC_ICE_SERVERS defaults to public STUN, supports [] override, validate
     const body = await (await fetch(`${b.origin}${staticPath}`)).text();
     assert.doesNotMatch(body, /super-secret-turn-password/);
   }
+});
+
+test('real @vercel/blob SDK room creation, EEXIST retry, ttl fallback, ifMatch conflict, and structured Blob diagnostics', async t => {
+  const prevApiUrl = process.env.VERCEL_BLOB_API_URL;
+  const prevRetries = process.env.VERCEL_BLOB_RETRIES;
+  const store = new Map();
+  const requests = [];
+  let etagSeq = 0;
+  let faultHandler = null;
+  const fakeToken = 'vercel_blob_rw_teststore123456_secretTokenValue999';
+
+  const blobServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const bodyText = Buffer.concat(chunks).toString('utf8');
+      const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      const routePath = parsedUrl.pathname.replace(/^\/+/, '');
+      const pathname = parsedUrl.searchParams.get('pathname') || decodeURIComponent(routePath);
+      requests.push({ method: req.method, pathname, headers: { ...req.headers } });
+
+      if (faultHandler) {
+        const handled = faultHandler({ req, res, pathname, bodyText });
+        if (handled) return;
+      }
+
+      if (req.method === 'POST' && routePath === 'delete') {
+        const { urls = [] } = JSON.parse(bodyText || '{}');
+        for (const item of urls) store.delete(String(item).replace(/^\/+/, ''));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({}));
+        return;
+      }
+
+      if (req.method === 'PUT') {
+        const allowOverwrite = req.headers['x-allow-overwrite'] !== '0';
+        const ifMatch = req.headers['x-if-match'];
+        const existing = store.get(pathname);
+        if (!allowOverwrite && existing) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: 'bad_request', message: 'This blob already exists, use allowOverwrite: true' } }));
+          return;
+        }
+        if (ifMatch && (!existing || existing.etag !== ifMatch)) {
+          res.writeHead(412, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { code: 'precondition_failed', message: 'ETag mismatch' } }));
+          return;
+        }
+        const etag = `"etag-${++etagSeq}"`;
+        store.set(pathname, { data: JSON.parse(bodyText), etag });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          url: `https://teststore123456.private.blob.vercel-storage.com/${pathname}`,
+          downloadUrl: `https://teststore123456.private.blob.vercel-storage.com/${pathname}?download=1`,
+          pathname,
+          contentType: req.headers['x-content-type'] || 'application/json',
+          contentDisposition: 'inline',
+          etag
+        }));
+        return;
+      }
+
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 'not_found', message: 'Not found' } }));
+    });
+  });
+
+  await new Promise(resolve => blobServer.listen(0, '127.0.0.1', resolve));
+  const blobOrigin = `http://127.0.0.1:${blobServer.address().port}`;
+  process.env.VERCEL_BLOB_API_URL = blobOrigin;
+  process.env.VERCEL_BLOB_RETRIES = '0';
+  t.after(async () => {
+    if (prevApiUrl === undefined) delete process.env.VERCEL_BLOB_API_URL;
+    else process.env.VERCEL_BLOB_API_URL = prevApiUrl;
+    if (prevRetries === undefined) delete process.env.VERCEL_BLOB_RETRIES;
+    else process.env.VERCEL_BLOB_RETRIES = prevRetries;
+    await new Promise(resolve => blobServer.close(resolve));
+  });
+
+  const realBlob = await blobStorage({ token: fakeToken, ttlMs: 86400000 });
+  let staleReadOnce = false;
+  let simulatePhotoSuspended = false;
+  const storage = {
+    ...realBlob,
+    async readMetadata(id) {
+      if (simulatePhotoSuspended) {
+        throw Object.assign(new Error('Vercel Blob 저장소가 일시 정지되었어요.'), { status: 503, code: 'BLOB_STORE_SUSPENDED' });
+      }
+      return realBlob.readMetadata(id);
+    },
+    async readSignalDoc(key) {
+      const entry = store.get(`signaling/${key}.json`);
+      if (!entry) return null;
+      if (staleReadOnce && key.endsWith('-box-sender')) {
+        staleReadOnce = false;
+        return { data: structuredClone(entry.data), etag: '"stale-etag"' };
+      }
+      return { data: structuredClone(entry.data), etag: entry.etag };
+    }
+  };
+
+  const b = await booth(t, { storage, secret: 'real-blob-contract-secret-0123456789' });
+
+  // 1) Normal room creation sends private, allowOverwrite=0, addRandomSuffix=0, ttlDays=1 on -meta.
+  const createRes = await fetch(`${b.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie } });
+  assert.equal(createRes.status, 201);
+  const room = await createRes.json();
+  const metaPut = requests.find(r => r.method === 'PUT' && r.pathname === `signaling/${room.roomId}-meta.json`);
+  assert.ok(metaPut, 'expected real @vercel/blob PUT for room metadata');
+  assert.equal(metaPut.headers['x-vercel-blob-access'], 'private');
+  assert.equal(metaPut.headers['x-allow-overwrite'], '0');
+  assert.equal(metaPut.headers['x-add-random-suffix'], '0');
+  assert.equal(metaPut.headers['x-ttl-days'], '1');
+
+  // 2) Join (-claim) and signal writes (-box-sender) omit x-ttl-days to save Hobby Advanced Ops, and handle real 412 ifMatch conflict retry.
+  const senderToken = new URLSearchParams(new URL(room.senderUrl).hash.slice(1)).get('token');
+  const joinRes = await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/join`, { method: 'POST', headers: { Origin: b.origin, 'X-Camera-Token': senderToken } });
+  assert.equal(joinRes.status, 200);
+  const joined = await joinRes.json();
+  const claimPut = requests.find(r => r.method === 'PUT' && r.pathname === `signaling/${room.roomId}-claim.json`);
+  assert.ok(claimPut);
+  assert.equal(claimPut.headers['x-ttl-days'], undefined);
+
+  const senderHeaders = { Origin: b.origin, 'Content-Type': 'application/json', 'X-Camera-Role': 'sender', 'X-Camera-Token': joined.senderSessionToken };
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, {
+    method: 'POST', headers: senderHeaders,
+    body: JSON.stringify({ messages: [{ type: 'offer', gen: 1, clientId: 'o-1', payload: { type: 'offer', sdp: 'v=0\r\n' } }] })
+  })).status, 200);
+  const boxPut = requests.find(r => r.method === 'PUT' && r.pathname === `signaling/${room.roomId}-box-sender.json`);
+  assert.ok(boxPut);
+  assert.equal(boxPut.headers['x-ttl-days'], undefined);
+
+  staleReadOnce = true;
+  const conflictRetry = await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, {
+    method: 'POST', headers: senderHeaders,
+    body: JSON.stringify({ messages: [{ type: 'ice', gen: 1, clientId: 'i-1', payload: { candidate: 'candidate:1', sdpMid: '0', sdpMLineIndex: 0 } }] })
+  });
+  assert.equal(conflictRetry.status, 200);
+  assert.equal(staleReadOnce, false);
+
+  // 3) Host close calls real @vercel/blob del() for mailboxes while keeping closed -meta for sender 410 CLOSED.
+  assert.equal((await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/close`, {
+    method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie, 'X-Camera-Role': 'host', 'X-Camera-Token': room.hostToken }
+  })).status, 200);
+  assert.equal(store.has(`signaling/${room.roomId}-box-sender.json`), false);
+  const closedPoll = await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals?after=0`, {
+    headers: { 'X-Camera-Role': 'sender', 'X-Camera-Token': joined.senderSessionToken }
+  });
+  assert.equal(closedPoll.status, 410);
+  assert.equal((await closedPoll.json()).code, 'CLOSED');
+
+  // 4) EEXIST on first createRoom attempt (simulating dropped-response retry) retries with a fresh roomId and succeeds.
+  let eexistOnce = true;
+  faultHandler = ({ req, res }) => {
+    if (req.method === 'PUT' && eexistOnce) {
+      eexistOnce = false;
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 'bad_request', message: 'This blob already exists, use allowOverwrite: true' } }));
+      return true;
+    }
+    return false;
+  };
+  const retriedRoom = await fetch(`${b.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie } });
+  assert.equal(retriedRoom.status, 201);
+  assert.equal(eexistOnce, false);
+
+  // 5) Rejected x-ttl-days header automatically falls back without x-ttl-days and succeeds.
+  let ttlRejected = false;
+  faultHandler = ({ req, res }) => {
+    if (req.method === 'PUT' && req.headers['x-ttl-days']) {
+      ttlRejected = true;
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 'bad_request', message: 'Invalid x-ttl-days header' } }));
+      return true;
+    }
+    return false;
+  };
+  const fallbackRoom = await fetch(`${b.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie } });
+  assert.equal(fallbackRoom.status, 201);
+  assert.equal(ttlRejected, true);
+
+  // 6) Real @vercel/blob errors return operator-actionable status + safe codes without leaking secrets/tokens.
+  const cases = [
+    { apiStatus: 403, apiCode: 'store_suspended', apiMessage: 'Store suspended', expectStatus: 503, expectCode: 'BLOB_STORE_SUSPENDED' },
+    { apiStatus: 429, apiCode: 'rate_limited', apiMessage: 'Rate limited', headers: { 'retry-after': '17' }, expectStatus: 429, expectCode: 'BLOB_RATE_LIMITED', expectRetryAfter: '17' },
+    { apiStatus: 403, apiCode: 'forbidden', apiMessage: 'Access denied', expectStatus: 503, expectCode: 'BLOB_ACCESS_DENIED' },
+    { apiStatus: 404, apiCode: 'store_not_found', apiMessage: 'Store not found', expectStatus: 503, expectCode: 'BLOB_STORE_NOT_FOUND' },
+    { apiStatus: 503, apiCode: 'service_unavailable', apiMessage: 'Unavailable', expectStatus: 503, expectCode: 'BLOB_UNAVAILABLE' },
+    { apiStatus: 400, apiCode: 'bad_request', apiMessage: 'Cannot use private access on a public store', expectStatus: 503, expectCode: 'BLOB_ACCESS_MODE_MISMATCH' }
+  ];
+  for (const c of cases) {
+    faultHandler = ({ res }) => {
+      res.writeHead(c.apiStatus, { 'content-type': 'application/json', ...(c.headers || {}) });
+      res.end(JSON.stringify({ error: { code: c.apiCode, message: c.apiMessage } }));
+      return true;
+    };
+    const response = await fetch(`${b.origin}/api/camera/rooms`, { method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie } });
+    assert.equal(response.status, c.expectStatus, `expected ${c.expectStatus} for ${c.apiCode}`);
+    if (c.expectRetryAfter) assert.equal(response.headers.get('retry-after'), c.expectRetryAfter);
+    const bodyText = await response.text();
+    assert.doesNotMatch(bodyText, /secretTokenValue999|teststore123456|stack|at /i);
+    const json = JSON.parse(bodyText);
+    assert.equal(json.code, c.expectCode);
+    assert.ok(typeof json.error === 'string' && json.error.length > 0);
+  }
+  faultHandler = null;
+
+  // 7) Participant photo pickup hides internal Blob diagnostics behind a calm Korean message.
+  simulatePhotoSuspended = true;
+  const pickupRes = await fetch(`${b.origin}/api/photos/${'a'.repeat(64)}`);
+  assert.equal(pickupRes.status, 503);
+  const pickupJson = await pickupRes.json();
+  assert.equal(pickupJson.code, undefined);
+  assert.doesNotMatch(pickupJson.error, /Blob|Vercel|BLOB_/i);
+  simulatePhotoSuspended = false;
 });
