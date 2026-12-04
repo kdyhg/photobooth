@@ -28,7 +28,7 @@ function kstTodayInfo(nowMs = Date.now()) {
   return { dateStr, startMs: Date.parse(`${dateStr}T00:00:00+09:00`) };
 }
 
-export async function createApp({ dataDir, storage, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false, scheduleBackground = () => {}, driveBackup = createDriveBackup(), mediaGateway = createMediaGatewayClient(), primaryMediaStorage = String(process.env.MEDIA_PRIMARY_STORAGE || '').trim().toLowerCase(), iceServers = parseIceServers(), signalingJoinTtlMs, signalingRoomTtlMs, signalingNow }) {
+export async function createApp({ dataDir, storage, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false, scheduleBackground = () => {}, driveBackup = createDriveBackup(), mediaGateway = createMediaGatewayClient(), primaryMediaStorage = String(process.env.MEDIA_PRIMARY_STORAGE || '').trim().toLowerCase(), gatewaySupabaseFallback = String(process.env.MEDIA_GATEWAY_SUPABASE_FALLBACK || '').trim() === '1', iceServers = parseIceServers(), signalingJoinTtlMs, signalingRoomTtlMs, signalingNow }) {
   if (!pin || pin.length < 6) throw new Error('BOOTH_PIN must have at least 6 characters.');
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new Error('PHOTO_TTL_HOURS must be positive.');
   const drivePrimaryRequested = primaryMediaStorage === 'drive';
@@ -508,7 +508,7 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
           disposition: 'inline', linkExpiresAt: meta.expiresAt
         });
         if (gwImg) imageUrl = gwImg;
-      } else if (storage.mode === 'supabase') {
+      } else if (storage.mode === 'supabase' && gatewaySupabaseFallback) {
         const gwImg = mediaGateway.createDownloadUrl({
           id, kind: 'photo', target: 'supabase', objectPath: storage.imagePath(id),
           contentType: 'image/png', filename: `our-four-moments-${stamp}.png`,
@@ -525,7 +525,7 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
             disposition: 'inline', linkExpiresAt: meta.expiresAt
           });
           if (gwVid) videoUrl = gwVid;
-        } else if (storage.mode === 'supabase') {
+        } else if (storage.mode === 'supabase' && gatewaySupabaseFallback) {
           const gwVid = mediaGateway.createDownloadUrl({
             id, kind: 'video', target: 'supabase', objectPath: storage.videoPath(id, meta.videoContentType),
             contentType: meta.videoContentType, filename: `photobooth-timelapse-${stamp}.${ext}`,

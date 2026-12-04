@@ -1699,3 +1699,54 @@ test('public Google OAuth branding pages (/about.html, /privacy.html, /terms.htm
   assert.equal(kioskHtml.includes('/privacy.html'), false, 'kiosk UI must remain free of web footer links');
   assert.equal(kioskHtml.includes('/terms.html'), false, 'kiosk UI must remain free of web footer links');
 });
+
+test('least-privilege gateway keeps legacy Supabase-staged downloads on /p/:id unless MEDIA_GATEWAY_SUPABASE_FALLBACK=1', async t => {
+  const validPng = await readFile(new URL('../public/templates/strip-overlay.png', import.meta.url));
+  const mp4 = Buffer.alloc(128); mp4.write('ftyp', 4); mp4.write('isom', 8);
+  const photoId = 'a'.repeat(64);
+  const nowMs = Date.now();
+  const records = new Map([[photoId, {
+    id: photoId,
+    createdAt: nowMs,
+    expiresAt: nowMs + 3600000,
+    width: 600,
+    height: 1800,
+    photoStorage: 'supabase',
+    videoStatus: 'ready',
+    videoStorage: 'supabase',
+    videoContentType: 'video/mp4'
+  }]]);
+  const stubSupabase = {
+    mode: 'supabase',
+    connectOrigin: 'https://stub.supabase.co',
+    imagePath: id => `photos/${id}.png`,
+    videoPath: (id, type) => `photos/${id}.${type === 'video/mp4' ? 'mp4' : 'webm'}`,
+    readMetadata: async id => records.get(id) || null,
+    saveMetadata: async (id, meta) => { records.set(id, meta); },
+    readImage: async () => validPng,
+    readVideo: async () => mp4,
+    sendImage: async (_id, res) => { res.type('image/png').send(validPng); return true; },
+    listIds: async () => [...records.keys()],
+    deletePhoto: async id => { records.delete(id); },
+    healthCheck: async () => ({ ok: true, mode: 'supabase', migration002Applied: true })
+  };
+  const gatewayClient = createMediaGatewayClient({
+    url: 'https://gateway.example.workers.dev',
+    secret: 'gateway-least-privilege-secret-at-least-32-chars'
+  });
+
+  // Default (least-privilege Worker without Supabase secrets): Supabase-staged assets stay on /p/:id.
+  const bDefault = await booth(t, { storage: stubSupabase, mediaGateway: gatewayClient, primaryMediaStorage: 'drive' });
+  const metaDefault = await (await fetch(`${bDefault.origin}/api/photos/${photoId}`)).json();
+  assert.equal(metaDefault.imageUrl, `/p/${photoId}/image`);
+  assert.equal(metaDefault.videoUrl, `/p/${photoId}/video`);
+  const imgRes = await fetch(`${bDefault.origin}${metaDefault.imageUrl}`);
+  assert.equal(imgRes.status, 200);
+  assert.deepEqual(Buffer.from(await imgRes.arrayBuffer()), validPng);
+
+  // Explicit opt-in (gatewaySupabaseFallback: true): routes Supabase-staged downloads via Worker.
+  const bOptIn = await booth(t, { storage: stubSupabase, mediaGateway: gatewayClient, primaryMediaStorage: 'drive', gatewaySupabaseFallback: true });
+  const metaOptIn = await (await fetch(`${bOptIn.origin}/api/photos/${photoId}`)).json();
+  assert.ok(metaOptIn.imageUrl.startsWith('https://gateway.example.workers.dev/media?cap='));
+  assert.ok(metaOptIn.videoUrl.startsWith('https://gateway.example.workers.dev/media?cap='));
+});
