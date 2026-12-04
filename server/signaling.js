@@ -192,22 +192,32 @@ export function createSignaling({
     hasTurn: hasTurnServer(iceServers),
     async createRoom({ boothCookie, origin }) {
       requireStore();
-      const roomId = randomBytes(16).toString('hex');
       const hostToken = randomBytes(32).toString('hex');
       const senderToken = randomBytes(32).toString('hex');
       const createdAt = now();
       const joinExpiresAt = createdAt + Math.min(joinTtlMs, roomTtlMs);
       const expiresAt = createdAt + roomTtlMs;
-      await storage.createSignalDoc(`${roomId}-meta`, {
-        roomId,
-        hostHash: hashHex(hostToken),
-        senderHash: hashHex(senderToken),
-        boothHash: boothDigest(boothCookie),
-        createdAt,
-        joinExpiresAt,
-        expiresAt,
-        closed: false
-      });
+      let roomId = '';
+      for (let attempt = 0; attempt < 3; attempt++) {
+        roomId = randomBytes(16).toString('hex');
+        try {
+          await storage.createSignalDoc(`${roomId}-meta`, {
+            roomId,
+            hostHash: hashHex(hostToken),
+            senderHash: hashHex(senderToken),
+            boothHash: boothDigest(boothCookie),
+            createdAt,
+            joinExpiresAt,
+            expiresAt,
+            closed: false
+          });
+          break;
+        } catch (error) {
+          // Guard against dropped-response internal SDK retry causing EEXIST on a fresh room key.
+          if (error?.code === 'EEXIST' && attempt < 2) continue;
+          throw error;
+        }
+      }
       // Keep the sender capability strictly in the URL fragment, never in query strings or server logs.
       const senderUrl = `${origin}/camera.html#room=${roomId}&token=${senderToken}`;
       const qr = await QRCode.toDataURL(senderUrl, { width: 320, margin: 4, errorCorrectionLevel: 'M', color: { dark: '#111111', light: '#ffffff' } });
@@ -317,6 +327,8 @@ export function createSignaling({
             } else throw error;
           });
         }
+        // Clean up signal mailboxes immediately while keeping closed meta/claim briefly so sender gets 410 CLOSED.
+        await storage.removeSignalDocs([`${roomId}-box-host`, `${roomId}-box-sender`]).catch(() => {});
         return { closed: true };
       }
       // Sender closing notifies the host without prematurely destroying the host's audit of closure.

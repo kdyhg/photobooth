@@ -713,7 +713,11 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     await disconnect({ notifyServer: true });
     const response = await fetch('/api/camera/rooms', { method: 'POST' });
     const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || '아이폰 카메라 연결 QR을 만들지 못했어요.');
+    if (!response.ok) {
+      const base = data.error || '아이폰 카메라 연결 QR을 만들지 못했어요.';
+      const code = typeof data.code === 'string' && /^[A-Z0-9_]{2,40}$/.test(data.code) ? data.code : '';
+      throw new Error(code && !base.includes(code) ? `${base} [${code}]` : base);
+    }
     hostToken = data.hostToken;
     iceServers = Array.isArray(data.iceServers) ? data.iceServers : [];
     after = 0;

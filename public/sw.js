@@ -1,4 +1,4 @@
-const CACHE = 'four-shots-shell-v12';
+const CACHE = 'four-shots-shell-v13';
 const SHELL = ['/', '/index.html', '/camera.html', '/styles.css', '/js/app.js', '/js/camera.js', '/js/camera-effects.js', '/js/camera-sender.js', '/js/remote-camera.js', '/js/compositor.js', '/js/storage.js', '/js/hero3d.js', '/js/timelapse.js', '/js/processing.js', '/js/result-session.js', '/js/viewport.js', '/js/vendor/three.js', '/js/blob-upload.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png', '/templates/strip-frame.svg', '/templates/grid-frame.svg', '/templates/zigzag-frame.svg', '/templates/poster-frame.svg', '/templates/postcard-frame.svg'];
 self.addEventListener('message',event=>{if(event.data?.type==='SKIP_WAITING')self.skipWaiting();});
 self.addEventListener('install', event => {

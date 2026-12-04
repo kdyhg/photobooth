@@ -356,6 +356,22 @@ test('blocked ICE separates source metadata from received video, bounds timeouts
   await page.route('**/api/camera/rooms/*/signals*', route => route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: 'auth expired' }) }));
   await expect(page.locator('#remote-badge')).toHaveText('세션 만료', { timeout: 10000 });
   await expect(page.locator('#remote-status')).toContainText('운영 PIN');
+
+  // Room-creation 503 Blob diagnostic error must display operator guidance + safe reference code without leaking internals.
+  await page.route('**/api/camera/rooms', route => route.fulfill({
+    status: 503,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      error: 'Vercel Blob 저장소가 일시 정지되었어요(무료 한도 초과 등). Vercel 대시보드 → Storage → Blob 상태를 확인해 주세요.',
+      code: 'BLOB_STORE_SUSPENDED'
+    })
+  }));
+  await page.locator('#remote-create').click();
+  await expect(page.locator('#remote-error')).toBeVisible();
+  await expect(page.locator('#remote-error')).toContainText('Vercel Blob');
+  await expect(page.locator('#remote-error')).toContainText('[BLOB_STORE_SUSPENDED]');
+  await page.unroute('**/api/camera/rooms');
+
   expect(phoneErrors).toEqual([]);
   expect(errors).toEqual([]);
 });
