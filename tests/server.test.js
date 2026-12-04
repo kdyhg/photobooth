@@ -14,6 +14,7 @@ import { createDriveBackup } from '../server/drive-backup.js';
 import { createMediaGatewayClient } from '../server/media-gateway.js';
 import { parseIceServers, DEFAULT_STUN_SERVERS } from '../server/signaling.js';
 import { createGatewayHandler, resetGatewayTokenCacheForTests } from '../workers/media-gateway/src/index.js';
+import { parseArgs, parseCredentialsJson, maskSecret, writePrivateFile, ensureDriveFolder } from '../scripts/google-drive-auth.mjs';
 
 async function booth(t, overrides = {}) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'four-shots-'));
@@ -1595,4 +1596,106 @@ test('Cloudflare Workers free media gateway enforces HMAC/CORS/validation and st
   assert.equal(gwRange.headers.get('content-range'), 'bytes 4-11/128');
   assert.deepEqual(Buffer.from(await gwRange.arrayBuffer()), mp4.subarray(4, 12));
   assert.equal((await fetch(pickupMeta.videoUrl, { headers: { Origin: b.origin, Range: 'bytes=500-' } })).status, 416);
+});
+
+test('google-drive-auth secure helpers parse credentials, mask tokens, write private output, and ensure Drive folder', async t => {
+  const webCreds = parseCredentialsJson(JSON.stringify({ web: { client_id: 'cid-web', client_secret: 'csec-web' } }));
+  assert.deepEqual(webCreds, { clientId: 'cid-web', clientSecret: 'csec-web' });
+  const installedCreds = parseCredentialsJson(JSON.stringify({ installed: { client_id: 'cid-inst', client_secret: 'csec-inst' } }));
+  assert.deepEqual(installedCreds, { clientId: 'cid-inst', clientSecret: 'csec-inst' });
+  assert.throws(() => parseCredentialsJson(JSON.stringify({ web: { client_id: 'only-id' } })), /client_id and client_secret/);
+
+  const masked = maskSecret('1//0eSUPERSECRETTOKENVALUE1234');
+  assert.equal(masked.includes('SUPERSECRET'), false);
+  assert.match(masked, /^1\/\/0\.\.\.1234 \(len 30\)$/);
+  assert.equal(maskSecret('short'), '*** (len 5)');
+
+  const args = parseArgs(['--credentials-file', 'a.json', '--out-file', 'b.env', '--create-folder', 'photobooth-archive', '--timeout-seconds', '600', '--no-print-token']);
+  assert.equal(args.credentialsFile, 'a.json');
+  assert.equal(args.outFile, 'b.env');
+  assert.equal(args.createFolder, 'photobooth-archive');
+  assert.equal(args.timeoutSeconds, 600);
+  assert.equal(args.noPrintToken, true);
+
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'drive-auth-test-'));
+  t.after(() => rm(tmpDir, { recursive: true, force: true }));
+  const envOut = await writePrivateFile(path.join(tmpDir, 'secrets.env'), {
+    GOOGLE_CLIENT_ID: 'cid-web',
+    GOOGLE_REFRESH_TOKEN: 'tok-line\r\n'
+  });
+  assert.equal(await readFile(envOut, 'utf8'), 'GOOGLE_CLIENT_ID=cid-web\nGOOGLE_REFRESH_TOKEN=tok-line\n');
+
+  const jsonOut = await writePrivateFile(path.join(tmpDir, 'secrets.json'), {
+    GOOGLE_CLIENT_ID: 'cid-web',
+    GOOGLE_DRIVE_FOLDER_ID: 'folder12345'
+  });
+  assert.deepEqual(JSON.parse(await readFile(jsonOut, 'utf8')), {
+    GOOGLE_CLIENT_ID: 'cid-web',
+    GOOGLE_DRIVE_FOLDER_ID: 'folder12345'
+  });
+
+  // ensureDriveFolder reuses existing folder or creates a new one when absent.
+  const calls = [];
+  const reused = await ensureDriveFolder('access-tok', 'photobooth-archive', {
+    apiOrigin: 'https://drive.test',
+    fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), method: init?.method || 'GET' });
+      return new Response(JSON.stringify({ files: [{ id: 'existingFolderId123', name: 'photobooth-archive' }] }), { status: 200 });
+    }
+  });
+  assert.deepEqual(reused, { id: 'existingFolderId123', name: 'photobooth-archive', created: false });
+  assert.equal(calls.length, 1);
+
+  const createCalls = [];
+  const created = await ensureDriveFolder('access-tok', "team's archive", {
+    apiOrigin: 'https://drive.test',
+    fetchImpl: async (url, init) => {
+      createCalls.push({ url: String(url), method: init?.method || 'GET', body: init?.body || '' });
+      if ((init?.method || 'GET') === 'GET') return new Response(JSON.stringify({ files: [] }), { status: 200 });
+      return new Response(JSON.stringify({ id: 'newFolderId999', name: "team's archive" }), { status: 200 });
+    }
+  });
+  assert.deepEqual(created, { id: 'newFolderId999', name: "team's archive", created: true });
+  assert.equal(createCalls.length, 2);
+  assert.equal(createCalls[1].method, 'POST');
+});
+
+test('public Google OAuth branding pages (/about.html, /privacy.html, /terms.html, /info.css) serve 200 without auth, keep CSP self-only, cross-link cleanly, and leave kiosk untouched', async t => {
+  const b = await booth(t);
+  const pages = [
+    { path: '/about.html', heading: '<h1>해강고 포토부스</h1>' },
+    { path: '/privacy.html', heading: '<h1>개인정보처리방침</h1>' },
+    { path: '/terms.html', heading: '<h1>이용안내 (약관)</h1>' }
+  ];
+
+  for (const page of pages) {
+    const res = await fetch(`${b.origin}${page.path}`);
+    assert.equal(res.status, 200, `${page.path} must be public without auth`);
+    assert.match(res.headers.get('content-type') || '', /^text\/html/i);
+    const csp = res.headers.get('content-security-policy') || '';
+    assert.match(csp, /default-src 'self'/);
+    assert.match(csp, /script-src 'self'/);
+    assert.match(csp, /font-src 'self'/);
+    const html = await res.text();
+    assert.ok(html.includes('해강고 포토부스'), `${page.path} must name app`);
+    assert.ok(html.includes(page.heading), `${page.path} must include expected heading`);
+    assert.ok(html.includes('href="/info.css"'), `${page.path} must load local stylesheet`);
+    assert.ok(html.includes('href="/about.html"'), `${page.path} must link /about.html`);
+    assert.ok(html.includes('href="/privacy.html"'), `${page.path} must link /privacy.html`);
+    assert.ok(html.includes('href="/terms.html"'), `${page.path} must link /terms.html`);
+    assert.doesNotMatch(html, /(?:src|href)=["']https?:\/\//i, `${page.path} must not load external CDNs`);
+    assert.doesNotMatch(html, /@gmail\.com/i, `${page.path} must not expose personal email`);
+  }
+
+  const cssRes = await fetch(`${b.origin}/info.css`);
+  assert.equal(cssRes.status, 200);
+  assert.match(cssRes.headers.get('content-type') || '', /^text\/css/i);
+  const cssText = await cssRes.text();
+  assert.doesNotMatch(cssText, /https?:\/\//i, 'info.css must not reference external CDN URLs');
+
+  const kioskRes = await fetch(`${b.origin}/`);
+  assert.equal(kioskRes.status, 200);
+  const kioskHtml = await kioskRes.text();
+  assert.equal(kioskHtml.includes('/privacy.html'), false, 'kiosk UI must remain free of web footer links');
+  assert.equal(kioskHtml.includes('/terms.html'), false, 'kiosk UI must remain free of web footer links');
 });

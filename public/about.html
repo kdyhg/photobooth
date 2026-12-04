@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>해강고 포토부스 소개</title>
+  <meta name="description" content="학교 행사·축제 현장에서 운영하는 해강고 포토부스 웹 앱 소개 및 데이터·운영 안내입니다.">
+  <link rel="stylesheet" href="/info.css">
+</head>
+<body>
+  <header class="info-header">
+    <div class="info-header-inner">
+      <a class="brand" href="/about.html">해강고 포토부스</a>
+      <nav class="info-nav" aria-label="안내 메뉴">
+        <a href="/about.html" aria-current="page">서비스 소개</a>
+        <a href="/privacy.html">개인정보처리방침</a>
+        <a href="/terms.html">이용안내</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="info-main">
+    <article class="info-card">
+      <h1>해강고 포토부스</h1>
+      <p class="lead">
+        학교 행사와 축제 현장에서 태블릿(iPad) 및 연결 카메라로 네컷 사진과 짧은 무음 타임랩스 영상을 촬영하고,
+        현장 QR 코드로 참가자가 직접 내려받을 수 있게 돕는 웹 앱입니다.
+      </p>
+
+      <h2>주요 기능</h2>
+      <ul>
+        <li>현장 iPad(또는 연결된 iPhone 원격 카메라)로 4컷 또는 6컷 촬영 후 네컷 사진(PNG)과 무음 타임랩스 영상(MP4/WebM)을 브라우저에서 합성합니다.</li>
+        <li>촬영이 끝나면 무작위 수령 링크와 QR 코드를 발급해 참가자가 본인 휴대폰에서 사진과 영상을 내려받을 수 있습니다.</li>
+        <li>마이크(음성 녹음)는 사용하지 않으며, 참가자는 별도의 회원가입이나 Google 로그인 없이 이용합니다.</li>
+      </ul>
+
+      <h2>사진·영상 저장 및 Google Drive 연동</h2>
+      <ul>
+        <li>기본 운영 구성에서는 완성된 사진·무음 영상을 Supabase 비공개 스토리지(Private Storage)에 저장하고, 수령 링크 발급과 만료 관리를 위한 최소 메타데이터(무작위 토큰, 저장 경로·파일 식별자, 생성·만료 시각 등)를 Supabase 데이터베이스에 기록합니다.</li>
+        <li>운영자가 Google Drive 보관과 Cloudflare Workers 전송 게이트웨이를 추가로 설정해 활성화한 경우, 완성된 사진·무음 영상을 운영자가 지정한 Google Drive 비공개 폴더에 보관하고 서명된 단기 권한 토큰으로 수령 페이지에 전달할 수 있습니다.</li>
+        <li>Google OAuth 권한 승인은 현장 운영자(관리자)만 수행하며, 참가자에게 Google 로그인을 요구하지 않습니다.</li>
+      </ul>
+
+      <div class="notice-box">
+        <strong>QR 수령 링크와 보관 기간 안내</strong><br>
+        수령용 QR 링크는 별도 로그인 없이 해당 링크를 가진 누구나 만료 전까지 내려받을 수 있으며, 기본 24시간이 지나면 링크 접근이 차단됩니다.
+        단, Google Drive 보관이 활성화된 상태에서 운영자 지정 Drive 폴더에 저장된 행사 원본 파일은 24시간 링크 만료 시 자동 삭제되지 않으며, 운영자가 직접 정리·삭제할 때까지 유지됩니다.
+      </div>
+
+      <h2>관련 안내 문서</h2>
+      <ul>
+        <li><a href="/privacy.html">개인정보처리방침</a> — 처리하는 데이터, Google Drive 권한 사용 범위, 보관 기간 및 삭제 문의 방법</li>
+        <li><a href="/terms.html">이용안내(약관)</a> — 현장 이용 시 유의사항, QR 공유 주의 및 운영 기준</li>
+      </ul>
+
+      <p class="meta-note">
+        운영 주소: https://photobooth-hg.vercel.app · 데이터 삭제 및 운영 문의: 행사 현장 포토부스 운영 담당자(담당 교사/운영진)<br>
+        이 페이지는 웹 앱의 실제 기능을 설명하는 운영 안내 문서이며, 학교의 공식 법률 정책이나 별도 법적 준수 인증을 의미하지 않습니다.
+      </p>
+    </article>
+  </main>
+
+  <footer class="info-footer">
+    <div class="info-footer-links">
+      <a href="/about.html">서비스 소개</a>
+      <a href="/privacy.html">개인정보처리방침</a>
+      <a href="/terms.html">이용안내</a>
+    </div>
+    <div>해강고 포토부스 · 최종 업데이트 2026-12-04</div>
+  </footer>
+</body>
+</html>
