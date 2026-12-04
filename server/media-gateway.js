@@ -123,7 +123,7 @@ export function createMediaGatewayClient({
   }
 
   async function checkHealth({ timeoutMs = 4500 } = {}) {
-    const endpoint = `${baseOrigin}${basePath}/health`;
+    const endpoint = `${baseOrigin}${basePath}/healthz`;
     const started = now();
     try {
       const response = await fetchImpl(endpoint, {

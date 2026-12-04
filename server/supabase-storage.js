@@ -5,7 +5,7 @@ import { pipeline } from 'node:stream/promises';
 const SIGNAL_KEY = /^[a-f0-9]{32}-(meta|claim|box-host|box-sender)$/;
 const BUCKET_NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
-const DEFAULT_SIGNAL_TTL_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_SIGNAL_TTL_MS = 4 * 60 * 60 * 1000;
 
 export const videoExtension = type => (type === 'video/mp4' ? 'mp4' : 'webm');
 
