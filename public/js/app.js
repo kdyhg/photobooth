@@ -738,10 +738,146 @@ window.addEventListener('pagehide', () => {
 });
 window.addEventListener('beforeunload', event => { if (capturing || screen === 'processing') { event.preventDefault(); event.returnValue = ''; } });
 
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n >= 1024 ** 3) return `${(n / (1024 ** 3)).toFixed(2)} GB`;
+  if (n >= 1024 ** 2) return `${(n / (1024 ** 2)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${n} B`;
+}
+
+function renderOpsDashboard(data = null, errorMessage = '') {
+  const localTeams = Number(settings.totalTeams) || 0;
+  $('#ops-local-teams').textContent = `${localTeams}팀`;
+  const badgesEl = $('#ops-badges');
+  badgesEl.replaceChildren();
+  const warningsEl = $('#ops-warnings');
+  warningsEl.replaceChildren();
+  warningsEl.hidden = true;
+  $('#ops-retry-archives').hidden = true;
+
+  if (!session.paired) {
+    $('#ops-today-teams').textContent = '-';
+    $('#ops-active-links').textContent = '운영 PIN 연결 필요';
+    $('#ops-generated-bytes').textContent = '-';
+    $('#ops-avg-bytes').textContent = '연결 후 표시돼요';
+    $('#ops-archive-status').textContent = '-';
+    $('#ops-archive-sub').textContent = '연결 후 표시돼요';
+    $('#ops-drive-quota').textContent = '-';
+    $('#ops-drive-projected').textContent = '연결 후 표시돼요';
+    $('#ops-transfer-bytes').textContent = '-';
+    $('#ops-status').textContent = '먼저 ‘기기 연결’ 탭에서 운영 PIN을 연결해 주세요.';
+    return;
+  }
+
+  if (errorMessage) {
+    $('#ops-status').textContent = errorMessage;
+    return;
+  }
+  if (!data) {
+    $('#ops-status').textContent = '서버 운영 현황을 불러오고 있어요...';
+    return;
+  }
+
+  const badgeSpecs = [
+    { text: `저장소: ${data.storageMode}`, active: true },
+    { text: data.primaryMediaStorage === 'drive' ? (data.drivePrimaryActive ? 'Drive 원본 보관: 활성' : 'Drive 원본 보관: OAuth 필요') : (data.driveConfigured ? 'Drive 선택 백업: 활성' : 'Drive: 미설정'), active: data.driveConfigured },
+    { text: data.gatewayEnabled ? '전송 게이트웨이: 활성' : '전송 게이트웨이: 미설정', active: data.gatewayEnabled }
+  ];
+  for (const spec of badgeSpecs) {
+    const chip = document.createElement('span');
+    chip.className = 'ops-badge';
+    chip.dataset.active = String(!!spec.active);
+    chip.textContent = spec.text;
+    badgesEl.append(chip);
+  }
+
+  if (Array.isArray(data.warnings) && data.warnings.length) {
+    for (const w of data.warnings) {
+      const item = document.createElement('div');
+      item.className = 'ops-warning';
+      item.dataset.level = w.level || 'warn';
+      item.textContent = w.message;
+      warningsEl.append(item);
+    }
+    warningsEl.hidden = false;
+  }
+
+  $('#ops-today-teams').textContent = `${data.todayTeams || 0}팀`;
+  $('#ops-active-links').textContent = `${data.todayKst} · 유효 QR ${data.activeTeams || 0}건`;
+
+  const totalGen = (Number(data.totalFinalPhotoBytes) || 0) + (Number(data.totalFinalVideoBytes) || 0);
+  $('#ops-generated-bytes').textContent = formatBytes(totalGen);
+  $('#ops-avg-bytes').textContent = data.avgBytesPerTeam > 0
+    ? `사진 ${formatBytes(data.totalFinalPhotoBytes)} · 영상 ${formatBytes(data.totalFinalVideoBytes)} · 평균 ${formatBytes(data.avgBytesPerTeam)}/팀`
+    : (data.migration002Applied === false ? '002 마이그레이션 적용 후 측정' : '측정된 완성 파일 없음');
+
+  $('#ops-archive-status').textContent = `완료 ${data.archivedCount || 0} · 대기 ${data.pendingArchiveCount || 0} · 실패 ${data.failedArchiveCount || 0}`;
+  $('#ops-archive-sub').textContent = data.primaryMediaStorage === 'drive' ? 'Drive 원본 보관 기준' : '현재 기본 저장소 유지 모드';
+
+  const hasBacklog = (data.pendingArchiveCount || 0) + (data.failedArchiveCount || 0) > 0;
+  $('#ops-retry-archives').hidden = !(data.drivePrimaryActive && hasBacklog);
+
+  const q = data.driveQuota || {};
+  if (!q.configured) {
+    $('#ops-drive-quota').textContent = '미설정';
+    $('#ops-drive-projected').textContent = 'Drive OAuth 4종 설정 시 실측 표시';
+  } else if (q.errorCode) {
+    $('#ops-drive-quota').textContent = '조회 실패';
+    $('#ops-drive-projected').textContent = `오류 코드: ${q.errorCode}`;
+  } else if (q.limit && q.remaining !== null && q.remaining !== undefined) {
+    $('#ops-drive-quota').textContent = `${formatBytes(q.remaining)} / ${formatBytes(q.limit)}`;
+    $('#ops-drive-projected').textContent = q.projectedTeamsRemaining !== null
+      ? `예상 잔여 약 ${q.projectedTeamsRemaining.toLocaleString('ko-KR')}팀 (${q.projectionBasis === 'measured' ? '실측 평균' : '4.5MB 기준'})`
+      : `사용 중 ${formatBytes(q.usage)}`;
+  } else {
+    $('#ops-drive-quota').textContent = `사용 ${formatBytes(q.usage)}`;
+    $('#ops-drive-projected').textContent = '총 한도 제한 없음/미제공';
+  }
+
+  $('#ops-transfer-bytes').textContent = formatBytes(data.approxTransferBytes || 0);
+  $('#ops-status').textContent = `마지막 확인: ${new Date().toLocaleTimeString('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', second: '2-digit' })} · ${data.transferNote || ''}`;
+}
+
+async function loadOpsStats({ force = false } = {}) {
+  if (!session.paired) { renderOpsDashboard(); return; }
+  const btn = $('#ops-refresh');
+  btn.disabled = true;
+  renderOpsDashboard(null);
+  try {
+    const response = await fetch(`/api/ops/stats${force ? '?refresh=1' : ''}`, { cache: 'no-store' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `운영 현황을 불러오지 못했어요(HTTP ${response.status}).`);
+    renderOpsDashboard(data);
+  } catch (error) {
+    renderOpsDashboard(null, error.message || '운영 현황을 불러오지 못했어요.');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+$('#ops-refresh').addEventListener('click', () => loadOpsStats({ force: true }));
+$('#ops-retry-archives').addEventListener('click', async () => {
+  const btn = $('#ops-retry-archives');
+  btn.disabled = true;
+  try {
+    const response = await fetch('/api/ops/retry-archives', { method: 'POST' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || '보관 재시도에 실패했어요.');
+    toast(`보관 재시도: 시도 ${data.attempted}건 · 완료 ${data.archived}건 · 실패 ${data.failed}건`);
+    await loadOpsStats({ force: false });
+  } catch (error) {
+    toast(error.message || '보관 재시도에 실패했어요.');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 function settingsTab(tab) {
   document.querySelectorAll('[data-settings-tab]').forEach(button => button.setAttribute('aria-selected',String(button.dataset.settingsTab === tab)));
   document.querySelectorAll('[data-settings-panel]').forEach(panel => { panel.hidden = panel.dataset.settingsPanel !== tab; });
   if (tab === 'remote') renderRemoteUI(remoteCamera.getState());
+  if (tab === 'ops') loadOpsStats({ force: false });
 }
 document.querySelectorAll('[data-settings-tab]').forEach(button => button.addEventListener('click', () => settingsTab(button.dataset.settingsTab)));
 $('#settings-dialog').addEventListener('close', () => {

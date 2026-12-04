@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,7 +11,9 @@ import { fileStorage, blobStorage, supabaseStorage, selectCloudStorage } from '.
 import jsQR from 'jsqr';
 import { PNG } from 'pngjs';
 import { createDriveBackup } from '../server/drive-backup.js';
+import { createMediaGatewayClient } from '../server/media-gateway.js';
 import { parseIceServers, DEFAULT_STUN_SERVERS } from '../server/signaling.js';
+import { createGatewayHandler, resetGatewayTokenCacheForTests } from '../workers/media-gateway/src/index.js';
 
 async function booth(t, overrides = {}) {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), 'four-shots-'));
@@ -941,7 +945,7 @@ test('Supabase free-tier backend handles signed direct media, atomic signaling, 
 
   // Also verify legacy JWT key works cleanly (sends both apikey and Authorization: Bearer).
   const legacyStorage = await supabaseStorage({ url: supabaseOrigin, key: legacyJwt });
-  assert.deepEqual(await legacyStorage.healthCheck(), { ok: true, mode: 'supabase' });
+  assert.deepEqual(await legacyStorage.healthCheck(), { ok: true, mode: 'supabase', migration002Applied: true });
 
   const shared = { storage, secret: 'supabase-free-tier-secret-0123456789' };
   const instanceA = await booth(t, shared);
@@ -957,7 +961,10 @@ test('Supabase free-tier backend handles signed direct media, atomic signaling, 
   const sess = await (await fetch(`${instanceA.origin}/api/session`, { headers: { Cookie: instanceA.cookie } })).json();
   assert.equal(sess.uploadMode, 'supabase');
   assert.deepEqual(await (await fetch(`${instanceA.origin}/healthz`)).json(), { ok: true, mode: 'supabase' });
-  assert.deepEqual(await (await fetch(`${instanceA.origin}/healthz?deep=1`)).json(), { ok: true, mode: 'supabase' });
+  const deepHealth = await (await fetch(`${instanceA.origin}/healthz?deep=1`)).json();
+  assert.equal(deepHealth.ok, true);
+  assert.equal(deepHealth.mode, 'supabase');
+  assert.equal(deepHealth.migration002Applied, true);
   assert.equal((await fetch(`${instanceA.origin}/api/blob-upload`, { method: 'POST', headers: { Origin: instanceA.origin, Cookie: instanceA.cookie } })).status, 404);
 
   // Direct signed photo upload -> complete -> QR pickup -> PNG download across stateless instances.
@@ -1079,4 +1086,513 @@ test('Supabase free-tier backend handles signed direct media, atomic signaling, 
 
   // Confirm ZERO Vercel Blob requests were ever made throughout the entire Supabase run!
   assert.equal(blobTrapHits, 0, 'Supabase mode must make ZERO @vercel/blob calls');
+});
+
+function createMockDriveWireServer() {
+  const files = new Map();
+  const resumableSessions = new Map();
+  let idSeq = 0;
+  let tokenCount = 0;
+  let failUploads = false;
+  let rateLimitOnce = false;
+  let expireTokenOnce = false;
+  let quota = { limit: String(15 * 1024 ** 3), usage: String(13 * 1024 ** 3), usageInDrive: String(12 * 1024 ** 3), usageInDriveTrash: '0' };
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks);
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+
+      if (url.pathname === '/oauth/token') {
+        tokenCount += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ access_token: `drive-tok-${tokenCount}`, expires_in: 3600 }));
+        return;
+      }
+
+      if (req.method === 'PUT' && url.pathname.startsWith('/resumable/')) {
+        const sid = url.pathname.slice('/resumable/'.length);
+        const session = resumableSessions.get(sid);
+        if (!session) { res.writeHead(404); res.end(); return; }
+        const fileId = `drivefile_${String(++idSeq).padStart(8, '0')}`;
+        files.set(fileId, { id: fileId, name: session.name, mimeType: session.contentType, bytes: raw, appProperties: session.appProperties || {} });
+        resumableSessions.delete(sid);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: fileId, size: String(raw.length) }));
+        return;
+      }
+
+      if (!String(req.headers.authorization || '').startsWith('Bearer drive-tok-')) {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Unauthorized' } }));
+        return;
+      }
+      if (expireTokenOnce) {
+        expireTokenOnce = false;
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Expired token' } }));
+        return;
+      }
+      if (rateLimitOnce) {
+        rateLimitOnce = false;
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { errors: [{ reason: 'userRateLimitExceeded' }], message: 'Rate limit' } }));
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/drive/v3/about') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ storageQuota: quota }));
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname === '/drive/v3/files') {
+        const q = url.searchParams.get('q') || '';
+        const keyMatch = /value='([^']+)'/.exec(q);
+        if (keyMatch) {
+          const found = [...files.values()].filter(f => f.appProperties?.boothKey === keyMatch[1]);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ files: found.map(f => ({ id: f.id, size: String(f.bytes.length) })) }));
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ files: [{ id: 'day_folder_0001' }] }));
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/drive/v3/files') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'day_folder_0001' }));
+        return;
+      }
+
+      if (req.method === 'POST' && url.pathname === '/upload/drive/v3/files') {
+        if (failUploads) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: { message: 'Temporary Drive failure' } }));
+          return;
+        }
+        if (url.searchParams.get('uploadType') === 'resumable') {
+          const meta = JSON.parse(raw.toString('utf8'));
+          const sid = `sess-${++idSeq}`;
+          resumableSessions.set(sid, {
+            name: meta.name,
+            appProperties: meta.appProperties,
+            contentType: req.headers['x-upload-content-type'] || 'application/octet-stream'
+          });
+          const origin = `http://127.0.0.1:${server.address().port}`;
+          res.writeHead(200, { Location: `${origin}/resumable/${sid}` });
+          res.end();
+          return;
+        }
+        // Multipart upload parsing
+        const ct = String(req.headers['content-type'] || '');
+        const bMatch = /boundary=([^\s;]+)/.exec(ct);
+        const boundary = `--${bMatch[1]}`;
+        const firstSep = raw.indexOf('\r\n\r\n');
+        const nextBoundary = raw.indexOf(`\r\n${boundary}`, firstSep);
+        const meta = JSON.parse(raw.subarray(firstSep + 4, nextBoundary).toString('utf8'));
+        const secondHeaderEnd = raw.indexOf('\r\n\r\n', nextBoundary);
+        const endBoundary = raw.lastIndexOf(`\r\n${boundary}--`);
+        const fileBytes = raw.subarray(secondHeaderEnd + 4, endBoundary);
+        const mediaCtMatch = /Content-Type:\s*([^\r\n]+)/i.exec(raw.subarray(nextBoundary, secondHeaderEnd).toString('utf8'));
+        const fileId = `drivefile_${String(++idSeq).padStart(8, '0')}`;
+        files.set(fileId, {
+          id: fileId,
+          name: meta.name,
+          mimeType: mediaCtMatch?.[1]?.trim() || 'application/octet-stream',
+          bytes: Buffer.from(fileBytes),
+          appProperties: meta.appProperties || {}
+        });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: fileId, size: String(fileBytes.length) }));
+        return;
+      }
+
+      if (req.method === 'GET' && url.pathname.startsWith('/drive/v3/files/')) {
+        const fileId = decodeURIComponent(url.pathname.slice('/drive/v3/files/'.length));
+        const item = files.get(fileId);
+        if (!item) { res.writeHead(404); res.end(); return; }
+        if (url.searchParams.get('alt') === 'media') {
+          const range = req.headers.range;
+          if (range) {
+            const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+            const start = match?.[1] ? Number(match[1]) : 0;
+            const end = match?.[2] ? Math.min(Number(match[2]), item.bytes.length - 1) : item.bytes.length - 1;
+            if (!match || start >= item.bytes.length || start > end) {
+              res.writeHead(416, { 'content-range': `bytes */${item.bytes.length}` });
+              res.end();
+              return;
+            }
+            const slice = item.bytes.subarray(start, end + 1);
+            res.writeHead(206, {
+              'content-type': item.mimeType,
+              'content-range': `bytes ${start}-${end}/${item.bytes.length}`,
+              'content-length': String(slice.length),
+              'accept-ranges': 'bytes'
+            });
+            res.end(slice);
+            return;
+          }
+          res.writeHead(200, { 'content-type': item.mimeType, 'content-length': String(item.bytes.length), 'accept-ranges': 'bytes' });
+          res.end(item.bytes);
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: item.id, size: String(item.bytes.length), mimeType: item.mimeType }));
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  return {
+    server,
+    files,
+    get tokenCount() { return tokenCount; },
+    set failUploads(v) { failUploads = v; },
+    set rateLimitOnce(v) { rateLimitOnce = v; },
+    set expireTokenOnce(v) { expireTokenOnce = v; },
+    set quota(v) { quota = v; }
+  };
+}
+
+test('Google Drive primary archive preserves staging on failure, deletes staging only after confirmed Drive ID, streams Range/HEAD, never deletes Drive on 24h expiry, and exposes ops stats', async t => {
+  const mockDriveSrv = createMockDriveWireServer();
+  await new Promise(resolve => mockDriveSrv.server.listen(0, '127.0.0.1', resolve));
+  const driveOrigin = `http://127.0.0.1:${mockDriveSrv.server.address().port}`;
+  t.after(() => new Promise(resolve => mockDriveSrv.server.close(resolve)));
+
+  const driveClient = createDriveBackup({
+    env: driveEnv,
+    oauthUrl: `${driveOrigin}/oauth/token`,
+    apiOrigin: driveOrigin,
+    retryDelay: async () => {}
+  });
+
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), 'four-shots-drive-primary-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const baseStorage = await fileStorage(dataDir);
+  const events = [];
+  const tracedStorage = {
+    ...baseStorage,
+    async saveMetadata(id, meta) {
+      if (meta.photoStorage === 'drive' && meta.photoDriveId) events.push(`meta-drive:${meta.photoDriveId}`);
+      return baseStorage.saveMetadata(id, meta);
+    },
+    async removeStagingObject(objPath) {
+      events.push(`remove-staging:${objPath}`);
+      return baseStorage.removeStagingObject(objPath);
+    }
+  };
+
+  const bgJobs = [];
+  const b = await booth(t, {
+    storage: tracedStorage,
+    driveBackup: driveClient,
+    primaryMediaStorage: 'drive',
+    scheduleBackground: job => bgJobs.push(job)
+  });
+
+  // 1) Initial Drive failure retains staging file intact, marks failed, and serves staging fallback cleanly.
+  mockDriveSrv.failUploads = true;
+  const uploadId = 'drive-primary-team-0001';
+  const photoRes = await b.upload(uploadId, { headers: { 'X-Expect-Video': '1' } });
+  assert.equal(photoRes.status, 201);
+  const photo = await photoRes.json();
+  const id = photo.url.split('/').at(-1);
+  await Promise.all(bgJobs.splice(0));
+
+  const failedMeta = await tracedStorage.readMetadata(id);
+  assert.equal(failedMeta.archiveStatus, 'failed');
+  assert.equal(failedMeta.photoStorage, 'file');
+  assert.ok(await tracedStorage.readImage(id), 'staging PNG must remain intact after Drive failure');
+  assert.equal((await fetch(`${b.origin}/p/${id}/image`)).status, 200, 'staging fallback must still serve photo');
+
+  // Upload video too while Drive is failing.
+  const mp4 = Buffer.alloc(128); mp4.write('ftyp', 4); mp4.write('isom', 8);
+  assert.equal((await fetch(`${b.origin}/api/videos`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: b.cookie, 'Content-Type': 'video/mp4', 'X-Upload-Id': uploadId },
+    body: mp4
+  })).status, 201);
+  await Promise.all(bgJobs.splice(0));
+
+  // Unauthenticated /api/ops/stats is rejected (401).
+  assert.equal((await fetch(`${b.origin}/api/ops/stats`)).status, 401);
+
+  // Paired /api/ops/stats shows failed archive backlog + Drive low-quota warning (<15% left: 2GB/15GB).
+  const opsBefore = await (await fetch(`${b.origin}/api/ops/stats`, { headers: { Cookie: b.cookie } })).json();
+  assert.equal(opsBefore.failedArchiveCount, 1);
+  assert.equal(opsBefore.todayTeams, 1);
+  assert.ok(opsBefore.totalFinalPhotoBytes > 0);
+  assert.equal(opsBefore.totalFinalVideoBytes, 128);
+  assert.equal(opsBefore.driveQuota.remaining, 2 * 1024 ** 3);
+  assert.ok(opsBefore.warnings.some(w => w.code === 'ARCHIVE_FAILED_BACKLOG'));
+  assert.ok(opsBefore.warnings.some(w => w.code === 'DRIVE_QUOTA_LOW'));
+
+  // 2) Recover Drive (with 401 refresh + 403 rateLimit retry) and trigger operator retry.
+  mockDriveSrv.failUploads = false;
+  mockDriveSrv.expireTokenOnce = true;
+  mockDriveSrv.rateLimitOnce = true;
+  const retryRes = await fetch(`${b.origin}/api/ops/retry-archives`, { method: 'POST', headers: { Origin: b.origin, Cookie: b.cookie } });
+  assert.equal(retryRes.status, 200);
+  assert.deepEqual(await retryRes.json(), { attempted: 1, archived: 1, failed: 0 });
+  assert.ok(mockDriveSrv.tokenCount >= 2, '401 must trigger OAuth token refresh');
+
+  // Verify strict ordering: confirmed Drive ID persisted BEFORE temporary staging removal.
+  const metaIdx = events.findIndex(e => e.startsWith('meta-drive:'));
+  const removeIdx = events.findIndex(e => e.startsWith('remove-staging:photos/'));
+  assert.ok(metaIdx >= 0 && removeIdx > metaIdx, `Expected meta-drive before remove-staging, got ${JSON.stringify(events)}`);
+  assert.equal(await tracedStorage.readImage(id), null, 'staging PNG deleted after Drive archive');
+  assert.equal(await tracedStorage.readVideo(id, 'video/mp4'), null, 'staging MP4 deleted after Drive archive');
+  assert.equal(mockDriveSrv.files.size, 2, 'photo and timelapse archived in Drive');
+
+  // 3) Participant /api/photos/:id never leaks Drive IDs or internal archive fields.
+  const publicMeta = await (await fetch(`${b.origin}/api/photos/${id}`)).json();
+  assert.equal(publicMeta.photoDriveId, undefined);
+  assert.equal(publicMeta.videoDriveId, undefined);
+  assert.equal(publicMeta.archiveStatus, undefined);
+
+  // 4) Streaming Drive download + HEAD + Range 206/416 work privately through server proxy.
+  const headVid = await fetch(`${b.origin}/p/${id}/video`, { method: 'HEAD' });
+  assert.equal(headVid.status, 200);
+  assert.equal(headVid.headers.get('content-length'), '128');
+  assert.equal(headVid.headers.get('accept-ranges'), 'bytes');
+
+  const partialVid = await fetch(`${b.origin}/p/${id}/video`, { headers: { Range: 'bytes=4-11' } });
+  assert.equal(partialVid.status, 206);
+  assert.equal(partialVid.headers.get('content-range'), 'bytes 4-11/128');
+  assert.deepEqual(Buffer.from(await partialVid.arrayBuffer()), mp4.subarray(4, 12));
+  assert.equal((await fetch(`${b.origin}/p/${id}/video`, { headers: { Range: 'bytes=500-' } })).status, 416);
+
+  const imgStream = await fetch(`${b.origin}/p/${id}/image?download=1`);
+  assert.equal(imgStream.status, 200);
+  assert.match(imgStream.headers.get('content-disposition'), /^attachment; filename="our-four-moments-\d{8}-\d{4}\.png"$/);
+  const expectedPng = await readFile(new URL('../public/templates/strip-overlay.png', import.meta.url));
+  assert.deepEqual(Buffer.from(await imgStream.arrayBuffer()), expectedPng);
+
+  // 5) 24h link expiration blocks access and deletes local metadata ONLY — NEVER deletes Drive originals!
+  const archivedMeta = await tracedStorage.readMetadata(id);
+  await tracedStorage.saveMetadata(id, { ...archivedMeta, expiresAt: Date.now() - 1000 });
+  assert.equal((await fetch(`${b.origin}/p/${id}/image`)).status, 404);
+  assert.equal((await fetch(`${b.origin}/api/photos/${id}`)).status, 404);
+  assert.equal(mockDriveSrv.files.size, 2, 'historical Google Drive copies must NEVER be deleted on 24h link expiry');
+
+  // 6) Drive-primary configured WITHOUT Drive OAuth honestly reports DRIVE_CONFIG_MISSING on /healthz?deep=1 and retains staging.
+  const missingDriveBooth = await booth(t, { primaryMediaStorage: 'drive', driveBackup: createDriveBackup({ env: {} }) });
+  const deep503 = await fetch(`${missingDriveBooth.origin}/healthz?deep=1`);
+  assert.equal(deep503.status, 503);
+  assert.equal((await deep503.json()).code, 'DRIVE_CONFIG_MISSING');
+  const opsMissing = await (await fetch(`${missingDriveBooth.origin}/api/ops/stats`, { headers: { Cookie: missingDriveBooth.cookie } })).json();
+  assert.ok(opsMissing.warnings.some(w => w.code === 'DRIVE_CONFIG_MISSING'));
+});
+
+test('Supabase 001-only schema gracefully falls back without crashing and migration 002 SQL is additive/idempotent', async t => {
+  const sql002 = await readFile(new URL('../supabase/migrations/002_drive_archive_ops.sql', import.meta.url), 'utf8');
+  assert.match(sql002, /ADD COLUMN IF NOT EXISTS photo_bytes/i);
+  assert.match(sql002, /ADD COLUMN IF NOT EXISTS photo_drive_id/i);
+  assert.match(sql002, /CREATE INDEX IF NOT EXISTS/i);
+  assert.match(sql002, /ENABLE ROW LEVEL SECURITY/i);
+  assert.match(sql002, /REVOKE ALL ON TABLE public\.booth_photos FROM PUBLIC, anon, authenticated/i);
+
+  const photos = new Map();
+  const srv = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      if (url.pathname === '/storage/v1/bucket/photobooth') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ id: 'photobooth', public: false }));
+        return;
+      }
+      if (url.pathname === '/rest/v1/booth_signals') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify([]));
+        return;
+      }
+      if (url.pathname === '/rest/v1/booth_photos') {
+        const select = url.searchParams.get('select') || '';
+        if (req.method === 'GET' && /archive_status|photo_bytes/.test(select)) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: '42703', message: 'column booth_photos.archive_status does not exist' }));
+          return;
+        }
+        if (req.method === 'POST') {
+          const row = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if ('archive_status' in row || 'photo_bytes' in row) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ code: 'PGRST204', message: "Could not find the 'photo_bytes' column of 'booth_photos'" }));
+            return;
+          }
+          photos.set(row.id, row);
+          res.writeHead(201); res.end(); return;
+        }
+        if (req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify([...photos.values()]));
+          return;
+        }
+      }
+      res.writeHead(404); res.end();
+    });
+  });
+  await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${srv.address().port}`;
+  t.after(() => new Promise(resolve => srv.close(resolve)));
+
+  const storage = await supabaseStorage({ url: origin, key: 'sb_secret_compat_001_only_test' });
+  const b = await booth(t, { storage });
+  const deep = await (await fetch(`${b.origin}/healthz?deep=1`)).json();
+  assert.equal(deep.ok, true);
+  assert.equal(deep.migration002Applied, false);
+
+  await storage.saveMetadata('d'.repeat(64), { createdAt: Date.now(), expiresAt: Date.now() + 86400000, width: 600, height: 1800, videoStatus: 'none', photoBytes: 1234 });
+  const loaded = await storage.readMetadata('d'.repeat(64));
+  assert.equal(loaded.width, 600);
+
+  const ops = await (await fetch(`${b.origin}/api/ops/stats`, { headers: { Cookie: b.cookie } })).json();
+  assert.equal(ops.migration002Applied, false);
+  assert.equal(ops.todayTeams, 1);
+  assert.ok(ops.warnings.some(w => w.code === 'MIGRATION_002_PENDING'));
+});
+
+test('Cloudflare Workers free media gateway enforces HMAC/CORS/validation and streams Drive uploads/downloads with zero large bytes through Vercel', async t => {
+  resetGatewayTokenCacheForTests();
+  const mockDriveSrv = createMockDriveWireServer();
+  await new Promise(resolve => mockDriveSrv.server.listen(0, '127.0.0.1', resolve));
+  const driveOrigin = `http://127.0.0.1:${mockDriveSrv.server.address().port}`;
+  t.after(() => new Promise(resolve => mockDriveSrv.server.close(resolve)));
+
+  const gatewaySecret = 'gateway-shared-hmac-secret-at-least-32-chars-0001';
+  const gatewayHandler = createGatewayHandler({ fetchImpl: globalThis.fetch });
+  let allowedOrigin = '';
+
+  // Host the real Cloudflare Worker handler behind a local Node HTTP bridge for real browser/fetch wire testing.
+  const workerEnv = () => ({
+    ALLOWED_ORIGIN: allowedOrigin,
+    MEDIA_GATEWAY_SECRET: gatewaySecret,
+    GOOGLE_CLIENT_ID: driveEnv.GOOGLE_CLIENT_ID,
+    GOOGLE_CLIENT_SECRET: driveEnv.GOOGLE_CLIENT_SECRET,
+    GOOGLE_REFRESH_TOKEN: driveEnv.GOOGLE_REFRESH_TOKEN,
+    GOOGLE_DRIVE_FOLDER_ID: driveEnv.GOOGLE_DRIVE_FOLDER_ID,
+    GOOGLE_OAUTH_URL: `${driveOrigin}/oauth/token`,
+    DRIVE_API_ORIGIN: driveOrigin
+  });
+  const gatewayServer = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = chunks.length && !['GET', 'HEAD', 'OPTIONS'].includes(req.method) ? Buffer.concat(chunks) : undefined;
+    const url = `http://127.0.0.1:${gatewayServer.address().port}${req.url}`;
+    const webReq = new Request(url, { method: req.method, headers: req.headers, body });
+    const webRes = await gatewayHandler(webReq, workerEnv());
+    res.writeHead(webRes.status, Object.fromEntries(webRes.headers.entries()));
+    if (webRes.body) {
+      await pipeline(Readable.fromWeb(webRes.body), res);
+    } else {
+      res.end();
+    }
+  });
+  await new Promise(resolve => gatewayServer.listen(0, '127.0.0.1', resolve));
+  const gatewayOrigin = `http://127.0.0.1:${gatewayServer.address().port}`;
+  t.after(() => new Promise(resolve => gatewayServer.close(resolve)));
+
+  const driveClient = createDriveBackup({
+    env: driveEnv,
+    oauthUrl: `${driveOrigin}/oauth/token`,
+    apiOrigin: driveOrigin,
+    retryDelay: async () => {}
+  });
+  const gatewayClient = createMediaGatewayClient({ url: gatewayOrigin, secret: gatewaySecret });
+  const b = await booth(t, {
+    driveBackup: driveClient,
+    mediaGateway: gatewayClient,
+    primaryMediaStorage: 'drive'
+  });
+  allowedOrigin = b.origin;
+
+  // CSP includes exact gateway origin.
+  const csp = (await fetch(`${b.origin}/`)).headers.get('content-security-policy') || '';
+  assert.match(csp, new RegExp(`connect-src 'self' ${gatewayOrigin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+
+  // CORS preflight allows operating origin and rejects unrelated origin.
+  const okCors = await fetch(`${gatewayOrigin}/upload`, { method: 'OPTIONS', headers: { Origin: b.origin } });
+  assert.equal(okCors.status, 204);
+  assert.equal(okCors.headers.get('access-control-allow-origin'), b.origin);
+  assert.equal((await fetch(`${gatewayOrigin}/upload`, { method: 'OPTIONS', headers: { Origin: 'https://evil.example' } })).status, 403);
+
+  // Tampered or missing capability rejected (401).
+  assert.equal((await fetch(`${gatewayOrigin}/media?cap=bad.token`)).status, 401);
+
+  // Direct Worker -> Drive upload flow (ZERO photo/video bytes touch Vercel!).
+  const authJson = { Origin: b.origin, Cookie: b.cookie, 'Content-Type': 'application/json' };
+  const uploadId = 'gateway-direct-drive-0001';
+  const prep = await (await fetch(`${b.origin}/api/photos/prepare`, { method: 'POST', headers: authJson, body: JSON.stringify({ uploadId, expectVideo: true }) })).json();
+  assert.equal(prep.via, 'gateway');
+  assert.ok(prep.uploadUrl.startsWith(gatewayOrigin));
+
+  // Wrong endpoint for upload cap returns 403.
+  const capParam = new URL(prep.uploadUrl).searchParams.get('cap');
+  assert.equal((await fetch(`${gatewayOrigin}/media?cap=${encodeURIComponent(capParam)}`)).status, 403);
+
+  // Invalid PNG dimensions rejected at Worker before hitting Drive.
+  const badPng = PNG.sync.write(new PNG({ width: 100, height: 100 }));
+  assert.equal((await fetch(prep.uploadUrl, { method: 'PUT', headers: { Origin: b.origin, 'Content-Type': 'image/png' }, body: badPng })).status, 400);
+  assert.equal(mockDriveSrv.files.size, 0);
+
+  // Valid PNG streams directly through Worker -> Drive resumable upload and returns HMAC receipt.
+  const validPng = await readFile(new URL('../public/templates/strip-overlay.png', import.meta.url));
+  const putPhotoRes = await fetch(prep.uploadUrl, { method: 'PUT', headers: { Origin: b.origin, 'Content-Type': 'image/png' }, body: validPng });
+  assert.equal(putPhotoRes.status, 200);
+  const putPhoto = await putPhotoRes.json();
+  assert.ok(putPhoto.receipt);
+  assert.equal(putPhoto.width, 600);
+  assert.equal(putPhoto.height, 1800);
+
+  // Tampered receipt rejected by Vercel /complete (400).
+  assert.equal((await fetch(`${b.origin}/api/photos/complete`, {
+    method: 'POST', headers: authJson, body: JSON.stringify({ uploadId, expectVideo: true, receipt: `${putPhoto.receipt}x` })
+  })).status, 400);
+
+  // Valid receipt completes photo on Vercel without Vercel reading or holding the PNG binary!
+  const donePhotoRes = await fetch(`${b.origin}/api/photos/complete`, {
+    method: 'POST', headers: authJson, body: JSON.stringify({ uploadId, expectVideo: true, receipt: putPhoto.receipt })
+  });
+  assert.equal(donePhotoRes.status, 201);
+  const donePhoto = await donePhotoRes.json();
+  const photoId = donePhoto.url.split('/').at(-1);
+
+  // Direct Worker -> Drive video upload + receipt completion.
+  const prepVid = await (await fetch(`${b.origin}/api/videos/prepare`, { method: 'POST', headers: authJson, body: JSON.stringify({ uploadId, contentType: 'video/mp4' }) })).json();
+  assert.equal(prepVid.via, 'gateway');
+  assert.equal((await fetch(prepVid.uploadUrl, { method: 'PUT', headers: { Origin: b.origin, 'Content-Type': 'video/mp4' }, body: Buffer.from('not-mp4-data') })).status, 400);
+  const mp4 = Buffer.alloc(128); mp4.write('ftyp', 4); mp4.write('isom', 8);
+  const putVid = await (await fetch(prepVid.uploadUrl, { method: 'PUT', headers: { Origin: b.origin, 'Content-Type': 'video/mp4' }, body: mp4 })).json();
+  assert.equal((await fetch(`${b.origin}/api/videos/complete`, { method: 'POST', headers: authJson, body: JSON.stringify({ uploadId, contentType: 'video/mp4', receipt: putVid.receipt }) })).status, 201);
+
+  // Participant pickup receives signed Gateway URLs and downloads directly from Worker <- Drive (HEAD, 200, Range 206/416).
+  const pickupMeta = await (await fetch(`${b.origin}/api/photos/${photoId}`)).json();
+  assert.ok(pickupMeta.imageUrl.startsWith(gatewayOrigin), 'photo should download via gateway');
+  assert.ok(pickupMeta.videoUrl.startsWith(gatewayOrigin), 'video should download via gateway');
+
+  const gwImg = await fetch(pickupMeta.imageUrl, { headers: { Origin: b.origin } });
+  assert.equal(gwImg.status, 200);
+  assert.equal(gwImg.headers.get('access-control-allow-origin'), b.origin);
+  assert.equal(gwImg.headers.get('cache-control'), 'private, no-store');
+  assert.deepEqual(Buffer.from(await gwImg.arrayBuffer()), validPng);
+
+  const gwHead = await fetch(pickupMeta.videoUrl, { method: 'HEAD', headers: { Origin: b.origin } });
+  assert.equal(gwHead.status, 200);
+  assert.equal(gwHead.headers.get('content-length'), '128');
+
+  const gwRange = await fetch(pickupMeta.videoUrl, { headers: { Origin: b.origin, Range: 'bytes=4-11' } });
+  assert.equal(gwRange.status, 206);
+  assert.equal(gwRange.headers.get('content-range'), 'bytes 4-11/128');
+  assert.deepEqual(Buffer.from(await gwRange.arrayBuffer()), mp4.subarray(4, 12));
+  assert.equal((await fetch(pickupMeta.videoUrl, { headers: { Origin: b.origin, Range: 'bytes=500-' } })).status, 416);
 });

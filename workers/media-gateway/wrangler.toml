@@ -1,0 +1,19 @@
+name = "photobooth-media-gateway"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+[vars]
+# Exact operating Vercel origin allowed by CORS (no wildcard).
+ALLOWED_ORIGIN = "https://photobooth-hg.vercel.app"
+SUPABASE_BUCKET = "photobooth"
+
+# Required secrets (set via `npx wrangler secret put <NAME>`, NEVER commit):
+# - MEDIA_GATEWAY_SECRET   (same >=32-char random secret as Vercel MEDIA_GATEWAY_SECRET)
+# - GOOGLE_CLIENT_ID
+# - GOOGLE_CLIENT_SECRET
+# - GOOGLE_REFRESH_TOKEN
+# - GOOGLE_DRIVE_FOLDER_ID
+# Optional (if also streaming Supabase staging fallback through gateway):
+# - SUPABASE_URL
+# - SUPABASE_SECRET_KEY

@@ -27,7 +27,9 @@ async function putDirect(url, blob, contentType, signal, onProgress = () => {}) 
       done();
       if (xhr.status >= 200 && xhr.status < 300) {
         onProgress(1);
-        resolve();
+        let parsed = null;
+        try { parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch { /* Non-JSON response is fine. */ }
+        resolve(parsed);
       } else {
         reject(new Error(`저장소 직접 전송에 실패했어요(HTTP ${xhr.status}).`));
       }
@@ -58,8 +60,9 @@ export async function uploadPhoto(blob, uploadId, signal, expectVideo = false, o
   if (!prepared.ok) throw new Error(formatServerError(data, '사진 전송을 준비하지 못했어요.'));
   if (data.existing) return data.existing;
   if (!data.uploadUrl) throw new Error('저장소 업로드 주소를 받지 못했어요.');
-  await putDirect(data.uploadUrl, blob, 'image/png', signal, onProgress);
-  const completed = await fetch('/api/photos/complete', { method: 'POST', headers, body, signal });
+  const putResult = await putDirect(data.uploadUrl, blob, 'image/png', signal, onProgress);
+  const completeBody = JSON.stringify({ uploadId, expectVideo, ...(putResult?.receipt ? { receipt: putResult.receipt } : {}) });
+  const completed = await fetch('/api/photos/complete', { method: 'POST', headers, body: completeBody, signal });
   const result = await completed.json().catch(() => ({}));
   if (!completed.ok) throw new Error(formatServerError(result, '사진 전송을 마치지 못했어요.'));
   return result;
@@ -74,8 +77,9 @@ export async function uploadVideo(blob, uploadId, signal, onProgress = () => {})
   if (!prepared.ok) throw new Error(formatServerError(data, '영상 전송을 준비하지 못했어요.'));
   if (data.existing) return;
   if (!data.uploadUrl) throw new Error('영상 업로드 주소를 받지 못했어요.');
-  await putDirect(data.uploadUrl, blob, contentType, signal, onProgress);
-  const response = await fetch('/api/videos/complete', { method: 'POST', headers, body, signal });
+  const putResult = await putDirect(data.uploadUrl, blob, contentType, signal, onProgress);
+  const completeBody = JSON.stringify({ uploadId, contentType, kind: 'video', ...(putResult?.receipt ? { receipt: putResult.receipt } : {}) });
+  const response = await fetch('/api/videos/complete', { method: 'POST', headers, body: completeBody, signal });
   const result = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(formatServerError(result, '영상 전송을 마치지 못했어요.'));
 }

@@ -119,3 +119,22 @@ body[data-capture-state=intro] .camera-source-badge,body[data-capture-state=capt
 .sender-hint{font-size:13px;color:#fde68a;text-align:center;margin:10px 0;padding:10px 12px;border:1px solid rgba(251,191,36,.35);border-radius:8px;background:rgba(251,191,36,.08)}
 .sender-actions{margin:18px 0}
 .sender-tips{border-top:1px solid var(--line);padding-top:16px;margin-top:20px;display:flex;flex-direction:column;gap:8px}
+
+/* Operations capacity & Drive archive dashboard inside settings dialog */
+.settings-tabs{grid-template-columns:repeat(5,1fr)!important;gap:4px!important}
+.settings-tabs button{font-size:12px!important;padding:0 4px}
+.ops-header{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:10px}
+.ops-badges{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.ops-badge{font-size:10px;padding:2px 8px;border-radius:12px;border:1px solid var(--line);color:var(--muted);background:rgba(255,255,255,.04)}
+.ops-badge[data-active=true]{color:#86efac;border-color:rgba(134,239,172,.4);background:rgba(34,197,94,.1)}
+.ops-actions{display:flex;gap:6px;flex-shrink:0}
+.ops-actions .button{min-height:36px;padding:6px 10px;font-size:12px}
+.ops-warnings{display:flex;flex-direction:column;gap:6px;margin-bottom:10px}
+.ops-warning{font-size:11px;line-height:1.45;padding:8px 10px;border-radius:6px;border:1px solid rgba(251,191,36,.45);background:rgba(251,191,36,.09);color:#fde68a}
+.ops-warning[data-level=error]{border-color:rgba(248,113,113,.5);background:rgba(239,68,68,.12);color:#fca5a5}
+.ops-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:10px}
+.ops-card{border:1px solid var(--line);border-radius:8px;padding:10px;background:rgba(255,255,255,.025);display:flex;flex-direction:column;gap:4px;min-width:0}
+.ops-label{font-size:10px;color:var(--muted)}
+.ops-card strong{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ops-sub{font-size:10px;color:var(--muted);line-height:1.35}
+@media(max-height:700px) and (orientation:landscape){.ops-grid{gap:6px;margin-bottom:6px}.ops-card{padding:7px 8px;gap:2px}.ops-card strong{font-size:13px}.ops-header{margin-bottom:6px}}

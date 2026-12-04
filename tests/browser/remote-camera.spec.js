@@ -345,10 +345,10 @@ test('blocked ICE separates source metadata from received video, bounds timeouts
 
   // Wait for signaling exchange while ICE stays unable to connect.
   await expect(page.locator('#remote-detail')).toContainText('아이폰 카메라 1080×1920 · 30fps (영상 수신 대기 중)', { timeout: 10000 });
+  await expect(page.locator('#remote-detail')).toContainText('신호: 신호 교환 완료', { timeout: 10000 });
   const detailWhileConnecting = await page.locator('#remote-detail').textContent();
   expect(detailWhileConnecting).not.toContain('수신 해상도');
   expect(detailWhileConnecting).not.toContain('실제 수신');
-  expect(detailWhileConnecting).toContain('신호: 신호 교환 완료');
   expect(detailWhileConnecting).not.toMatch(/v=0|127\.0\.0\.1|[a-f0-9]{32}/);
 
   await expect(phone.locator('#sender-diag')).toContainText('신호: 신호 교환 완료', { timeout: 10000 });
