@@ -308,3 +308,35 @@ Windows WebKit의 비공개 컨텍스트는 IndexedDB Blob 커밋을 지원하�
 - **전체 브라우저 스위트(`npm run test:e2e`)**: 72개 중 **71개 통과**(Chromium 36 + WebKit 36, 20.5분). 실패 1건(`tests/browser/remote-camera.spec.js:299` Chromium)은 테스트 코드 내 650ms ICE 수집 대기 중 동기 `toContain('신호: 신호 교환 완료')` 경합이었으며, 비동기 `toContainText`로 보정한 뒤 재실행해 **2 / 2 통과**(Chromium + WebKit) 확인했습니다. 신규 브라우저 테스트는 모바일 사진 1회·영상 지연 1회 요청 및 ObjectURL 재사용/해제, 운영 현황 대시보드(로컬 vs 서버 구분·Drive 잔여 용량·경고·보관 재시도·932×600 표시)를 Chromium과 WebKit 양쪽에서 검증했습니다.
 - **화면 증거**: [운영 현황 대시보드](evidence/ops-dashboard.png) (테스트 모의 통계 데이터, 실제 학생 사진 미사용).
 - **활성 vs 준비 상태(사실 그대로 구분)**: 프로덕션 `https://photobooth-hg.vercel.app`은 현재 Supabase Free 모드로 정상 활성 상태이며 모바일 중복 전송 제거와 운영 현황 탭은 즉시 동작합니다. 다만 Google Drive OAuth 4종(`GOOGLE_*`)·`002_drive_archive_ops.sql`·`MEDIA_PRIMARY_STORAGE=drive` 및 Cloudflare Workers 게이트웨이(`MEDIA_GATEWAY_URL`/`MEDIA_GATEWAY_SECRET`)는 외부 계정/자격 증명 설정 전까지 프로덕션에서 미활성(준비 완료) 상태이며, 실제 Drive OAuth·Cloudflare 배포·실기기 iPad/iPhone 검증은 사용자 설정 완료 후 확인해야 합니다.
+
+## v2.5 실운영 활성화 및 검증 (Google Drive 주 보관 · Cloudflare Workers 게이트웨이 · 공개 브랜딩 페이지)
+
+2026-12-04 사용자 외부 무료 계정(Supabase Free, Google Cloud `photobooth-516404` / 앱명 `해강고 포토부스`, Cloudflare Free 계정 `7f1306e53cb9997500901352bac9d72b`, Vercel Production `https://photobooth-hg.vercel.app`)에 실제 무료 아키텍처를 연결·활성화하고 실배포 검증을 완료했습니다. `public/js/timelapse.js` 불변 정책(`VIDEO_TIMING = Object.freeze({ fps: 30, shotSeconds: 5, speed: 1.5, repeats: 4 })`), 무음 영상, 유료 전환 금지, 기존 키오스크 UI 및 Supabase Free 폴백은 모두 그대로 유지했습니다.
+
+### 적용 및 배포 내역
+
+- **공개 OAuth 브랜딩 페이지 및 보안 인증 스크립트 (PR #6 `3990f36`, PR #7 `ce5479d`)**: Google Auth Platform 브랜딩 요건에 맞춰 사실 기반 공개 안내 페이지(`/about.html`, `/privacy.html`, `/terms.html`, 로컬 `/info.css`)를 게시하고, Vercel Edge 정적 응답에도 strict self-only CSP 및 `X-Frame-Options: DENY`·`X-Content-Type-Options: nosniff`·`Referrer-Policy: no-referrer` 헤더를 적용했습니다. `scripts/google-drive-auth.mjs`에는 토큰 표준출력 미노출(`--out-file`), 다운로드 JSON 파싱(`--credentials-file`), 전용 폴더 자동 생성(`--create-folder`) 옵션을 추가했습니다.
+- **Google Drive 주 보관 활성화**: `photobooth-516404` 프로덕션 OAuth 승인 후 전용 폴더 `photobooth-archive`(`1-IXkuZOsVW10-vmeyUBOURS1y2AZKlZM`)를 생성하고, 실제 Google Drive API v3 토큰 갱신 및 잔여 용량 조회(약 5.49TB 잔여)를 확인했습니다.
+- **Cloudflare Workers 무료 미디어 게이트웨이 배포**: 최소 권한 3개(`account:read`, `user:read`, `workers_scripts:write` — 결제·이메일·AI·컨테이너·터널·존 권한 제외)로 `workers/media-gateway`를 무료 `workers.dev` 주소(`https://photobooth-media-gateway.kdy0123012300.workers.dev`)에 배포하고, `wrangler secret bulk`로 5개 비밀(`MEDIA_GATEWAY_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`, `GOOGLE_DRIVE_FOLDER_ID`)을 비공개 주입했습니다.
+- **Vercel Production 환경변수 반영 및 재배포**: 기존 `BOOTH_PIN`, `SESSION_SECRET`, `STORAGE_MODE=supabase`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `PUBLIC_URL`, `PHOTO_TTL_HOURS`를 유지한 채 신규 Production 전용 암호화 환경변수 7개(`MEDIA_PRIMARY_STORAGE=drive`, `GOOGLE_*` 4종, `MEDIA_GATEWAY_URL`, `MEDIA_GATEWAY_SECRET`)를 반영하고 재배포(`dpl_988FvV2CPMGny7PpJ7tJwS7TuqwG`)를 완료했습니다. 반영 완료 후 임시 로컬 비밀 파일(`vercel-production-env.json`, `vercel-production-env.env`)은 모두 삭제 확인했습니다.
+- **다운로드 통합 간극 보강 (PR #8)**: 최소 권한 구성을 위해 Worker에 Supabase 비밀키를 복제하지 않은 상태(`supabaseConfigured: false`)에서, 활성화 직전 24시간 내 Supabase에 남아 있던 기존 사진이나 폴백 레코드가 Worker로 라우팅되어 `503 GATEWAY_CONFIG_ERROR`가 나지 않도록 `server/app.js`가 `MEDIA_GATEWAY_SUPABASE_FALLBACK=1` 명시 시에만 Supabase 대상을 Worker로 보내고 기본은 기존 인증 프록시(`/p/:id/image`, `/p/:id/video`)를 유지하도록 보강했습니다(Drive 보관 완료 레코드는 계속 Worker 직접 스트리밍).
+
+### 실배포 검증 결과
+
+- **로컬 단위·통합 테스트 (`npm test`)**: **27 / 27 통과** (신규 3건: `google-drive-auth.mjs` 보안 헬퍼, 공개 브랜딩 페이지 200·CSP·상호링크·키오스크 무변경, 최소 권한 Worker에서 Supabase 스테이징 레코드 폴백 보호 회귀). Chromium 390×844 및 1180×820 뷰포트에서 공개 안내 페이지 3종의 가로 넘침 0건·콘솔 오류 0건 확인.
+- **실제 Cloudflare Worker ↔ Google Drive E2E**:
+  - `GET https://photobooth-media-gateway.kdy0123012300.workers.dev/healthz` → `200`, `{"ok":true,"gateway":"photobooth-media","driveConfigured":true,"supabaseConfigured":false}`
+  - CORS 프리플라이트: `Origin: https://photobooth-hg.vercel.app` → `204` + exact `Access-Control-Allow-Origin`, 타 출처(`https://evil.example`) → `403`
+  - 변조·만료 capability 토큰 → `401`, 비정상 PNG/MP4 페이로드 → `400`
+  - 합성 600×1800 PNG(`strip-overlay.png`, 8,250B) 및 합성 MP4(128B)를 실제 Worker `/upload` → Google Drive `photobooth-archive`로 업로드하고 HMAC 영수증 검증 후 Worker `/media`로 `GET`(원본 바이트 완전 일치·리디렉션 없음·`Cache-Control: private, no-store`), `HEAD`(정확한 `Content-Length`), `Range: bytes=4-11` → `206`(`ftypisom`), 범위 초과 `Range: bytes=500-` → `416`을 실검증한 뒤 테스트 파일 2건을 Drive에서 즉시 삭제했습니다.
+- **실제 Vercel Production (`https://photobooth-hg.vercel.app`) 공개·보안 검증**:
+  - `GET /healthz?deep=1` → `200`, `{"ok":true,"mode":"supabase","migration002Applied":true,"primaryMediaStorage":"drive","driveConfigured":true,"gatewayEnabled":true}`
+  - `GET /api/session` → `200`, `{"paired":false,"ttlHours":24,"publicUrl":"https://photobooth-hg.vercel.app","uploadMode":"supabase","primaryMediaStorage":"drive","gatewayEnabled":true,"driveConfigured":true}`
+  - `GET /` CSP `connect-src`에 정확히 `https://usihglsvhofijyrowjjp.supabase.co`와 `https://photobooth-media-gateway.kdy0123012300.workers.dev` 두 출처만 포함(`blob.vercel-storage.com` 미포함), `/sw.js`는 `four-shots-shell-v15` 유지.
+  - `/about.html`, `/privacy.html`, `/terms.html` 모두 비로그인 `200`, `text/html`, strict self-only CSP·보안 헤더·상호 링크 확인.
+  - 비인증 보호 확인: `POST /api/photos/prepare`, `POST /api/videos/prepare`, `POST /api/camera/rooms`, `POST /api/ops/retry-archives`, `GET /api/ops/stats` 모두 `401`, 미존재 `/api/photos/:id`는 `404`.
+
+### 남아 있는 검증 한계 (사실 그대로 구분)
+
+- 운영용 `BOOTH_PIN`은 보안상 채팅으로 요청·추측·변경하지 않았으므로, 프로덕션 `https://photobooth-hg.vercel.app`에서 운영 PIN 인증을 거친 실제 `/api/pair` → `/api/photos/prepare` → Worker 업로드 → `/complete` → QR 수령 페이지 전체 쓰기 경로는 현장에서 운영자가 본인 PIN으로 1회 테스트 촬영해 확인해야 합니다.
+- 실제 iPad(iPadOS Safari/홈 화면 PWA), 실제 iPhone 13 Pro(iOS Safari 원격 카메라·1x 렌즈·화면 잠금), 실제 휴대폰 카메라 QR 스캔·iOS 사진 앱 저장, 그리고 행사장/학교 Wi-Fi(클라이언트 격리·NAT 환경)에서의 WebRTC P2P 연결성은 실기기 현장 테스트가 필요합니다.
