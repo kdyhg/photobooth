@@ -2,10 +2,13 @@ import express from 'express';
 import QRCode from 'qrcode';
 import { createHmac, createHash, timingSafeEqual, randomBytes } from 'node:crypto';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { fileStorage } from './storage.js';
-import { createDriveBackup } from './drive-backup.js';
+import { createDriveBackup, driveAssetName } from './drive-backup.js';
 import { createSignaling, parseIceServers } from './signaling.js';
+import { createMediaGatewayClient } from './media-gateway.js';
 
 const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
 const TOKEN = /^[a-f0-9]{64}$/;
@@ -18,10 +21,18 @@ function downloadStamp(createdAt) {
   const part = type=>parts.find(item=>item.type===type).value;
   return `${part('year')}${part('month')}${part('day')}-${part('hour')}${part('minute')}`;
 }
+function kstTodayInfo(nowMs = Date.now()) {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(nowMs));
+  const p = t => parts.find(item => item.type === t).value;
+  const dateStr = `${p('year')}-${p('month')}-${p('day')}`;
+  return { dateStr, startMs: Date.parse(`${dateStr}T00:00:00+09:00`) };
+}
 
-export async function createApp({ dataDir, storage, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false, scheduleBackground = () => {}, driveBackup = createDriveBackup(), iceServers = parseIceServers(), signalingJoinTtlMs, signalingRoomTtlMs, signalingNow }) {
+export async function createApp({ dataDir, storage, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false, scheduleBackground = () => {}, driveBackup = createDriveBackup(), mediaGateway = createMediaGatewayClient(), primaryMediaStorage = String(process.env.MEDIA_PRIMARY_STORAGE || '').trim().toLowerCase(), iceServers = parseIceServers(), signalingJoinTtlMs, signalingRoomTtlMs, signalingNow }) {
   if (!pin || pin.length < 6) throw new Error('BOOTH_PIN must have at least 6 characters.');
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new Error('PHOTO_TTL_HOURS must be positive.');
+  const drivePrimaryRequested = primaryMediaStorage === 'drive';
+  const drivePrimaryActive = drivePrimaryRequested && driveBackup.enabled;
   let publicOrigin = '';
   if (publicUrl) {
     const parsed = new URL(publicUrl);
@@ -45,7 +56,91 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     if (auth && /^Bearer\s+/i.test(auth)) return auth.replace(/^Bearer\s+/i, '').trim();
     return '';
   }
+  async function archiveRecord(id) {
+    if (!drivePrimaryRequested) return { status: 'skipped' };
+    if (typeof storage.claimArchiveLease === 'function') {
+      const acquired = await storage.claimArchiveLease(id, { now: Date.now(), leaseMs: 60000 }).catch(() => false);
+      if (!acquired) return { status: 'busy' };
+    }
+    let meta = await storage.readMetadata(id);
+    if (!meta || meta.expiresAt <= Date.now()) return { status: 'expired' };
+    if (!driveBackup.enabled) {
+      await storage.saveMetadata(id, {
+        ...meta,
+        archiveStatus: 'failed',
+        archiveError: 'DRIVE_CONFIG_MISSING',
+        archiveLeaseUntil: 0
+      }).catch(() => {});
+      return { status: 'failed', code: 'DRIVE_CONFIG_MISSING' };
+    }
+    try {
+      let current = { ...meta };
+      if (current.photoStorage !== 'drive') {
+        const photoBytes = await storage.readImage(id);
+        if (!photoBytes) throw Object.assign(new Error('Staged photo missing'), { code: 'STAGING_MISSING' });
+        const uploaded = await driveBackup.uploadAsset({ id, bytes: photoBytes, type: 'image/png', createdAt: current.createdAt, kind: 'photo' });
+        current = {
+          ...current,
+          photoStorage: 'drive',
+          photoDriveId: uploaded.fileId,
+          photoBytes: uploaded.size || photoBytes.length,
+          archiveAttempts: (Number(current.archiveAttempts) || 0) + 1,
+          archiveError: null
+        };
+        // Persist confirmed Drive file ID BEFORE removing staging object.
+        await storage.saveMetadata(id, current);
+        if (typeof storage.removeStagingObject === 'function' && typeof storage.imagePath === 'function') {
+          await storage.removeStagingObject(storage.imagePath(id)).catch(() => {});
+        }
+      }
+      if (current.videoStatus === 'ready' && current.videoStorage !== 'drive' && current.videoContentType) {
+        const videoBytes = await storage.readVideo(id, current.videoContentType);
+        if (!videoBytes) throw Object.assign(new Error('Staged video missing'), { code: 'STAGING_MISSING' });
+        const uploaded = await driveBackup.uploadAsset({ id, bytes: videoBytes, type: current.videoContentType, createdAt: current.createdAt, kind: 'timelapse' });
+        current = {
+          ...current,
+          videoStorage: 'drive',
+          videoDriveId: uploaded.fileId,
+          videoBytes: uploaded.size || videoBytes.length,
+          archiveAttempts: (Number(current.archiveAttempts) || 0) + 1,
+          archiveError: null
+        };
+        // Persist confirmed Drive file ID BEFORE removing staging object.
+        await storage.saveMetadata(id, current);
+        if (typeof storage.removeStagingObject === 'function' && typeof storage.videoPath === 'function') {
+          await storage.removeStagingObject(storage.videoPath(id, current.videoContentType)).catch(() => {});
+        }
+      }
+      const fullyArchived = current.photoStorage === 'drive' && current.videoStatus !== 'pending' && (current.videoStatus !== 'ready' || current.videoStorage === 'drive');
+      current = {
+        ...current,
+        archiveStatus: fullyArchived ? 'archived' : 'pending',
+        archivedAt: fullyArchived ? Date.now() : (current.archivedAt || null),
+        archiveError: null,
+        archiveLeaseUntil: 0
+      };
+      await storage.saveMetadata(id, current);
+      return { status: current.archiveStatus };
+    } catch (error) {
+      const latest = (await storage.readMetadata(id).catch(() => null)) || meta;
+      await storage.saveMetadata(id, {
+        ...latest,
+        archiveStatus: 'failed',
+        archiveError: String(error?.code || 'DRIVE_ARCHIVE_FAILED').slice(0, 64),
+        archiveAttempts: (Number(latest.archiveAttempts) || 0) + 1,
+        archiveLeaseUntil: 0
+      }).catch(() => {});
+      console.error('Drive primary archive failed:', error?.code || error?.name || 'Error');
+      return { status: 'failed', code: error?.code || 'DRIVE_ARCHIVE_FAILED' };
+    }
+  }
+  function scheduleArchive(id) {
+    if (!drivePrimaryRequested) return;
+    const job = Promise.resolve().then(() => archiveRecord(id)).catch(error => console.error('Drive archive scheduling error:', error?.code || error?.name));
+    try { scheduleBackground(job); } catch { /* Ignore scheduler errors. */ }
+  }
   function backup(id,bytes,type,meta,kind){
+    if(drivePrimaryRequested)return;
     if(!driveBackup.enabled)return;
     const job=Promise.resolve().then(()=>driveBackup.backup({id,bytes,type,createdAt:meta.createdAt,kind})).catch(error=>console.error('Drive backup failed:',error.message));
     try{scheduleBackground(job);}catch(error){console.error('Drive scheduling failed:',error.message);}
@@ -66,6 +161,9 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     connectSources.push(storage.connectOrigin);
   } else if (storage.mode === 'blob') {
     connectSources.push('https://vercel.com', 'https://blob.vercel-storage.com', 'https://*.blob.vercel-storage.com');
+  }
+  if (mediaGateway.enabled && mediaGateway.origin && !connectSources.includes(mediaGateway.origin)) {
+    connectSources.push(mediaGateway.origin);
   }
   const cspHeader = `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self'; connect-src ${connectSources.join(' ')}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`;
   const app = express();
@@ -119,7 +217,15 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
       next();
     };
   }
-  app.get('/api/session', (req, res) => res.json({ paired: authenticated(req), ttlHours: ttlMs / 3600000, publicUrl: publicOrigin || null, uploadMode: storage.mode }));
+  app.get('/api/session', (req, res) => res.json({
+    paired: authenticated(req),
+    ttlHours: ttlMs / 3600000,
+    publicUrl: publicOrigin || null,
+    uploadMode: storage.mode === 'supabase' || (mediaGateway.enabled && drivePrimaryActive) ? 'supabase' : storage.mode,
+    primaryMediaStorage: drivePrimaryRequested ? 'drive' : storage.mode,
+    gatewayEnabled: mediaGateway.enabled,
+    driveConfigured: driveBackup.enabled
+  }));
   app.post('/api/pair', sameOrigin, rateLimit('pair', 12, 15 * 60000), express.json({ limit: '2kb' }), (req, res) => {
     if (typeof req.body?.pin !== 'string' || !equal(req.body.pin, pin)) return res.status(401).json({ error: '운영 PIN이 맞지 않아요.' });
     const payload = `${Date.now() + SESSION_AGE}.${randomBytes(16).toString('hex')}`;
@@ -166,15 +272,20 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     if (!meta) throw Object.assign(new Error('연결할 사진을 찾지 못했어요.'),{status:404});
     return {id,meta};
   }
-  if (storage.mode === 'blob' || storage.mode === 'supabase') {
+  if (storage.mode === 'blob' || storage.mode === 'supabase' || (mediaGateway.enabled && drivePrimaryActive)) {
     app.post('/api/photos/prepare', sameOrigin, requireBooth, rateLimit('upload-prepare', 180, 3600000), express.json({ limit: '2kb' }), async (req, res) => {
       const id = uploadKey(req, req.body?.uploadId);
       const meta = await metadata(id);
-      const pathname = storage.imagePath(id);
+      const pathname = typeof storage.imagePath === 'function' ? storage.imagePath(id) : `photos/${id}.png`;
       if (meta) return res.json({ pathname, existing: await photoResponse(req, id, meta) });
+      if (mediaGateway.enabled && drivePrimaryActive) {
+        const { day, name, boothKey } = driveAssetName({ id, type: 'image/png', createdAt: Date.now(), kind: 'photo' });
+        const uploadUrl = mediaGateway.createUploadUrl({ id, kind: 'photo', target: 'drive', contentType: 'image/png', maxBytes: 12 * 1024 * 1024, day, name, boothKey });
+        return res.json({ pathname, uploadUrl, via: 'gateway', existing: null });
+      }
       if (storage.mode === 'supabase') {
         const signed = await storage.createSignedUpload(pathname);
-        return res.json({ pathname, uploadUrl: signed.uploadUrl, existing: null });
+        return res.json({ pathname, uploadUrl: signed.uploadUrl, via: 'supabase', existing: null });
       }
       res.json({ pathname, existing: null });
     });
@@ -195,38 +306,103 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
         res.json(result);
       });
     }
-    app.post('/api/photos/complete', sameOrigin, requireBooth, express.json({ limit: '2kb' }), async (req, res) => {
+    app.post('/api/photos/complete', sameOrigin, requireBooth, express.json({ limit: '4kb' }), async (req, res) => {
       const id = uploadKey(req, req.body?.uploadId);
       let meta = await metadata(id);
       if (!meta) {
-        const bytes = await storage.readImage(id);
-        if (!bytes) return res.status(409).json({ error: '사진 전송이 아직 끝나지 않았어요. 다시 시도해 주세요.' });
-        let dimensions;
-        try { dimensions = pngDimensions(bytes); } catch (error) { await storage.remove(id); throw error; }
-        meta = { createdAt: Date.now(), expiresAt: Date.now() + ttlMs, ...dimensions, videoStatus: req.body?.expectVideo ? 'pending' : 'none' };
-        await storage.saveMetadata(id, meta);
-        backup(id,bytes,'image/png',meta,'photo');
-        scheduleOpportunisticCleanup();
+        const expectVideo = !!req.body?.expectVideo;
+        if (req.body?.receipt && mediaGateway.enabled) {
+          const receipt = mediaGateway.verifyUploadReceipt(req.body.receipt, { expectedId: id, expectedKind: 'photo', expectedContentType: 'image/png' });
+          if (!receipt || receipt.target !== 'drive' || !receipt.fileId || !receipt.width || !receipt.height) {
+            return res.status(400).json({ error: '게이트웨이 업로드 확인 정보가 올바르지 않아요.' });
+          }
+          const nowMs = Date.now();
+          meta = {
+            createdAt: nowMs,
+            expiresAt: nowMs + ttlMs,
+            width: Number(receipt.width),
+            height: Number(receipt.height),
+            videoStatus: expectVideo ? 'pending' : 'none',
+            photoBytes: Number(receipt.size),
+            photoStorage: 'drive',
+            photoDriveId: receipt.fileId,
+            archiveStatus: expectVideo ? 'pending' : 'archived',
+            archivedAt: expectVideo ? null : nowMs
+          };
+          await storage.saveMetadata(id, meta);
+          scheduleOpportunisticCleanup();
+        } else {
+          const bytes = await storage.readImage(id);
+          if (!bytes) return res.status(409).json({ error: '사진 전송이 아직 끝나지 않았어요. 다시 시도해 주세요.' });
+          let dimensions;
+          try { dimensions = pngDimensions(bytes); } catch (error) { await storage.remove(id); throw error; }
+          const nowMs = Date.now();
+          meta = {
+            createdAt: nowMs,
+            expiresAt: nowMs + ttlMs,
+            ...dimensions,
+            videoStatus: expectVideo ? 'pending' : 'none',
+            photoBytes: bytes.length,
+            photoStorage: storage.mode,
+            archiveStatus: drivePrimaryRequested ? 'pending' : 'local'
+          };
+          await storage.saveMetadata(id, meta);
+          if (drivePrimaryRequested) scheduleArchive(id);
+          else backup(id, bytes, 'image/png', meta, 'photo');
+          scheduleOpportunisticCleanup();
+        }
       }
       res.status(201).json(await photoResponse(req, id, meta));
     });
     app.post('/api/videos/prepare',sameOrigin,requireBooth,rateLimit('video-prepare', 180, 3600000),express.json({limit:'2kb'}),async (req,res) => {
       const {id,meta} = await ownedPhoto(req), type = videoType(req.body?.contentType);
-      const pathname = storage.videoPath(id,type);
+      const pathname = typeof storage.videoPath === 'function' ? storage.videoPath(id,type) : `photos/${id}.${type === 'video/mp4' ? 'mp4' : 'webm'}`;
       if (meta.videoStatus === 'ready') return res.json({pathname,existing:true});
+      if (mediaGateway.enabled && drivePrimaryActive) {
+        const { day, name, boothKey } = driveAssetName({ id, type, createdAt: meta.createdAt, kind: 'timelapse' });
+        const uploadUrl = mediaGateway.createUploadUrl({ id, kind: 'video', target: 'drive', contentType: type, maxBytes: 12 * 1024 * 1024, day, name, boothKey });
+        return res.json({ pathname, uploadUrl, via: 'gateway', existing: false });
+      }
       if (storage.mode === 'supabase') {
         const signed = await storage.createSignedUpload(pathname);
-        return res.json({ pathname, uploadUrl: signed.uploadUrl, existing: false });
+        return res.json({ pathname, uploadUrl: signed.uploadUrl, via: 'supabase', existing: false });
       }
       res.json({pathname,existing:false});
     });
-    app.post('/api/videos/complete',sameOrigin,requireBooth,express.json({limit:'2kb'}),async (req,res) => {
+    app.post('/api/videos/complete',sameOrigin,requireBooth,express.json({limit:'4kb'}),async (req,res) => {
       const {id,meta} = await ownedPhoto(req), type = videoType(req.body?.contentType);
       if(meta.videoStatus==='ready')return res.status(201).json({ready:true,existing:true});
+      if (req.body?.receipt && mediaGateway.enabled) {
+        const receipt = mediaGateway.verifyUploadReceipt(req.body.receipt, { expectedId: id, expectedKind: 'video', expectedContentType: type });
+        if (!receipt || receipt.target !== 'drive' || !receipt.fileId) {
+          return res.status(400).json({ error: '게이트웨이 영상 업로드 확인 정보가 올바르지 않아요.' });
+        }
+        const photoInDrive = meta.photoStorage === 'drive';
+        await storage.saveMetadata(id, {
+          ...meta,
+          videoStatus: 'ready',
+          videoContentType: type,
+          videoBytes: Number(receipt.size),
+          videoStorage: 'drive',
+          videoDriveId: receipt.fileId,
+          archiveStatus: photoInDrive ? 'archived' : (drivePrimaryRequested ? 'pending' : meta.archiveStatus || 'local'),
+          archivedAt: photoInDrive ? Date.now() : (meta.archivedAt || null)
+        });
+        if (drivePrimaryRequested && !photoInDrive) scheduleArchive(id);
+        return res.status(201).json({ ready: true });
+      }
       const bytes = await storage.readVideo(id,type);
       try { validateVideo(bytes,type); } catch (error) { await storage.removeVideo(id,type); throw error; }
-      await storage.saveMetadata(id,{...meta,videoStatus:'ready',videoContentType:type});
-      backup(id,bytes,type,meta,'timelapse');
+      await storage.saveMetadata(id,{
+        ...meta,
+        videoStatus:'ready',
+        videoContentType:type,
+        videoBytes: bytes.length,
+        videoStorage: storage.mode,
+        archiveStatus: drivePrimaryRequested ? 'pending' : (meta.archiveStatus || 'local')
+      });
+      if (drivePrimaryRequested) scheduleArchive(id);
+      else backup(id,bytes,type,meta,'timelapse');
       res.status(201).json({ready:true});
     });
   }
@@ -237,9 +413,19 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     const id = uploadKey(req, req.get('x-upload-id'));
     let meta = await metadata(id);
     if (!meta) {
-      meta = { createdAt: Date.now(), expiresAt: Date.now() + ttlMs, width, height, videoStatus: req.get('x-expect-video') === '1' ? 'pending' : 'none' };
+      meta = {
+        createdAt: Date.now(),
+        expiresAt: Date.now() + ttlMs,
+        width,
+        height,
+        videoStatus: req.get('x-expect-video') === '1' ? 'pending' : 'none',
+        photoBytes: bytes.length,
+        photoStorage: storage.mode,
+        archiveStatus: drivePrimaryRequested ? 'pending' : 'local'
+      };
       await storage.save(id, bytes, meta);
-      backup(id,bytes,'image/png',meta,'photo');
+      if (drivePrimaryRequested) scheduleArchive(id);
+      else backup(id,bytes,'image/png',meta,'photo');
     }
     res.status(201).json(await photoResponse(req, id, meta));
   });
@@ -248,25 +434,128 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     if(meta.videoStatus==='ready')return res.status(201).json({ready:true,existing:true});
     validateVideo(req.body,type);
     await storage.saveVideo(id,req.body,type);
-    await storage.saveMetadata(id,{...meta,videoStatus:'ready',videoContentType:type});
-    backup(id,req.body,type,meta,'timelapse');
+    await storage.saveMetadata(id,{
+      ...meta,
+      videoStatus:'ready',
+      videoContentType:type,
+      videoBytes: req.body.length,
+      videoStorage: storage.mode,
+      archiveStatus: drivePrimaryRequested ? 'pending' : (meta.archiveStatus || 'local')
+    });
+    if (drivePrimaryRequested) scheduleArchive(id);
+    else backup(id,req.body,type,meta,'timelapse');
     res.status(201).json({ready:true});
   });
   app.post('/api/videos/unavailable',sameOrigin,requireBooth,express.json({limit:'2kb'}),async (req,res) => {
     const {id,meta} = await ownedPhoto(req);
-    if (meta.videoStatus !== 'ready') await storage.saveMetadata(id,{...meta,videoStatus:'unavailable'});
+    if (meta.videoStatus !== 'ready') {
+      const photoInDrive = meta.photoStorage === 'drive';
+      await storage.saveMetadata(id,{
+        ...meta,
+        videoStatus:'unavailable',
+        ...(drivePrimaryRequested && photoInDrive ? { archiveStatus: 'archived', archivedAt: Date.now() } : {})
+      });
+    }
     res.json({ok:true});
   });
+  async function streamFromDrive(fileId, req, res) {
+    const controller = new AbortController();
+    const onClose = () => { if (!res.writableEnded) controller.abort(); };
+    req.on('close', onClose);
+    try {
+      const media = await driveBackup.openMedia(fileId, {
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+        range: req.get('range') || null,
+        signal: controller.signal
+      });
+      res.set('Accept-Ranges', 'bytes');
+      const len = media.headers?.get?.('content-length');
+      const cr = media.headers?.get?.('content-range');
+      if (len) res.set('Content-Length', len);
+      if (cr) res.set('Content-Range', cr);
+      if (req.method === 'HEAD' || media.status === 416 || !media.body) {
+        await media.body?.cancel?.().catch(() => {});
+        return res.status(media.status).end();
+      }
+      res.status(media.status);
+      await pipeline(Readable.fromWeb(media.body), res);
+    } catch (error) {
+      if (controller.signal.aborted || error?.name === 'AbortError' || res.headersSent) return;
+      throw error;
+    } finally {
+      req.off('close', onClose);
+    }
+  }
+  function noteDownload(id, kind, req) {
+    if (req.method !== 'GET' || typeof storage.recordDownload !== 'function') return;
+    const range = req.get('range');
+    if (range && !/^bytes=0-/i.test(range.trim())) return;
+    const job = Promise.resolve().then(() => storage.recordDownload(id, kind)).catch(() => {});
+    try { scheduleBackground(job); } catch { /* Ignore scheduler errors. */ }
+  }
   app.get('/api/photos/:id', async (req, res) => {
     const meta = await metadata(req.params.id);
     if (!meta) return res.status(404).json({ error: '사진이 만료되었거나 주소가 올바르지 않아요.' });
-    res.json({ ...meta, imageUrl: `/p/${req.params.id}/image`, videoUrl: meta.videoStatus === 'ready' ? `/p/${req.params.id}/video` : null });
+    const id = req.params.id;
+    const stamp = downloadStamp(meta.createdAt);
+    let imageUrl = `/p/${id}/image`;
+    let videoUrl = meta.videoStatus === 'ready' ? `/p/${id}/video` : null;
+    if (mediaGateway.enabled) {
+      if (meta.photoStorage === 'drive' && meta.photoDriveId) {
+        const gwImg = mediaGateway.createDownloadUrl({
+          id, kind: 'photo', target: 'drive', fileId: meta.photoDriveId,
+          contentType: 'image/png', filename: `our-four-moments-${stamp}.png`,
+          disposition: 'inline', linkExpiresAt: meta.expiresAt
+        });
+        if (gwImg) imageUrl = gwImg;
+      } else if (storage.mode === 'supabase') {
+        const gwImg = mediaGateway.createDownloadUrl({
+          id, kind: 'photo', target: 'supabase', objectPath: storage.imagePath(id),
+          contentType: 'image/png', filename: `our-four-moments-${stamp}.png`,
+          disposition: 'inline', linkExpiresAt: meta.expiresAt
+        });
+        if (gwImg) imageUrl = gwImg;
+      }
+      if (meta.videoStatus === 'ready' && meta.videoContentType) {
+        const ext = meta.videoContentType === 'video/mp4' ? 'mp4' : 'webm';
+        if (meta.videoStorage === 'drive' && meta.videoDriveId) {
+          const gwVid = mediaGateway.createDownloadUrl({
+            id, kind: 'video', target: 'drive', fileId: meta.videoDriveId,
+            contentType: meta.videoContentType, filename: `photobooth-timelapse-${stamp}.${ext}`,
+            disposition: 'inline', linkExpiresAt: meta.expiresAt
+          });
+          if (gwVid) videoUrl = gwVid;
+        } else if (storage.mode === 'supabase') {
+          const gwVid = mediaGateway.createDownloadUrl({
+            id, kind: 'video', target: 'supabase', objectPath: storage.videoPath(id, meta.videoContentType),
+            contentType: meta.videoContentType, filename: `photobooth-timelapse-${stamp}.${ext}`,
+            disposition: 'inline', linkExpiresAt: meta.expiresAt
+          });
+          if (gwVid) videoUrl = gwVid;
+        }
+      }
+    }
+    // Expose only participant-safe fields; never leak Drive IDs or internal archive/provider status.
+    res.json({
+      createdAt: meta.createdAt,
+      expiresAt: meta.expiresAt,
+      width: meta.width,
+      height: meta.height,
+      videoStatus: meta.videoStatus || 'none',
+      ...(meta.videoContentType ? { videoContentType: meta.videoContentType } : {}),
+      imageUrl,
+      videoUrl
+    });
   });
   app.get('/p/:id/video',async (req,res) => {
     const meta = await metadata(req.params.id);
     if (!meta || meta.videoStatus !== 'ready') return res.status(404).end();
     const type = meta.videoContentType, extension = type === 'video/mp4' ? 'mp4' : 'webm';
     res.type(type).set('Content-Disposition',`${req.query.download === '1' ? 'attachment' : 'inline'}; filename="photobooth-timelapse-${downloadStamp(meta.createdAt)}.${extension}"`);
+    noteDownload(req.params.id, 'video', req);
+    if (meta.videoStorage === 'drive' && meta.videoDriveId && driveBackup.enabled) {
+      return streamFromDrive(meta.videoDriveId, req, res);
+    }
     await storage.sendVideo(req.params.id,type,req,res);
   });
   app.get('/p/:id/image', async (req, res) => {
@@ -274,7 +563,94 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     if (!meta) return res.status(404).type('text').send('사진이 만료되었거나 주소가 올바르지 않아요.');
     res.type('png');
     res.set('Content-Disposition', `${req.query.download === '1' ? 'attachment' : 'inline'}; filename="our-four-moments-${downloadStamp(meta.createdAt)}.png"`);
-    await storage.sendImage(req.params.id, res);
+    noteDownload(req.params.id, 'photo', req);
+    if (meta.photoStorage === 'drive' && meta.photoDriveId && driveBackup.enabled) {
+      return streamFromDrive(meta.photoDriveId, req, res);
+    }
+    await storage.sendImage(req.params.id, res, req);
+  });
+  app.get('/api/ops/stats', requireBooth, rateLimit('ops-stats', 60, 15 * 60000), async (req, res) => {
+    const nowMs = Date.now();
+    const { dateStr: todayKst, startMs: todayStartMs } = kstTodayInfo(nowMs);
+    const summary = typeof storage.getOpsSummary === 'function'
+      ? await storage.getOpsSummary({ todayStartMs, now: nowMs })
+      : {
+          migration002Applied: false,
+          todayTeams: 0,
+          activeTeams: 0,
+          totalTeamsRecorded: 0,
+          totalFinalPhotoBytes: 0,
+          totalFinalVideoBytes: 0,
+          avgBytesPerTeam: 0,
+          pendingArchiveCount: 0,
+          failedArchiveCount: 0,
+          archivedCount: 0,
+          approxTransferBytes: 0
+        };
+    let driveQuota = { configured: driveBackup.enabled };
+    if (driveBackup.enabled && typeof driveBackup.getQuota === 'function') {
+      try {
+        const q = await driveBackup.getQuota({ force: req.query.refresh === '1' });
+        const avg = summary.avgBytesPerTeam || Math.round(4.5 * 1024 * 1024);
+        driveQuota = {
+          configured: true,
+          ...q,
+          projectedTeamsRemaining: q?.remaining !== null && q?.remaining !== undefined ? Math.floor(q.remaining / avg) : null,
+          projectionBasis: summary.avgBytesPerTeam > 0 ? 'measured' : 'estimate-4.5mb'
+        };
+      } catch (error) {
+        driveQuota = { configured: true, errorCode: error?.code || 'DRIVE_QUOTA_ERROR' };
+      }
+    }
+    const warnings = [];
+    if (drivePrimaryRequested && !driveBackup.enabled) {
+      warnings.push({ level: 'error', code: 'DRIVE_CONFIG_MISSING', message: 'Drive 원본 보관 모드가 켜져 있지만 Google Drive OAuth 환경변수 4개가 설정되지 않았어요. 임시 저장 파일은 보존됩니다.' });
+    }
+    if (storage.mode === 'supabase' && summary.migration002Applied === false) {
+      warnings.push({ level: 'warn', code: 'MIGRATION_002_PENDING', message: 'Supabase 002_drive_archive_ops.sql 마이그레이션이 아직 적용되지 않아 용량·아카이브 상세 집계가 제한돼요.' });
+    }
+    if (summary.failedArchiveCount > 0) {
+      warnings.push({ level: 'warn', code: 'ARCHIVE_FAILED_BACKLOG', message: `Drive 보관에 실패한 팀이 ${summary.failedArchiveCount}건 있어요. 임시 저장소는 유지 중이며 오른쪽 위 ‘보관 재시도’ 버튼으로 재시도할 수 있어요.` });
+    }
+    if (summary.pendingArchiveCount > 5) {
+      warnings.push({ level: 'warn', code: 'ARCHIVE_PENDING_BACKLOG', message: `Drive 보관 대기 중인 팀이 ${summary.pendingArchiveCount}건이에요.` });
+    }
+    if (driveQuota.errorCode) {
+      warnings.push({ level: 'warn', code: driveQuota.errorCode, message: `Google Drive 용량 조회에 실패했어요(${driveQuota.errorCode}).` });
+    } else if (driveQuota.limit && driveQuota.remaining !== null) {
+      const pctLeft = driveQuota.remaining / driveQuota.limit;
+      if (driveQuota.remaining < 1024 * 1024 * 1024 || pctLeft < 0.15) {
+        warnings.push({ level: 'warn', code: 'DRIVE_QUOTA_LOW', message: 'Google Drive 잔여 용량이 1GB 미만 또는 15% 미만이에요. 불필요한 파일을 정리하거나 용량을 확보해 주세요.' });
+      }
+    }
+    res.json({
+      todayKst,
+      storageMode: storage.mode,
+      primaryMediaStorage: drivePrimaryRequested ? 'drive' : storage.mode,
+      drivePrimaryActive,
+      driveConfigured: driveBackup.enabled,
+      gatewayEnabled: mediaGateway.enabled,
+      ...summary,
+      transferNote: '앱 내 측정 기반 추정치(제공사 전체 계정 사용량과 다를 수 있음)',
+      driveQuota,
+      warnings
+    });
+  });
+  app.post('/api/ops/retry-archives', sameOrigin, requireBooth, rateLimit('ops-retry', 20, 15 * 60000), async (_req, res) => {
+    if (!drivePrimaryRequested || !driveBackup.enabled) {
+      return res.status(400).json({ error: 'Drive 원본 보관 모드와 Google Drive OAuth 설정이 모두 활성화되어야 재시도할 수 있어요.', code: 'DRIVE_CONFIG_MISSING' });
+    }
+    if (typeof storage.listPendingArchives !== 'function') {
+      return res.json({ attempted: 0, archived: 0, failed: 0 });
+    }
+    const items = await storage.listPendingArchives({ now: Date.now(), limit: 10 });
+    let archived = 0, failed = 0;
+    for (const item of items) {
+      const outcome = await archiveRecord(item.id);
+      if (outcome.status === 'archived') archived += 1;
+      else if (outcome.status === 'failed') failed += 1;
+    }
+    res.json({ attempted: items.length, archived, failed });
   });
   app.post('/api/camera/rooms', sameOrigin, requireBooth, rateLimit('camera-room', 40, 15 * 60000), async (req, res) => {
     const room = await signaling.createRoom({ boothCookie: cookieValue(req), origin: originFor(req) });
@@ -324,9 +700,18 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
   app.get('/camera', (_req, res) => res.sendFile(path.join(PUBLIC_DIR, 'camera.html')));
   app.get('/p/:id', (req, res) => res.sendFile(path.join(PUBLIC_DIR, 'pickup.html')));
   app.get('/healthz', async (req, res) => {
-    if (req.query.deep === '1' && typeof storage.healthCheck === 'function') {
-      const status = await storage.healthCheck();
-      return res.json(status);
+    if (req.query.deep === '1') {
+      const storageStatus = typeof storage.healthCheck === 'function' ? await storage.healthCheck() : { ok: true, mode: storage.mode };
+      const driveHealthy = !drivePrimaryRequested || driveBackup.enabled;
+      const body = {
+        ...storageStatus,
+        ok: Boolean(storageStatus.ok && driveHealthy),
+        primaryMediaStorage: drivePrimaryRequested ? 'drive' : storage.mode,
+        driveConfigured: driveBackup.enabled,
+        gatewayEnabled: mediaGateway.enabled,
+        ...(!driveHealthy ? { code: 'DRIVE_CONFIG_MISSING' } : {})
+      };
+      return res.status(body.ok ? 200 : 503).json(body);
     }
     res.json({ ok: true, mode: storage.mode });
   });
@@ -347,9 +732,9 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
         console.error('Photo booth request failed:', req.method, safePath, error.status, error.code || error.constructor?.name || error.name);
       }
       const isParticipantPickup = req.path.startsWith('/p/') || (req.method === 'GET' && req.path.startsWith('/api/photos/'));
-      const isStorageCode = /^(BLOB_|SUPABASE_)/.test(String(error.code || ''));
-      if (isParticipantPickup && error.status === 503 && isStorageCode) {
-        return res.status(503).json({ error: '사진을 불러오는 중 잠시 문제가 생겼어요. 잠시 후 다시 시도해 주세요.' });
+      const isStorageCode = /^(BLOB_|SUPABASE_|DRIVE_|GATEWAY_)/.test(String(error.code || ''));
+      if (isParticipantPickup && (error.status === 503 || error.status === 429) && isStorageCode) {
+        return res.status(error.status).json({ error: '사진을 불러오는 중 잠시 문제가 생겼어요. 잠시 후 다시 시도해 주세요.' });
       }
       return res.status(error.status).json({ error: error.message || '요청을 처리하지 못했어요.', ...(error.code ? { code: error.code } : {}) });
     }
@@ -364,5 +749,5 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     if (typeof storage.cleanupExpired === 'function') await storage.cleanupExpired();
     await signaling.cleanup();
   }
-  return { app, cleanup };
+  return { app, cleanup, archiveRecord };
 }

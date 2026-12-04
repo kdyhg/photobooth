@@ -345,3 +345,122 @@ test('iOS file sharing stays primary while video data is prepared and old photo 
   await page.locator('#pickup-retry').dispatchEvent('click');await expect(page.locator('#pickup-content')).toBeVisible();
   expect(await page.evaluate(()=>window.__revoked)).toContain(oldUrl);
 });
+
+test('mobile pickup fetches photo once, loads video lazily once on video tab, reuses ObjectURLs for download/share/story, and revokes on reload',async({page})=>{
+  await page.setViewportSize({width:390,height:844});
+  await page.addInitScript(()=>{
+    window.__shares=[];window.__revoked=[];const revoke=URL.revokeObjectURL;
+    URL.revokeObjectURL=url=>{window.__revoked.push(url);revoke.call(URL,url);};
+    Object.defineProperty(navigator,'canShare',{value:()=>true,configurable:true});
+    Object.defineProperty(navigator,'share',{value:async({files})=>{window.__shares.push(files[0].name);},configurable:true});
+  });
+  const token='d'.repeat(64);
+  let photoFetches=0,videoFetches=0;
+  await page.route(`**/api/photos/${token}`,route=>route.fulfill({json:{
+    createdAt:Date.parse('2026-12-04T02:00:00Z'),
+    expiresAt:Date.parse('2026-12-05T02:00:00Z'),
+    width:600,height:1800,
+    videoStatus:'ready',videoContentType:'video/mp4',
+    imageUrl:'/mock-single-photo',videoUrl:'/mock-lazy-video'
+  }}));
+  await page.route('**/mock-single-photo*',async route=>{
+    photoFetches+=1;
+    const png=await (await page.request.get('/icons/icon-192.png')).body();
+    await route.fulfill({contentType:'image/png',headers:{'Content-Disposition':'inline; filename="our-four-moments-20261204-1100.png"'},body:png});
+  });
+  await page.route('**/mock-lazy-video*',async route=>{
+    videoFetches+=1;
+    const mp4=Buffer.alloc(128);mp4.write('ftyp',4);mp4.write('isom',8);
+    await route.fulfill({contentType:'video/mp4',headers:{'Content-Disposition':'inline; filename="photobooth-timelapse-20261204-1100.mp4"'},body:mp4});
+  });
+
+  await page.goto(`/p/${token}`);
+  await expect(page.locator('#pickup-content')).toBeVisible();
+  // Photo fetched once; video MUST NOT be fetched while user is on the photo tab.
+  expect(photoFetches).toBe(1);
+  expect(videoFetches).toBe(0);
+  const photoHref=await page.locator('#pickup-download').getAttribute('href');
+  expect(photoHref).toMatch(/^blob:/);
+  expect(await page.locator('#pickup-image').getAttribute('src')).toBe(photoHref);
+
+  // Repeated download, share and 1080x1920 story clicks must NOT re-fetch the photo.
+  const [dl1]=await Promise.all([page.waitForEvent('download'),page.locator('#pickup-download').click()]);
+  expect(dl1.suggestedFilename()).toBe('our-four-moments-20261204-1100.png');
+  const [dl2]=await Promise.all([page.waitForEvent('download'),page.locator('#pickup-download').click()]);
+  expect(dl2.suggestedFilename()).toBe('our-four-moments-20261204-1100.png');
+  await page.locator('#pickup-share').click();
+  await page.locator('#pickup-story').click();
+  await expect.poll(()=>page.evaluate(()=>window.__shares.length)).toBe(2);
+  expect(photoFetches).toBe(1);
+  expect(videoFetches).toBe(0);
+
+  // Switching to video tab fetches video ONCE lazily and reuses the ObjectURL for player, download and share.
+  await page.getByRole('tab',{name:'타임랩스 영상',exact:true}).click();
+  await expect(page.locator('#pickup-video')).toBeVisible();
+  await expect(page.locator('#pickup-video-share')).toBeEnabled();
+  expect(videoFetches).toBe(1);
+  const videoSrc=await page.locator('#pickup-video').getAttribute('src');
+  expect(videoSrc).toMatch(/^blob:/);
+  expect(await page.locator('#pickup-video-download').getAttribute('href')).toBe(videoSrc);
+
+  const [vdl1]=await Promise.all([page.waitForEvent('download'),page.locator('#pickup-video-download').click()]);
+  expect(vdl1.suggestedFilename()).toBe('photobooth-timelapse-20261204-1100.mp4');
+  await page.locator('#pickup-video-share').click();
+  await page.getByRole('tab',{name:'사진',exact:true}).click();
+  await page.getByRole('tab',{name:'타임랩스 영상',exact:true}).click();
+  expect(videoFetches).toBe(1);
+  expect(photoFetches).toBe(1);
+
+  // Reload revokes both photo and video ObjectURLs.
+  await page.locator('#pickup-retry').dispatchEvent('click');
+  await expect(page.locator('#pickup-content')).toBeVisible();
+  const revoked=await page.evaluate(()=>window.__revoked);
+  expect(revoked).toContain(photoHref);
+  expect(revoked).toContain(videoSrc);
+});
+
+test('operations dashboard distinguishes local vs server counts, shows Drive quota and warnings, and retries archive backlog',async({page},info)=>{
+  const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  await pair(page);
+  let retryCalls=0;
+  await page.route('**/api/ops/stats*',route=>route.fulfill({json:{
+    todayKst:'2026-12-04',
+    storageMode:'supabase',
+    primaryMediaStorage:'drive',
+    drivePrimaryActive:true,
+    driveConfigured:true,
+    gatewayEnabled:false,
+    migration002Applied:true,
+    todayTeams:42,
+    activeTeams:38,
+    totalFinalPhotoBytes:64*1024*1024,
+    totalFinalVideoBytes:148*1024*1024,
+    avgBytesPerTeam:5*1024*1024,
+    pendingArchiveCount:1,
+    failedArchiveCount:retryCalls?0:2,
+    archivedCount:retryCalls?41:39,
+    approxTransferBytes:310*1024*1024,
+    transferNote:'앱 내 측정 기반 추정치(제공사 전체 계정 사용량과 다를 수 있음)',
+    driveQuota:{configured:true,limit:15*1024**3,usage:13.2*1024**3,remaining:1.8*1024**3,projectedTeamsRemaining:368,projectionBasis:'measured'},
+    warnings:retryCalls?[]:[{level:'warn',code:'ARCHIVE_FAILED_BACKLOG',message:'Drive 보관에 실패한 팀이 2건 있어요. 임시 저장소는 유지 중이며 아래 버튼으로 재시도할 수 있어요.'}]
+  }}));
+  await page.route('**/api/ops/retry-archives',route=>{retryCalls+=1;return route.fulfill({json:{attempted:2,archived:2,failed:0}});});
+
+  await openSettings(page);
+  await page.getByRole('tab',{name:'운영 현황',exact:true}).click();
+  await expect(page.locator('#ops-today-teams')).toHaveText('42팀');
+  await expect(page.locator('#ops-local-teams')).toHaveText('0팀');
+  await expect(page.locator('#ops-generated-bytes')).toHaveText('212.0 MB');
+  await expect(page.locator('#ops-drive-quota')).toContainText('1.80 GB / 15.00 GB');
+  await expect(page.locator('#ops-drive-projected')).toContainText('368팀');
+  await expect(page.locator('#ops-warnings')).toBeVisible();
+  await expect(page.locator('#ops-retry-archives')).toBeVisible();
+  await page.screenshot({path:info.outputPath('ops-dashboard.png')});
+
+  await page.setViewportSize({width:932,height:600});
+  await expect(page.locator('#ops-refresh')).toBeInViewport({ratio:1});
+  await page.locator('#ops-retry-archives').click();
+  await expect.poll(()=>retryCalls).toBe(1);
+  await expect(page.locator('#ops-archive-status')).toContainText('완료 41');
+  expect(errors).toEqual([]);
+});

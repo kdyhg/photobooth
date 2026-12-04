@@ -17,6 +17,7 @@ function assertSignalKey(key) {
 const sha256Hex = value => createHash('sha256').update(value).digest('hex');
 function sendVideoBytes(bytes, request, response) {
   response.set('Accept-Ranges','bytes');
+  if (request.method === 'HEAD') return response.set('Content-Length', String(bytes.length)).status(200).end();
   const range = request.get('range');
   if (!range) return response.set('Content-Length',String(bytes.length)).send(bytes);
   const match = /^bytes=(\d*)-(\d*)$/.exec(range);
@@ -43,8 +44,18 @@ export async function fileStorage(dataDir) {
   }
   return {
     mode: 'file',
+    imagePath: id => `photos/${id}.png`,
+    videoPath: (id, type) => `photos/${id}.${videoExtension(type)}`,
     async readMetadata(id) {
       try { return JSON.parse(await readFile(filename(id, 'json'), 'utf8')); }
+      catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+    },
+    async readImage(id) {
+      try { return await readFile(filename(id, 'png')); }
+      catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+    },
+    async readVideo(id, type) {
+      try { return await readFile(filename(id, videoExtension(type))); }
       catch (error) { if (error.code === 'ENOENT') return null; throw error; }
     },
     async save(id, bytes, metadata) {
@@ -54,12 +65,78 @@ export async function fileStorage(dataDir) {
     async saveMetadata(id, metadata) { await writeFile(filename(id, 'json'), JSON.stringify(metadata), { mode: 0o600 }); },
     async saveVideo(id, bytes, type) { await writeFile(filename(id,videoExtension(type)),bytes,{mode:0o600}); },
     async removeVideo(id,type) { await unlink(filename(id,videoExtension(type))).catch(error=>{if(error.code!=='ENOENT')throw error;}); },
+    async removeStagingObject(objectPath) {
+      const match = /^photos\/([a-f0-9]{64})\.(png|mp4|webm)$/.exec(String(objectPath || ''));
+      if (!match) return;
+      await unlink(filename(match[1], match[2])).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    },
     async sendVideo(id, type, request, response) { sendVideoBytes(await readFile(filename(id,videoExtension(type))),request,response); },
     async remove(id) {
       await Promise.all(['png', 'json', 'mp4', 'webm'].map(extension => unlink(filename(id, extension)).catch(error => { if (error.code !== 'ENOENT') throw error; })));
     },
     async sendImage(id, response) { response.sendFile(filename(id, 'png'), { dotfiles: 'allow' }); },
     async listIds() { return (await readdir(directory)).filter(name => name.endsWith('.json') && TOKEN.test(name.slice(0, -5))).map(name => name.slice(0, -5)); },
+    async claimArchiveLease(id, { now = Date.now(), leaseMs = 60000 } = {}) {
+      return withSignalLock(`lease-${id}`, async () => {
+        const meta = await this.readMetadata(id);
+        if (!meta || (Number(meta.archiveLeaseUntil) || 0) > now) return false;
+        await this.saveMetadata(id, { ...meta, archiveStatus: 'archiving', archiveLeaseUntil: now + leaseMs });
+        return true;
+      });
+    },
+    async listPendingArchives({ now = Date.now(), limit = 10 } = {}) {
+      const ids = await this.listIds();
+      const pending = [];
+      for (const id of ids) {
+        const meta = await this.readMetadata(id);
+        if (!meta || meta.expiresAt <= now) continue;
+        if (['pending', 'failed'].includes(meta.archiveStatus) && (Number(meta.archiveLeaseUntil) || 0) <= now) {
+          pending.push({ id, meta });
+          if (pending.length >= limit) break;
+        }
+      }
+      return pending;
+    },
+    async recordDownload(id, kind) {
+      const meta = await this.readMetadata(id).catch(() => null);
+      if (!meta) return;
+      const field = kind === 'video' ? 'downloadVideoCount' : 'downloadPhotoCount';
+      await this.saveMetadata(id, { ...meta, [field]: (Number(meta[field]) || 0) + 1 }).catch(() => {});
+    },
+    async getOpsSummary({ todayStartMs, now = Date.now() } = {}) {
+      const ids = await this.listIds();
+      let todayTeams = 0, activeTeams = 0, totalFinalPhotoBytes = 0, totalFinalVideoBytes = 0;
+      let pendingArchiveCount = 0, failedArchiveCount = 0, archivedCount = 0, approxTransferBytes = 0, measuredTeams = 0;
+      for (const id of ids) {
+        const meta = await this.readMetadata(id);
+        if (!meta) continue;
+        const pBytes = Number(meta.photoBytes) || 0;
+        const vBytes = Number(meta.videoBytes) || 0;
+        if (todayStartMs && (Number(meta.createdAt) || 0) >= todayStartMs) todayTeams += 1;
+        if ((Number(meta.expiresAt) || 0) > now) activeTeams += 1;
+        totalFinalPhotoBytes += pBytes;
+        totalFinalVideoBytes += vBytes;
+        if (pBytes > 0) measuredTeams += 1;
+        const status = meta.archiveStatus || 'local';
+        if (status === 'pending' || status === 'archiving') pendingArchiveCount += 1;
+        else if (status === 'failed') failedArchiveCount += 1;
+        else if (status === 'archived') archivedCount += 1;
+        approxTransferBytes += pBytes * (Number(meta.downloadPhotoCount) || 0) + vBytes * (Number(meta.downloadVideoCount) || 0);
+      }
+      return {
+        migration002Applied: true,
+        todayTeams,
+        activeTeams,
+        totalTeamsRecorded: ids.length,
+        totalFinalPhotoBytes,
+        totalFinalVideoBytes,
+        avgBytesPerTeam: measuredTeams > 0 ? Math.round((totalFinalPhotoBytes + totalFinalVideoBytes) / measuredTeams) : 0,
+        pendingArchiveCount,
+        failedArchiveCount,
+        archivedCount,
+        approxTransferBytes
+      };
+    },
     async readSignalDoc(key) {
       try {
         const raw = await readFile(signalFile(key));

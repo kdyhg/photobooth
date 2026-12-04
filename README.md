@@ -74,6 +74,37 @@ WEBRTC_ICE_SERVERS=[{"urls":"stun:stun.l.google.com:19302"},{"urls":"turns:turn.
 4. 다음 팀 초기화 및 120초 무입력 복귀 후 QR 재스캔 없이 다음 팀 촬영이 이어지는지 확인
 5. 30분 이상 연속 대기·촬영 시 아이폰 발열·배터리 및 화면 켜짐 유지 상태 확인
 
+## 축제 대용량 무료 운영: Google Drive 원본 보관 · Cloudflare Workers 게이트웨이 · 운영 현황
+
+기본 무료 구성(Supabase 1GB Storage / 5GB uncached Egress)만으로도 소규모 운영은 가능하지만, 전교생 축제처럼 팀 수와 다운로드가 많은 환경에서는 아래 3단계 최적화를 활성화해 **유료 전환 없이 Google Drive(기본 15GB 무료)를 주 미디어 저장소**로 쓰고 전송량을 크게 줄일 수 있습니다.
+
+### 1. 모바일 수령 중복 전송 제거 (자동 적용)
+
+- 휴대폰 QR 수령 페이지(`/p/<token>`)는 사진을 **페이지당 1회만** 받아 Blob/ObjectURL을 미리보기·다운로드·앱 공유·1080×1920 스토리 생성에 모두 재사용합니다.
+- 타임랩스 영상은 사진 탭에 머무는 동안 받지 않고, 사용자가 **타임랩스 영상 탭을 열 때 1회만 지연 로드**해 `<video>` 재생·다운로드·공유에 같은 ObjectURL을 재사용합니다. 페이지 이탈·새로고침 시 ObjectURL과 버퍼를 즉시 해제하며 서비스 워커에 학생 미디어를 영구 캐시하지 않습니다.
+
+### 2. Google Drive 주 저장소(원본 보관) 활성화 절차 (선택)
+
+완성된 네컷 PNG와 무음 타임랩스만 Google Drive에 보관하며(6컷 개별 원본 미전송), Supabase는 작은 메타데이터·24시간 링크 만료·WebRTC 시그널링·임시 스테이징만 담당합니다. Drive 업로드 성공과 파일 ID 저장이 확인된 뒤에만 Supabase 임시 파일을 삭제하며, 24시간 QR 만료 시에도 Google Drive의 행사 원본 파일은 절대 삭제하지 않습니다.
+
+1. 위 ‘개인 Google Drive 자동 백업’ 절차에 따라 Google Cloud OAuth(Production 게시)로 `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`, `GOOGLE_DRIVE_FOLDER_ID` 4개를 발급합니다.
+2. Supabase 대시보드 → **SQL Editor**에서 `supabase/migrations/002_drive_archive_ops.sql`을 실행합니다(기존 `001` 데이터·RLS 유지, 여러 번 실행 안전).
+3. Vercel Production 환경변수에 위 4개와 함께 `MEDIA_PRIMARY_STORAGE=drive`를 추가하고 **Redeploy**합니다.
+4. `https://<도메인>/healthz?deep=1`에서 `"ok":true, "primaryMediaStorage":"drive", "driveConfigured":true, "migration002Applied":true`를 확인합니다. (OAuth 4종이 없으면 `/healthz?deep=1`이 `DRIVE_CONFIG_MISSING`을 보고하며 임시 저장 파일을 삭제하지 않습니다.)
+
+### 3. Cloudflare Workers 무료 파일 전송 게이트웨이 (선택)
+
+Vercel의 4.5MB 요청/응답 제한과 전송량 부담을 줄이려면 `workers/media-gateway/`의 무료 Cloudflare Worker를 배포해 연결합니다(카드 불필요, 일 100,000 요청 · 호출당 10ms CPU · 요청 최대 100MB). 상세 배포 명령은 `workers/media-gateway/README.md`를 참고하세요.
+
+- QR 링크 주소(`https://photobooth-hg.vercel.app/p/<token>`)는 그대로 유지되며, 게이트웨이는 짧은 수명의 HMAC 서명 권한 토큰 검증 후 Google Drive/Supabase와 직접 스트리밍합니다.
+- 업로드 시 워커가 PNG 규격(600×1800·1200×1800·1800×1200) 및 MP4/WebM 시그니처·12MB 한도를 직접 검사하고 HMAC 서명 영수증을 반환하므로, Vercel은 영수증을 검증한 뒤에만 QR을 발급합니다.
+- `workers.dev` 환경의 캐시 제약을 고려해 기본값은 `Cache-Control: private, no-store`이며(만료 링크 우회·비공개 노출 방지), 대역폭 절감의 핵심은 위 모바일 1회 Blob 재사용으로 보장합니다.
+- 게이트웨이 미설정 시에도 Vercel 스트리밍 프록시(`HEAD`·단일 `Range` 206/416·클라이언트 중단 전파)로 정상 동작합니다.
+
+### 4. 축제 운영 현황 대시보드 (`운영 현황` 탭)
+
+아이패드 5연속 탭 운영 설정의 **운영 현황** 탭에서 **이 기기 로컬 누적 팀 수**와 **오늘 서버 완성 팀 수(KST)**를 구분해 확인하고, 완성 사진·영상 생성 용량, 평균 팀당 용량, Drive 보관 완료/대기/실패 건수, 실패 건 일괄 **보관 재시도**, Google Drive 실측 잔여 용량(`about.get storageQuota`) 및 예상 잔여 팀 수, 앱 기준 추정 전송량을 수동 새로고침으로 확인할 수 있습니다(상시 백그라운드 폴링 없음).
+
 ## 개인 Google Drive 자동 백업 (선택)
 
 완성 PNG와 네 칸 타임랩스 파일만 개인 Gmail의 **내 드라이브**에 백업합니다. 6개의 개별 원본은 전송하지 않습니다. 아래 네 환경변수가 모두 있을 때 활성화되며, 비어 있으면 백업 없이 정상 운영합니다.

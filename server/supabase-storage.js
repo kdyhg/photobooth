@@ -193,13 +193,78 @@ export async function supabaseStorage({
   }
 
   const filename = (id, extension) => `photos/${id}.${extension}`;
+  const CORE_COLS = 'created_at,expires_at,width,height,video_status,video_content_type';
+  const EXTENDED_COLS = `${CORE_COLS},photo_bytes,video_bytes,photo_storage,video_storage,photo_drive_id,video_drive_id,archive_status,archive_error,archive_attempts,archive_lease_until,archived_at,download_photo_count,download_video_count`;
+  let migration002Supported = null; // null = unknown, true = 002 applied, false = 001-only fallback
 
-  async function readObject(objectPath) {
+  function isMissingColumnError(status, body) {
+    if (status !== 400 && status !== 404) return false;
+    const code = String(body?.code || '');
+    const msg = String(body?.message || '').toLowerCase();
+    return code === '42703' || code === 'PGRST204' || (msg.includes('column') && msg.includes('does not exist')) || msg.includes('could not find the');
+  }
+
+  function rowToMeta(row) {
+    if (!row) return null;
+    const meta = {
+      createdAt: Number(row.created_at),
+      expiresAt: Number(row.expires_at),
+      width: Number(row.width),
+      height: Number(row.height),
+      videoStatus: row.video_status || 'none',
+      ...(row.video_content_type ? { videoContentType: row.video_content_type } : {})
+    };
+    if (row.photo_bytes !== undefined) meta.photoBytes = Number(row.photo_bytes) || 0;
+    if (row.video_bytes !== undefined) meta.videoBytes = Number(row.video_bytes) || 0;
+    if (row.photo_storage !== undefined) meta.photoStorage = row.photo_storage || 'supabase';
+    if (row.video_storage !== undefined) meta.videoStorage = row.video_storage || 'none';
+    if (row.photo_drive_id) meta.photoDriveId = String(row.photo_drive_id);
+    if (row.video_drive_id) meta.videoDriveId = String(row.video_drive_id);
+    if (row.archive_status !== undefined) meta.archiveStatus = row.archive_status || 'local';
+    if (row.archive_error) meta.archiveError = String(row.archive_error);
+    if (row.archive_attempts !== undefined) meta.archiveAttempts = Number(row.archive_attempts) || 0;
+    if (row.archive_lease_until !== undefined) meta.archiveLeaseUntil = Number(row.archive_lease_until) || 0;
+    if (row.archived_at) meta.archivedAt = Number(row.archived_at);
+    if (row.download_photo_count !== undefined) meta.downloadPhotoCount = Number(row.download_photo_count) || 0;
+    if (row.download_video_count !== undefined) meta.downloadVideoCount = Number(row.download_video_count) || 0;
+    return meta;
+  }
+
+  function metaToRow(id, meta, extended) {
+    const base = {
+      id,
+      created_at: Number(meta.createdAt),
+      expires_at: Number(meta.expiresAt),
+      width: Number(meta.width),
+      height: Number(meta.height),
+      video_status: meta.videoStatus || 'none',
+      video_content_type: meta.videoContentType || null
+    };
+    if (!extended) return base;
+    return {
+      ...base,
+      photo_bytes: Number(meta.photoBytes) || 0,
+      video_bytes: Number(meta.videoBytes) || 0,
+      photo_storage: meta.photoStorage || 'supabase',
+      video_storage: meta.videoStorage || (meta.videoStatus === 'ready' ? 'supabase' : 'none'),
+      photo_drive_id: meta.photoDriveId || null,
+      video_drive_id: meta.videoDriveId || null,
+      archive_status: meta.archiveStatus || 'local',
+      archive_error: meta.archiveError || null,
+      archive_attempts: Number(meta.archiveAttempts) || 0,
+      archive_lease_until: Number(meta.archiveLeaseUntil) || 0,
+      archived_at: meta.archivedAt ? Number(meta.archivedAt) : null,
+      download_photo_count: Number(meta.downloadPhotoCount) || 0,
+      download_video_count: Number(meta.downloadVideoCount) || 0
+    };
+  }
+
+  async function readObject(objectPath, { range = null } = {}) {
     const response = await request(
       `/storage/v1/object/authenticated/${encodeURIComponent(bucketName)}/${encodeObjectPath(objectPath)}`,
-      { method: 'GET', context: 'storage' }
+      { method: 'GET', headers: range ? { Range: range } : {}, context: 'storage' }
     );
-    if (response.ok) return response;
+    if (response.ok || response.status === 206 || response.status === 416) return response;
     const body = parseErrorBody(await response.text().catch(() => ''));
     if (isStorageNotFound(response.status, body)) return null;
     throw mapSupabaseHttpError(response.status, body, response.headers, 'storage');
@@ -270,52 +335,71 @@ export async function supabaseStorage({
     },
 
     async readMetadata(id) {
-      const response = await request(
-        `/rest/v1/booth_photos?id=eq.${encodeURIComponent(id)}&select=created_at,expires_at,width,height,video_status,video_content_type&limit=1`,
+      const tryExtended = migration002Supported !== false;
+      const selectCols = tryExtended ? EXTENDED_COLS : CORE_COLS;
+      let response = await request(
+        `/rest/v1/booth_photos?id=eq.${encodeURIComponent(id)}&select=${selectCols}&limit=1`,
         { method: 'GET', headers: { Accept: 'application/json' }, context: 'db' }
       );
-      const rawText = await response.text().catch(() => '');
-      const body = parseErrorBody(rawText);
+      let rawText = await response.text().catch(() => '');
+      let body = parseErrorBody(rawText);
+      if (!response.ok && tryExtended && isMissingColumnError(response.status, body)) {
+        migration002Supported = false;
+        response = await request(
+          `/rest/v1/booth_photos?id=eq.${encodeURIComponent(id)}&select=${CORE_COLS}&limit=1`,
+          { method: 'GET', headers: { Accept: 'application/json' }, context: 'db' }
+        );
+        rawText = await response.text().catch(() => '');
+        body = parseErrorBody(rawText);
+      } else if (response.ok && tryExtended) {
+        migration002Supported = true;
+      }
       if (!response.ok) throw mapSupabaseHttpError(response.status, body, response.headers, 'db');
       const rows = Array.isArray(body) ? body : JSON.parse(rawText || '[]');
-      const row = rows[0];
-      if (!row) return null;
-      return {
-        createdAt: Number(row.created_at),
-        expiresAt: Number(row.expires_at),
-        width: Number(row.width),
-        height: Number(row.height),
-        videoStatus: row.video_status || 'none',
-        ...(row.video_content_type ? { videoContentType: row.video_content_type } : {})
-      };
+      return rowToMeta(rows[0]);
     },
 
     async saveMetadata(id, meta) {
-      const response = await request('/rest/v1/booth_photos?on_conflict=id', {
+      const tryExtended = migration002Supported !== false;
+      let response = await request('/rest/v1/booth_photos?on_conflict=id', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Prefer: 'resolution=merge-duplicates,return=minimal'
         },
-        body: JSON.stringify({
-          id,
-          created_at: Number(meta.createdAt),
-          expires_at: Number(meta.expiresAt),
-          width: Number(meta.width),
-          height: Number(meta.height),
-          video_status: meta.videoStatus || 'none',
-          video_content_type: meta.videoContentType || null
-        }),
+        body: JSON.stringify(metaToRow(id, meta, tryExtended)),
         context: 'db'
       });
-      if (response.ok) return;
+      if (!response.ok && tryExtended) {
+        const body = parseErrorBody(await response.text().catch(() => ''));
+        if (isMissingColumnError(response.status, body)) {
+          migration002Supported = false;
+          response = await request('/rest/v1/booth_photos?on_conflict=id', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Prefer: 'resolution=merge-duplicates,return=minimal'
+            },
+            body: JSON.stringify(metaToRow(id, meta, false)),
+            context: 'db'
+          });
+          if (response.ok) return;
+          const retryBody = parseErrorBody(await response.text().catch(() => ''));
+          throw mapSupabaseHttpError(response.status, retryBody, response.headers, 'db');
+        }
+        throw mapSupabaseHttpError(response.status, body, response.headers, 'db');
+      }
+      if (response.ok) {
+        if (tryExtended) migration002Supported = true;
+        return;
+      }
       const body = parseErrorBody(await response.text().catch(() => ''));
       throw mapSupabaseHttpError(response.status, body, response.headers, 'db');
     },
 
     async save(id, bytes, meta) {
       await uploadObject(filename(id, 'png'), bytes, 'image/png');
-      await this.saveMetadata(id, meta);
+      await this.saveMetadata(id, { ...meta, photoBytes: Buffer.byteLength(bytes), photoStorage: meta.photoStorage || 'supabase' });
     },
 
     async readImage(id) {
@@ -338,16 +422,171 @@ export async function supabaseStorage({
       await deleteObjects([filename(id, videoExtension(type))]);
     },
 
-    async sendVideo(id, type, req, res) {
-      const bytes = await this.readVideo(id, type);
-      if (!bytes) return res.status(404).end();
-      sendVideoBytes(bytes, req, res);
+    async removeStagingObject(objectPath) {
+      if (typeof objectPath !== 'string' || !/^photos\/[a-f0-9]{64}\.(png|mp4|webm)$/.test(objectPath)) return;
+      await deleteObjects([objectPath]);
     },
 
-    async sendImage(id, res) {
-      const response = await readObject(filename(id, 'png'));
-      if (!response || !response.body) return res.status(404).end();
+    async sendVideo(id, type, req, res) {
+      const range = req.get('range');
+      const response = await readObject(filename(id, videoExtension(type)), { range: range || null });
+      if (!response) return res.status(404).end();
+      if (req.method === 'HEAD') {
+        res.set('Accept-Ranges', 'bytes');
+        const len = response.headers.get('content-length');
+        if (len) res.set('Content-Length', len);
+        await response.body?.cancel?.().catch(() => {});
+        return res.status(200).end();
+      }
+      if (response.status === 416) {
+        await response.body?.cancel?.().catch(() => {});
+        const cr = response.headers.get('content-range');
+        if (cr) res.set('Content-Range', cr);
+        return res.status(416).end();
+      }
+      if (range && response.status === 200) {
+        // Upstream ignored Range header; fall back to exact byte-range slicing.
+        const bytes = Buffer.from(await response.arrayBuffer());
+        return sendVideoBytes(bytes, req, res);
+      }
+      res.status(response.status);
+      res.set('Accept-Ranges', 'bytes');
+      const len = response.headers.get('content-length');
+      const cr = response.headers.get('content-range');
+      if (len) res.set('Content-Length', len);
+      if (cr) res.set('Content-Range', cr);
+      if (!response.body) return res.end();
       await pipeline(Readable.fromWeb(response.body), res);
+    },
+
+    async sendImage(id, res, req = null) {
+      const response = await readObject(filename(id, 'png'));
+      if (!response) return res.status(404).end();
+      const len = response.headers.get('content-length');
+      if (len) res.set('Content-Length', len);
+      if (req?.method === 'HEAD') {
+        await response.body?.cancel?.().catch(() => {});
+        return res.status(200).end();
+      }
+      if (!response.body) return res.status(404).end();
+      await pipeline(Readable.fromWeb(response.body), res);
+    },
+
+    async claimArchiveLease(id, { now = Date.now(), leaseMs = 60000 } = {}) {
+      if (migration002Supported === false) return false;
+      const leaseUntil = now + leaseMs;
+      const response = await request(
+        `/rest/v1/booth_photos?id=eq.${encodeURIComponent(id)}&archive_lease_until=lte.${Math.floor(now)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            Prefer: 'return=representation'
+          },
+          body: JSON.stringify({ archive_status: 'archiving', archive_lease_until: leaseUntil }),
+          context: 'db'
+        }
+      );
+      const rawText = await response.text().catch(() => '');
+      const body = parseErrorBody(rawText);
+      if (!response.ok) {
+        if (isMissingColumnError(response.status, body)) { migration002Supported = false; return false; }
+        throw mapSupabaseHttpError(response.status, body, response.headers, 'db');
+      }
+      migration002Supported = true;
+      const rows = Array.isArray(body) ? body : JSON.parse(rawText || '[]');
+      return Array.isArray(rows) && rows.length > 0;
+    },
+
+    async listPendingArchives({ now = Date.now(), limit = 10 } = {}) {
+      if (migration002Supported === false) return [];
+      const capped = Math.max(1, Math.min(25, Number(limit) || 10));
+      const response = await request(
+        `/rest/v1/booth_photos?archive_status=in.(pending,failed)&expires_at=gt.${Math.floor(now)}&archive_lease_until=lte.${Math.floor(now)}&select=id,${EXTENDED_COLS}&order=created_at.asc&limit=${capped}`,
+        { method: 'GET', headers: { Accept: 'application/json' }, context: 'db' }
+      );
+      const rawText = await response.text().catch(() => '');
+      const body = parseErrorBody(rawText);
+      if (!response.ok) {
+        if (isMissingColumnError(response.status, body)) { migration002Supported = false; return []; }
+        throw mapSupabaseHttpError(response.status, body, response.headers, 'db');
+      }
+      migration002Supported = true;
+      const rows = Array.isArray(body) ? body : JSON.parse(rawText || '[]');
+      return rows.map(row => ({ id: row.id, meta: rowToMeta(row) }));
+    },
+
+    async recordDownload(id, kind) {
+      if (migration002Supported === false) return;
+      const col = kind === 'video' ? 'download_video_count' : 'download_photo_count';
+      const current = await this.readMetadata(id).catch(() => null);
+      if (!current || migration002Supported === false) return;
+      const nextCount = (kind === 'video' ? current.downloadVideoCount || 0 : current.downloadPhotoCount || 0) + 1;
+      await request(`/rest/v1/booth_photos?id=eq.${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Prefer: 'return=minimal' },
+        body: JSON.stringify({ [col]: nextCount }),
+        context: 'db'
+      }).catch(() => {});
+    },
+
+    async getOpsSummary({ todayStartMs, now = Date.now() } = {}) {
+      const tryExtended = migration002Supported !== false;
+      const cols = tryExtended
+        ? 'created_at,expires_at,video_status,photo_bytes,video_bytes,archive_status,download_photo_count,download_video_count'
+        : 'created_at,expires_at,video_status';
+      let response = await request(
+        `/rest/v1/booth_photos?select=${cols}&order=created_at.desc&limit=1000`,
+        { method: 'GET', headers: { Accept: 'application/json' }, context: 'db' }
+      );
+      let rawText = await response.text().catch(() => '');
+      let body = parseErrorBody(rawText);
+      if (!response.ok && tryExtended && isMissingColumnError(response.status, body)) {
+        migration002Supported = false;
+        response = await request(
+          '/rest/v1/booth_photos?select=created_at,expires_at,video_status&order=created_at.desc&limit=1000',
+          { method: 'GET', headers: { Accept: 'application/json' }, context: 'db' }
+        );
+        rawText = await response.text().catch(() => '');
+        body = parseErrorBody(rawText);
+      } else if (response.ok && tryExtended) {
+        migration002Supported = true;
+      }
+      if (!response.ok) throw mapSupabaseHttpError(response.status, body, response.headers, 'db');
+      const rows = Array.isArray(body) ? body : JSON.parse(rawText || '[]');
+      let todayTeams = 0, activeTeams = 0, totalFinalPhotoBytes = 0, totalFinalVideoBytes = 0;
+      let pendingArchiveCount = 0, failedArchiveCount = 0, archivedCount = 0;
+      let approxTransferBytes = 0, measuredTeams = 0;
+      for (const r of rows) {
+        const created = Number(r.created_at) || 0;
+        const expires = Number(r.expires_at) || 0;
+        const pBytes = Number(r.photo_bytes) || 0;
+        const vBytes = Number(r.video_bytes) || 0;
+        if (todayStartMs && created >= todayStartMs) todayTeams += 1;
+        if (expires > now) activeTeams += 1;
+        totalFinalPhotoBytes += pBytes;
+        totalFinalVideoBytes += vBytes;
+        if (pBytes > 0) measuredTeams += 1;
+        const status = r.archive_status || 'local';
+        if (status === 'pending' || status === 'archiving') pendingArchiveCount += 1;
+        else if (status === 'failed') failedArchiveCount += 1;
+        else if (status === 'archived') archivedCount += 1;
+        approxTransferBytes += pBytes * (Number(r.download_photo_count) || 0) + vBytes * (Number(r.download_video_count) || 0);
+      }
+      return {
+        migration002Applied: migration002Supported === true,
+        todayTeams,
+        activeTeams,
+        totalTeamsRecorded: rows.length,
+        totalFinalPhotoBytes,
+        totalFinalVideoBytes,
+        avgBytesPerTeam: measuredTeams > 0 ? Math.round((totalFinalPhotoBytes + totalFinalVideoBytes) / measuredTeams) : 0,
+        pendingArchiveCount,
+        failedArchiveCount,
+        archivedCount,
+        approxTransferBytes
+      };
     },
 
     async remove(id) {
@@ -536,7 +775,20 @@ export async function supabaseStorage({
         const body = parseErrorBody(await bucketRes.text().catch(() => ''));
         throw mapSupabaseHttpError(bucketRes.status, body, bucketRes.headers, 'storage');
       }
-      return { ok: true, mode: 'supabase' };
+      let migration002Applied = migration002Supported === true;
+      if (migration002Supported === null) {
+        const mRes = await request('/rest/v1/booth_photos?select=archive_status&limit=1', {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          context: 'db'
+        });
+        if (mRes.ok) { migration002Supported = true; migration002Applied = true; }
+        else {
+          const mBody = parseErrorBody(await mRes.text().catch(() => ''));
+          if (isMissingColumnError(mRes.status, mBody)) { migration002Supported = false; migration002Applied = false; }
+        }
+      }
+      return { ok: true, mode: 'supabase', migration002Applied };
     }
   };
 }
