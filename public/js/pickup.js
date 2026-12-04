@@ -95,14 +95,14 @@ function configureVideoButtons() {
   }
 }
 
-async function ensureVideoLoaded(id = generation) {
+async function ensureVideoLoaded(id = generation, { allowCapRefresh = true } = {}) {
   if (videoBlob && videoObjectUrl && videoFile) return videoBlob;
   if (videoFetchPromise) return videoFetchPromise;
   if (!metadata?.videoUrl || videoStatus !== 'ready') return null;
 
-  const targetUrl = metadata.videoUrl;
-  const type = videoMime(metadata);
-  const fallbackName = defaultVideoFilename(metadata);
+  let targetUrl = metadata.videoUrl;
+  let type = videoMime(metadata);
+  let fallbackName = defaultVideoFilename(metadata);
   const statusEl = $('#pickup-video-status');
   const shareBtn = $('#pickup-video-share');
   const retryBtn = $('#pickup-video-retry');
@@ -112,7 +112,46 @@ async function ensureVideoLoaded(id = generation) {
   configureVideoButtons();
 
   const job = (async () => {
-    const response = await fetch(targetUrl, { cache: 'no-store', signal: controller.signal });
+    let response = await fetch(targetUrl, { cache: 'no-store', signal: controller.signal });
+    // If a short-lived gateway download cap expired (15m) while the pickup tab stayed open,
+    // refresh the original QR metadata at most once to mint a fresh cap without extending the 24h TTL.
+    if ((response.status === 401 || response.status === 403) && allowCapRefresh) {
+      const metaRes = await fetch(`/api/photos/${token}`, { cache: 'no-store', signal: controller.signal });
+      if (id !== generation) return null;
+      if (metaRes.status === 404) {
+        revokeMediaUrls();
+        $('#pickup-content').hidden = true;
+        $('#pickup-missing').hidden = false;
+        return null;
+      }
+      if (!metaRes.ok) throw new Error(`Meta HTTP ${metaRes.status}`);
+      const fresh = await metaRes.json();
+      if (id !== generation) return null;
+      metadata = fresh;
+      videoStatus = fresh.videoStatus || 'none';
+      if (videoStatus !== 'ready' || !fresh.videoUrl) {
+        setTab(activeTab);
+        statusEl.textContent = '이번 촬영의 영상은 제공되지 않아요. 사진을 저장해 주세요.';
+        statusEl.hidden = false;
+        return null;
+      }
+      targetUrl = fresh.videoUrl;
+      type = videoMime(fresh);
+      fallbackName = defaultVideoFilename(fresh);
+      response = await fetch(targetUrl, { cache: 'no-store', signal: controller.signal });
+    }
+    if (response.status === 404) {
+      // Confirm whether the 24h QR itself expired before showing missing state.
+      const metaRes = await fetch(`/api/photos/${token}`, { cache: 'no-store', signal: controller.signal }).catch(() => null);
+      if (id !== generation) return null;
+      if (metaRes?.status === 404) {
+        revokeMediaUrls();
+        $('#pickup-content').hidden = true;
+        $('#pickup-missing').hidden = false;
+        return null;
+      }
+      throw new Error('HTTP 404');
+    }
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const blob = await response.blob();
     if (id !== generation) return null;
@@ -193,6 +232,13 @@ async function refreshVideo(id = generation, initialData = null) {
     let data = initialData;
     if (!data) {
       const response = await fetch(`/api/photos/${token}`, { cache: 'no-store', signal: controller.signal });
+      if (response.status === 404) {
+        if (id !== generation) return;
+        revokeMediaUrls();
+        $('#pickup-content').hidden = true;
+        $('#pickup-missing').hidden = false;
+        return;
+      }
       if (!response.ok) throw new Error();
       data = await response.json();
     }
@@ -208,7 +254,7 @@ async function refreshVideo(id = generation, initialData = null) {
         $('#pickup-video-status').hidden = true;
         $('#pickup-video').hidden = false;
       } else if (activeTab === 'video') {
-        await ensureVideoLoaded(id);
+        await ensureVideoLoaded(id, { allowCapRefresh: Boolean(initialData) });
       } else {
         // Keep video binary unloaded while on the photo tab to avoid unnecessary bandwidth.
         $('#pickup-video').hidden = true;
@@ -407,8 +453,8 @@ $('#pickup-video-share').addEventListener('click', async () => {
 $('#pickup-retry').addEventListener('click', load);
 $('#pickup-video-retry').addEventListener('click', () => {
   pollStarted = Date.now();
-  if (videoStatus === 'ready') ensureVideoLoaded(generation);
-  else refreshVideo(generation);
+  // Always refresh metadata first so expired 15m gateway download caps are replaced cleanly.
+  refreshVideo(generation);
 });
 
 window.addEventListener('pagehide', () => {

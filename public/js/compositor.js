@@ -52,7 +52,7 @@ export function formatCaptureDate(value = Date.now()) {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(value));
   return ['year','month','day'].map(type => parts.find(part => part.type === type).value).join('.');
 }
-export function drawCaptureDate(ctx, { layout, capturedAt = Date.now(), datePosition = 'bottom-right', includeDate = true }, scale = 1) {
+export function drawCaptureDate(ctx, { layout, capturedAt = Date.now(), datePosition = 'bottom-right', includeDate = true }, scale = 1, { sampleCtx = ctx, fillStyle = null } = {}) {
   if (!includeDate || datePosition === 'hidden') return;
   const g = geometry(layout), size = layout === 'strip' ? 18 : 22;
   const top = datePosition === 'top-center';
@@ -60,15 +60,19 @@ export function drawCaptureDate(ctx, { layout, capturedAt = Date.now(), datePosi
   ctx.save();
   ctx.font = `400 ${size}px 'JetBrains Mono', 'SF Mono', Menlo, 'Courier New', monospace`;
   ctx.textAlign = top ? 'center' : 'right'; ctx.textBaseline = top ? 'middle' : 'bottom';
-  // Sample the actual footer, including an uploaded custom frame.
-  const textWidth = ctx.measureText(text).width, centerX = top ? x : x - textWidth/2, centerY = top ? y : y-size/2;
-  const luminance = [[0,0],[-textWidth*.3,0],[textWidth*.3,0],[0,-size*.3],[0,size*.3]].reduce((sum,[dx,dy]) => {
-    const sx = Math.max(0,Math.min(ctx.canvas.width-1,Math.floor((centerX+dx)*scale)));
-    const sy = Math.max(0,Math.min(ctx.canvas.height-1,Math.floor((centerY+dy)*scale)));
-    const pixel = ctx.getImageData(sx,sy,1,1).data;
-    return sum + pixel[0]*.2126 + pixel[1]*.7152 + pixel[2]*.0722;
-  },0)/5;
-  ctx.fillStyle = luminance < 128 ? '#ffffff' : '#000000';
+  if (fillStyle) {
+    ctx.fillStyle = fillStyle;
+  } else {
+    // Sample the actual footer, including an uploaded custom frame.
+    const textWidth = ctx.measureText(text).width, centerX = top ? x : x - textWidth/2, centerY = top ? y : y-size/2;
+    const luminance = [[0,0],[-textWidth*.3,0],[textWidth*.3,0],[0,-size*.3],[0,size*.3]].reduce((sum,[dx,dy]) => {
+      const sx = Math.max(0,Math.min(sampleCtx.canvas.width-1,Math.floor((centerX+dx)*scale)));
+      const sy = Math.max(0,Math.min(sampleCtx.canvas.height-1,Math.floor((centerY+dy)*scale)));
+      const pixel = sampleCtx.getImageData(sx,sy,1,1).data;
+      return sum + pixel[0]*.2126 + pixel[1]*.7152 + pixel[2]*.0722;
+    },0)/5;
+    ctx.fillStyle = luminance < 128 ? '#ffffff' : '#000000';
+  }
   ctx.globalAlpha = .65; ctx.fillText(text, x, y); ctx.restore();
 }
 const themeFor = config => THEMES.find(item => item.id === config.themeId) || THEMES[0];

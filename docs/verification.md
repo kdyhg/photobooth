@@ -366,3 +366,46 @@ Windows WebKit의 비공개 컨텍스트는 IndexedDB Blob 커밋을 지원하�
 
 - 브라우저 테스트는 합성 카메라 스트림 및 로컬 `file` 모드(클라우드 Drive/Supabase/Cloudflare Worker는 모의 서버/스텁)로 수행했으며 실제 학생 사진이나 프로덕션 비밀값은 사용하지 않았습니다.
 - 실제 iPadOS Safari/PWA, iPhone 13 Pro 원격 WebRTC 카메라, 행사장 네트워크 환경 및 프로덕션 `BOOTH_PIN` 인증 기반 실쓰기 경로는 현장 운영 전 실기기에서 1회 확인이 필요합니다.
+
+## v2.7 운영 신뢰성 보강 · 성능 최적화 · 아이폰 원격 카메라 4시간 유지 및 만료 시각 HUD
+
+2026-12-04 3모델 독립 종합검토 결과를 바탕으로 사용자 승인 범위(우선 수정 6건, 성능 최적화 2건, 아이폰 원격 카메라 4시간 TTL 및 작은 만료 시각 HUD)만 최소 범위로 반영하고 전체 테스트를 완료했습니다. 앱 버전 `v2.7`, SW 캐시 `four-shots-shell-v18`.
+
+### 구현 내역
+
+1. **PIN 재연결 후 기존 대기열 영상·사진 멱등성 유지 (`server/app.js`, `public/js/direct-upload.js`, `scripts/blob-upload-entry.js`, `public/js/upload-queue.js`, `public/js/app.js`)**:
+   - `POST /api/pair`에서 서명된 HttpOnly 장기 기기 쿠키(`booth_device`, 365일, `SameSite=Strict`, `/api/unpair` 시 유지)를 `booth_session` 뒤에 함께 발급하고, `uploadKey`를 `dev:<deviceId>:<requestId>`로 스코핑하여 동일 기기 PIN 재연결 뒤에도 대기열 영상 첨부(404 방지)와 사진 재전송 멱등성을 유지합니다.
+   - 사진 응답에 업로드 전용 HMAC 서명 `continuationToken`(`v:1, op:'upload-cont', id, uploadId, exp: meta.expiresAt`)을 함께 반환하여 쿠키 초기화 후에도 페어링된 상태에서 원본 QR로 영상을 이어 붙일 수 있으며, 타 기기 위조 요청은 계속 `404`로 차단하고 기존 3-part `booth_session` 쿠키 하위 호환도 유지합니다.
+   - `putDirect` HTTP 401/403 오류에 `stage: 'direct-put'` 태그를 붙여 서명 URL 만료가 운영 PIN 세션 해제로 오인되지 않도록 분리했습니다.
+2. **뒤늦은 `videoBlob` 저장 실패 시 무음 유실 방지 및 이중 업로드 차단 (`public/js/upload-queue.js`, `public/js/app.js`)**:
+   - `uploadQueue.attachLateVideo()`가 250MiB/20팀 한도나 `QuotaExceededError`로 IDB 저장에 실패해도 영상 Blob을 버리거나 `videoUnavailable`로 숨기지 않고 메모리(`inMemoryVideos`)에 유지하며, 운영자 목록에서 `'사진 기기 보관 · 영상 기기저장 실패(메모리 보유)'`와 직접 `'영상 저장'` 버튼을 제공합니다(무음 자동 삭제 금지 유지).
+   - `getForegroundUploadId` 연동으로 포그라운드 업로드 중인 항목과 백그라운드 `drain()`의 동시 이중 전송 경합을 차단했습니다.
+3. **IndexedDB 장애 시 예외 전파 차단 및 직접 저장 탈출구 보존 (`public/js/upload-queue.js`, `public/js/preflight.js`, `public/js/app.js`, `public/index.html`)**:
+   - `saveRecord()` 전체(조회·용량 확인·쓰기)를 `try/catch`로 감싸 예외를 던지지 않고 `{ saved: false, code, message }`를 반환합니다.
+   - IDB 불가 시 `getSummary()`가 `storageError: true`를 보고하여 운영 현황과 행사 시작 전 점검(`localQueue: fail`)이 거짓 `0/20` 정상으로 보이지 않으며, 처리 오류 화면에서 `resultBlob`/`videoBlob`이 메모리에 남아 있는 한 `#local-download-photo`/`#local-download-video` 직접 저장 버튼과 정직한 유실 경고를 항상 유지합니다.
+4. **Wi-Fi 유지 + 외부 인터넷 장시간 단절 시 영구 정지 방지 (`public/js/upload-queue.js`, `public/js/app.js`)**:
+   - 기존 8회 상한 하드 정지를 제거하고, 8회 빠른 지수 백오프 이후 5분 간격 저빈도 복구 프로브로 전환하며 포그라운드 업로드 성공(`wakeAndDrain()`) 및 `visibilitychange` 복귀 시 즉시 재시도합니다. `needs_auth`(401), 영구 4xx, 실제 24시간 QR 만료(`QR_EXPIRED`)는 계속 종료 상태로 유지합니다.
+5. **수령 페이지 15분 게이트웨이 다운로드 토큰 만료 복구 (`public/js/pickup.js`)**:
+   - 지연 영상 로드 중 `401`/`403` 응답 시 `/api/photos/:token`을 최대 1회 재조회해 새 15분 capability URL로 재시도하고(24시간 TTL 미연장), `#pickup-video-retry` 수동 버튼도 항상 메타데이터를 먼저 갱신합니다. 실제 24시간 만료(`404`) 시 무한 루프 없이 `#pickup-missing`으로 전환합니다.
+6. **운영자 사전 점검 게이트웨이 헬스 경로 일치 (`server/media-gateway.js`, `tests/server.test.js`)**:
+   - `server/media-gateway.js`의 `checkHealth()` 경로를 배포된 Cloudflare Worker 실제 경로 `/healthz`로 일치시키고, `tests/server.test.js`에서 모의 `/health` 대신 실제 `createGatewayHandler()`를 연결해 `driveConfigured: true/false` 계약을 검증했습니다.
+7. **아이폰 원격 카메라 4시간 유지 및 우측 상단 작은 만료 시각 HUD (`server/signaling.js`, `server/supabase-storage.js`, `public/index.html`, `public/styles.css`, `public/js/app.js`)**:
+   - 기본 `roomTtlMs`와 `DEFAULT_SIGNAL_TTL_MS`를 4시간(`4 * 3600000`)으로 통일하고 `-claim`·`-box-*` 시그널 문서에도 동일한 `meta.expiresAt`를 기록합니다(10분 짧은 참여 QR TTL·단일 송신자 claim·자동 연장 금지 유지).
+   - 원격 아이폰 카메라가 연결·선택·미만료 상태일 때만 우측 상단에 작고 차분한 만료 시각(`#remote-expiry-hud`, `11px`/`10px`, `pointer-events: none`, 예: `아이폰 · 04:33 만료` / KST 날짜 변경 시 `아이폰 · 12/5 01:40 만료`)을 표시하며, 촬영·처리 중 및 `document.hidden` 시 숨김/타이머 정지, 30·60초 숫자 타이머 HUD·스테퍼·5탭 핫스팟과 겹침 없음을 932×600·1180×820·1366×1024에서 확인했습니다.
+8. **성능 최적화 A — 타임랩스 정적 날짜 1회 프리렌더링 (`public/js/compositor.js`, `public/js/timelapse.js`)**:
+   - `drawCaptureDate()`에 `sampleCtx` 옵션을 추가해 정적 배경+오버레이+푸터 합성 직후 1회만 대비 샘플링(`getImageData` 5회 이하)하고 `foreground` 캔버스에 날짜를 미리 그려, 프레임 루프당 반복 `getImageData` 읽기(~2,000회/영상)를 제거했습니다. `VIDEO_TIMING = Object.freeze({ fps: 30, shotSeconds: 5, speed: 1.5, repeats: 4 })` 불변 정책과 밝은/어두운/포스터(상단 중앙)/숨김 날짜 픽셀 대비 일치(`maxDiff <= 2`)를 확인했습니다.
+9. **성능 최적화 B — `renderFrames()` DOM 보존 및 부분 업데이트 (`public/js/app.js`)**:
+   - 레이아웃·커스텀 프레임 리비전이 바뀔 때만 11개 버튼 DOM을 재생성하고, 테마 클릭 시 DOM·스크롤·포커스를 유지한 채 기본 오버레이 썸네일 5개만 세대 가드와 함께 제자리 갱신하며, 오버레이/커스텀 클릭 시 `aria-pressed`/클래스만 전환(썸네일 재합성 0회)하도록 최적화했습니다.
+
+### 검증 수치 (정직한 전체 + 재실행 보고)
+
+- **클라이언트 번들 빌드 (`npm run build:client`)**: 성공 (`public/js/blob-upload.js` 갱신).
+- **서버 단위·통합 테스트 (`npm test`)**: **30 / 30 통과** (신규 2건: PIN 재연결 멱등성·`booth_device`·`continuationToken`·타 기기 위조 차단·3-part 레거시 쿠키 호환, 4시간 원격 카메라 룸 TTL·시그널 문서 `expiresAt` 일치; 기존 `POST /api/ops/preflight` 테스트를 실제 `createGatewayHandler()` `/healthz` 계약 테스트로 교체).
+- **전체 브라우저 E2E 실행 (`npm run test:e2e`, Chromium + WebKit 총 108건, 34.1분)**: **107 / 108 통과** — Chromium **54 / 54 통과**, WebKit **53 / 54 통과**, 신규 [v27-reliability-perf.spec.js](../tests/browser/v27-reliability-perf.spec.js) **14 / 14 통과**(Chromium 7/7, WebKit 7/7).
+  - 전체 실행 중 유일한 1건 실패는 기존 [design-stage-timers.spec.js](../tests/browser/design-stage-timers.spec.js)(WebKit `6-shot live selection preview ... auto-fills at 60s`, line 418)의 fake-clock 경과 시간 지터(21초 남은 상태에서 `fastForward(31000)`로 0초 도달)였으며, 해당 스펙 대상 WebKit 재실행(`npx playwright test tests/browser/design-stage-timers.spec.js --project=webkit`)은 **5 / 5 통과**를 확인했습니다.
+- **신규 화면 증거 (합성 테스트)**: [아이폰 4시간 만료 시각 HUD](evidence/remote-expiry-hud.png).
+
+### 의도적 미수정(Keep) 항목 및 검증 한계
+
+- **알려진 Keep 오류(미수정)**: Step 2-3 `'지금 생각나는 말은?'`에서 빈 문구 상태의 점선 박스는 학교명 위치에 그려지지만 실제 문구 입력 시 그 위쪽에 텍스트가 배치되는 기존 위치 불일치 이슈는 사용자 명시 Keep 정책에 따라 이번 릴리스에서 의도적으로 수정하지 않았습니다(`compositor.js` `footer`/`messageY`/`emptySchoolY` 좌표 및 Step 2-3 확대 정책 무변경).
+- **실기기 및 프로덕션 쓰기 한계**: 테스트는 합성 카메라·로컬 `file` 모드·모의 서버로 수행되었으며, 실제 학생 사진이나 프로덕션 비밀값은 사용하지 않았습니다. 실제 iPadOS Safari/PWA, iPhone 13 Pro 4시간 연속 WebRTC 연결, 행사장 Wi-Fi 및 프로덕션 `BOOTH_PIN` 인증 쓰기 경로는 현장 실기기에서 1회 확인이 필요합니다.

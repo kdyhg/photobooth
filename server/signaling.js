@@ -134,7 +134,7 @@ export function createSignaling({
   storage,
   secret,
   joinTtlMs = 10 * 60000,
-  roomTtlMs = 2 * 3600000,
+  roomTtlMs = 4 * 3600000,
   iceServers = [],
   now = () => Date.now()
 }) {
@@ -233,7 +233,7 @@ export function createSignaling({
       if (claim) throw httpError(409, '이미 다른 아이폰이 이 연결 코드로 접속해 있어요. 아이패드에서 새 연결 코드를 만들어 주세요.', 'ALREADY_CLAIMED');
       const senderSessionToken = randomBytes(32).toString('hex');
       try {
-        await storage.createSignalDoc(`${roomId}-claim`, { claimedAt: now(), sessionHash: hashHex(senderSessionToken) });
+        await storage.createSignalDoc(`${roomId}-claim`, { claimedAt: now(), expiresAt: meta.expiresAt, sessionHash: hashHex(senderSessionToken) });
       } catch (error) {
         if (error?.code === 'EEXIST') {
           throw httpError(409, '이미 다른 아이폰이 이 연결 코드로 접속해 있어요. 아이패드에서 새 연결 코드를 만들어 주세요.', 'ALREADY_CLAIMED');
@@ -257,8 +257,9 @@ export function createSignaling({
         const box = existing?.data ? {
           seq: Number(existing.data.seq) || 0,
           total: Number(existing.data.total) || 0,
+          expiresAt: state.meta.expiresAt,
           messages: Array.isArray(existing.data.messages) ? [...existing.data.messages] : []
-        } : { seq: 0, total: 0, messages: [] };
+        } : { seq: 0, total: 0, expiresAt: state.meta.expiresAt, messages: [] };
         const seenIds = new Set(box.messages.map(item => item.clientId).filter(Boolean));
         const toAppend = [];
         for (const msg of clean) {

@@ -140,8 +140,9 @@ body[data-capture-state=intro] .camera-source-badge,body[data-capture-state=capt
 @media(max-height:700px) and (orientation:landscape){.ops-grid{gap:6px;margin-bottom:6px}.ops-card{padding:7px 8px;gap:2px}.ops-card strong{font-size:13px}.ops-header{margin-bottom:6px}}
 
 /* 3D print continuity stage, top-right timer HUD, caption macro closeup, and live 6-shot preview */
-.topbar-right{justify-self:end;display:flex;align-items:center;justify-content:flex-end;gap:14px;min-width:0}
+.topbar-right{justify-self:end;display:flex;align-items:center;justify-content:flex-end;gap:12px;min-width:0}
 .topbar-right #settings-open{justify-self:auto;flex-shrink:0}
+.remote-expiry-hud{font-family:var(--font-ui);font-size:11px;line-height:1.2;letter-spacing:-.01em;color:rgba(255,255,255,.52);font-variant-numeric:tabular-nums;white-space:nowrap;pointer-events:none;user-select:none}
 .step-timer-hud{display:inline-flex;align-items:center;justify-content:flex-end;min-width:56px;pointer-events:none;font-variant-numeric:tabular-nums;transition:opacity .2s ease}
 .step-timer-hud[data-timer-state=paused]{opacity:.55}
 .step-timer-value{display:block;font-family:var(--font-display);font-size:clamp(32px,3vw,40px);font-weight:500;line-height:1;letter-spacing:-.02em;color:#fff;white-space:nowrap;text-decoration:none;transition:color .2s ease}
@@ -182,7 +183,7 @@ body[data-paper-layout=postcard] .select-workspace{grid-template-columns:minmax(
 .select-print-stage{padding:10px 0 0!important;container-type:size}
 .select-print-stage .paper{box-shadow:0 16px 40px rgba(0,0,0,.45),0 0 0 1px rgba(255,255,255,.2)}
 
-@media(max-width:1050px) and (orientation:landscape){.select-workspace{gap:16px;grid-template-columns:minmax(0,1.45fr) minmax(190px,.85fr)}.select-preview-panel{padding-left:14px}.shot-selection{gap:10px}.topbar-right{gap:10px}.step-timer-hud{min-width:48px}}
+@media(max-width:1050px) and (orientation:landscape){.select-workspace{gap:16px;grid-template-columns:minmax(0,1.45fr) minmax(190px,.85fr)}.select-preview-panel{padding-left:14px}.shot-selection{gap:10px}.topbar-right{gap:8px}.step-timer-hud{min-width:48px}.remote-expiry-hud{font-size:10px}}
 @media(max-height:740px) and (orientation:landscape){.step-timer-value{font-size:clamp(30px,3.2vw,34px)}}
 @media(max-height:680px){.select-screen{gap:10px;padding-top:8px}.select-policy-note{margin-top:3px;font-size:11px}.select-workspace{gap:14px}.select-preview-panel{padding-left:14px}.shot-selection{gap:8px}.select-actions{padding-top:10px}.caption-stage{gap:6px;padding-top:6px!important}.caption-callout{font-size:11px}}
 @media(prefers-reduced-motion:reduce){.paper[data-caption-paper]{transition:none!important}.design-subscreen.split-step{animation:none!important}}

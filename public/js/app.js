@@ -25,10 +25,11 @@ let screen = 'welcome', designStep = 1, capturing = false, run = 0, previewVersi
 let preparing = false, readyForCapture = false;
 let previewTimer, idleTimer, idleDeadline = 0, shutterBuffer;
 let resultBlob, resultObjectUrl, uploadId, uploaded = false, uploading = false, toastTimer, audioContext, hero, printStage, slotSwapper;
-let resultUrl = '', resultQrDataUrl = '', resultExpiresAt = 0, queuedCurrentUpload = false, queueSaveError = '', offlineQueuedResult = false;
+let resultUrl = '', resultQrDataUrl = '', resultExpiresAt = 0, resultContinuationToken = '', queuedCurrentUpload = false, queueSaveError = '', offlineQueuedResult = false;
 const queuedUploadIds = new Set();
 const pendingDeleteConfirm = new Set();
 let stepTransitionToken = 0, selectionPreviewVersion = 0, selectionPreviewScratch = null, completingSelection = false;
+let framesRevision = 0, renderedFramesStructKey = '', renderedFramesThemeId = '', frameRenderVersion = 0, overlayThumbVersion = 0;
 const DESIGN_STEP_MS = 30000, SELECT_STEP_MS = 60000;
 const stepTimer = createStepTimer({
   onTick: renderStepTimer,
@@ -39,23 +40,81 @@ let videoSkipped = false, revealing = false, photoError = '', videoError = '';
 const processing = createProcessing();
 const resultSession = createResultSession(resetSession);
 const video = $('#camera-video');
-let autoSelectedRoomId = '', remoteExpiryTimer, cameraSourceChangedInDialog = false;
+let autoSelectedRoomId = '', remoteExpiryTimer, remoteExpiryHudTimer = 0, cameraSourceChangedInDialog = false;
 const remoteCamera = createRemoteCamera({
   onStateChange: handleRemoteState,
   onStreamInterrupt: handleRemoteInterrupt
 });
 configureRemoteCamera(remoteCamera);
 
+function formatRemoteExpiryKst(expiresAt, nowMs = Date.now()) {
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Seoul',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23'
+  });
+  const readParts = ms => {
+    const parts = fmt.formatToParts(new Date(ms));
+    const get = type => parts.find(p => p.type === type)?.value || '00';
+    return { dayKey: `${get('year')}-${get('month')}-${get('day')}`, month: Number(get('month')), day: Number(get('day')), hm: `${get('hour')}:${get('minute')}` };
+  };
+  const target = readParts(expiresAt);
+  const current = readParts(nowMs);
+  return target.dayKey === current.dayKey ? target.hm : `${target.month}/${target.day} ${target.hm}`;
+}
+
+function syncRemoteExpiryHud(rs = remoteCamera.getState()) {
+  clearTimeout(remoteExpiryHudTimer);
+  remoteExpiryHudTimer = 0;
+  const hud = $('#remote-expiry-hud');
+  if (!hud) return;
+  const nowMs = Date.now();
+  const expiresAt = Number(rs.expiresAt) || 0;
+  const active = getCameraSource() === 'remote' && rs.status === 'connected' && expiresAt > nowMs;
+  if (!active) {
+    hud.hidden = true;
+    hud.textContent = '';
+    delete hud.dataset.expiresAt;
+    return;
+  }
+  hud.textContent = `아이폰 · ${formatRemoteExpiryKst(expiresAt, nowMs)} 만료`;
+  hud.dataset.expiresAt = String(expiresAt);
+  hud.hidden = false;
+  if (!document.hidden) {
+    const waitMs = Math.min(Math.max(1000, expiresAt - nowMs + 250), 2147483647);
+    remoteExpiryHudTimer = setTimeout(() => {
+      syncRemoteExpiryHud();
+      if ($('#settings-dialog')?.open) updateRemoteExpiryText();
+    }, waitMs);
+  }
+}
+
 function syncCameraSourceUI() {
   const source = getCameraSource();
   document.body.dataset.cameraSource = source;
   if ($('#setting-camera-source')) $('#setting-camera-source').value = source;
   if ($('#camera-source-badge')) $('#camera-source-badge').hidden = source !== 'remote' || !readyForCapture;
+  syncRemoteExpiryHud();
 }
 
 function updateRemoteExpiryText(rs = remoteCamera.getState()) {
   if (!rs.roomId || rs.status !== 'waiting' || !rs.joinExpiresAt) {
-    $('#remote-expiry').textContent = rs.status === 'connected' ? '아이폰과 연결되어 있어요. 다음 팀 초기화 후에도 유지돼요.' : '';
+    if (rs.status === 'connected') {
+      const exp = Number(rs.expiresAt) || 0;
+      if (exp > Date.now()) {
+        $('#remote-expiry').textContent = `아이폰과 연결되어 있어요 · ${formatRemoteExpiryKst(exp)} 만료 (다음 팀 초기화 후에도 유지돼요.)`;
+      } else if (exp > 0) {
+        $('#remote-expiry').textContent = '아이폰 연결 세션이 만료되었어요. 새 QR을 만들어 다시 연결해 주세요.';
+      } else {
+        $('#remote-expiry').textContent = '아이폰과 연결되어 있어요. 다음 팀 초기화 후에도 유지돼요.';
+      }
+    } else {
+      $('#remote-expiry').textContent = '';
+    }
     return;
   }
   const remainSec = Math.max(0, Math.ceil((rs.joinExpiresAt - Date.now()) / 1000));
@@ -152,8 +211,11 @@ function renderRemoteUI(rs = remoteCamera.getState()) {
     updateRemoteExpiryText(rs);
   }
   clearInterval(remoteExpiryTimer);
-  if (showQr && rs.status === 'waiting') {
-    remoteExpiryTimer = setInterval(() => updateRemoteExpiryText(), 1000);
+  if (showQr && rs.status === 'waiting' && !document.hidden) {
+    remoteExpiryTimer = setInterval(() => {
+      if (document.hidden) { clearInterval(remoteExpiryTimer); return; }
+      updateRemoteExpiryText();
+    }, 1000);
   }
   syncCameraSourceUI();
 }
@@ -330,36 +392,112 @@ async function updatePreview({ pulse = false } = {}) {
     return true;
   } catch (error) { toast(error.message); return null; }
 }
-function renderFrames() {
-  const container = $('#frame-options'); container.replaceChildren();
+function releaseContainerCanvases(container) {
+  container?.querySelectorAll('canvas').forEach(c => { c.width = 0; c.height = 0; });
+}
+function syncFrameSelectionState() {
+  $('#frame-options').querySelectorAll('[data-theme-id]').forEach(button => {
+    const selected = button.dataset.themeId === state.themeId;
+    button.classList.toggle('selected', selected);
+    button.setAttribute('aria-pressed', String(selected));
+  });
+  $('#overlay-options').querySelectorAll('[data-overlay]').forEach(button => {
+    button.setAttribute('aria-pressed', String(state.overlayId === button.dataset.overlay));
+  });
+  const clearBtn = $('#overlay-options').querySelector('[data-custom-clear="true"]');
+  if (clearBtn) clearBtn.setAttribute('aria-pressed', String(!state.customId));
+  $('#overlay-options').querySelectorAll('[data-custom-id]').forEach(button => {
+    const selected = state.customId === button.dataset.customId;
+    button.classList.toggle('selected', selected);
+    button.setAttribute('aria-pressed', String(selected));
+  });
+}
+function updateOverlayThumbnails() {
+  const version = ++overlayThumbVersion;
+  const baseCfg = { ...config(), customFrame: null, message: '', school: '', logo: null, includeDate: false };
+  $('#overlay-options').querySelectorAll('[data-overlay]').forEach(button => {
+    const mini = button.querySelector('canvas.overlay-mini');
+    if (!mini) return;
+    const scratch = document.createElement('canvas');
+    compose({ ...baseCfg, overlayId: button.dataset.overlay }, scratch, 96)
+      .then(() => {
+        if (version !== overlayThumbVersion || !mini.isConnected) return;
+        mini.width = scratch.width;
+        mini.height = scratch.height;
+        mini.getContext('2d').drawImage(scratch, 0, 0);
+      })
+      .catch(() => {})
+      .finally(() => { scratch.width = 0; scratch.height = 0; });
+  });
+}
+function renderFrames({ force = false } = {}) {
+  const container = $('#frame-options');
+  const designs = $('#overlay-options');
   const custom = settings.customFrames.filter(item => item.layout === state.layout);
+  const structKey = `${state.layout}|${framesRevision}|${custom.map(f => `${f.id}:${f.name}:${f.showCaption !== false}`).join(',')}`;
+  if (!force && structKey === renderedFramesStructKey) {
+    syncFrameSelectionState();
+    if (renderedFramesThemeId !== state.themeId) {
+      renderedFramesThemeId = state.themeId;
+      updateOverlayThumbnails();
+    }
+    return;
+  }
+  renderedFramesStructKey = structKey;
+  renderedFramesThemeId = state.themeId;
+  const myFrameVersion = ++frameRenderVersion;
+  releaseContainerCanvases(container);
+  container.replaceChildren();
+  const baseCfg = { ...config(), overlayId: 'none', customFrame: null, message: '', school: '', logo: null, includeDate: false };
   for (const theme of THEMES) {
     const button = document.createElement('button'); button.type = 'button'; button.className = 'frame-option';
+    button.dataset.themeId = theme.id;
     const selected = theme.id === state.themeId;
     button.classList.toggle('selected', selected); button.setAttribute('aria-pressed', String(selected));
     const swatch = document.createElement('canvas'); swatch.className = 'frame-swatch';
-    compose({...config(),themeId:theme.id,overlayId:'none',customFrame:null,message:'',school:'',logo:null,includeDate:false},swatch,48).catch(()=>{});
+    const scratch = document.createElement('canvas');
+    compose({ ...baseCfg, themeId: theme.id }, scratch, 48)
+      .then(() => {
+        if (myFrameVersion !== frameRenderVersion || !swatch.isConnected) return;
+        swatch.width = scratch.width;
+        swatch.height = scratch.height;
+        swatch.getContext('2d').drawImage(scratch, 0, 0);
+      })
+      .catch(() => {})
+      .finally(() => { scratch.width = 0; scratch.height = 0; });
     const label = document.createElement('span'); label.textContent = theme.name;
     button.append(swatch, label);
     button.addEventListener('click', () => { state.themeId = theme.id; renderFrames(); updatePreview({ pulse: true }); });
     container.append(button);
   }
-  const designs=$('#overlay-options');designs.replaceChildren();
-  for(const overlay of BUILTIN_OVERLAYS){
-    const button=document.createElement('button');button.type='button';button.className='frame-option overlay-option';button.dataset.overlay=overlay.id;button.setAttribute('aria-pressed',String(state.overlayId===overlay.id));
-    const mini=document.createElement('canvas');mini.className='overlay-mini';
-    compose({...config(),customFrame:null,overlayId:overlay.id,message:'',school:'',logo:null,includeDate:false},mini,96).catch(()=>{});
-    const label=document.createElement('span');label.textContent=overlay.name;button.append(mini,label);
-    button.addEventListener('click',()=>{state.overlayId=overlay.id;applyBranding();renderFrames();updatePreview({ pulse: true });});designs.append(button);
+  releaseContainerCanvases(designs);
+  designs.replaceChildren();
+  for (const overlay of BUILTIN_OVERLAYS) {
+    const button = document.createElement('button'); button.type = 'button'; button.className = 'frame-option overlay-option';
+    button.dataset.overlay = overlay.id; button.setAttribute('aria-pressed', String(state.overlayId === overlay.id));
+    const mini = document.createElement('canvas'); mini.className = 'overlay-mini';
+    const label = document.createElement('span'); label.textContent = overlay.name; button.append(mini, label);
+    button.addEventListener('click', () => { state.overlayId = overlay.id; applyBranding(); renderFrames(); updatePreview({ pulse: true }); });
+    designs.append(button);
   }
-  if(custom.length){const clear=document.createElement('button');clear.type='button';clear.className='frame-option';clear.textContent='우리 반 프레임 없음';clear.setAttribute('aria-pressed',String(!state.customId));clear.addEventListener('click',()=>{state.customId=null;applyBranding();renderFrames();updatePreview({ pulse: true });});designs.append(clear);}
+  updateOverlayThumbnails();
+  if (custom.length) {
+    const clear = document.createElement('button'); clear.type = 'button'; clear.className = 'frame-option';
+    clear.dataset.customClear = 'true';
+    clear.textContent = '우리 반 프레임 없음'; clear.setAttribute('aria-pressed', String(!state.customId));
+    clear.addEventListener('click', () => { state.customId = null; applyBranding(); renderFrames(); updatePreview({ pulse: true }); });
+    designs.append(clear);
+  }
   for (const frame of custom) {
     const button = document.createElement('button'); button.type = 'button'; button.className = 'frame-option custom';
+    button.dataset.customId = frame.id;
     button.classList.toggle('selected', state.customId === frame.id); button.setAttribute('aria-pressed', String(state.customId === frame.id));
-    const image = document.createElement('img');frameSource(frame.id).then(src=>image.src=src).catch(()=>{}); image.alt = ''; image.className = 'frame-swatch';
+    const image = document.createElement('img');
+    frameSource(frame.id).then(src => { if (myFrameVersion === frameRenderVersion && image.isConnected) image.src = src; }).catch(() => {});
+    image.alt = ''; image.className = 'frame-swatch';
     const label = document.createElement('span'); label.textContent = frame.name;
     button.append(image, label);
-    button.addEventListener('click', () => { state.customId = frame.id; applyBranding();renderFrames(); updatePreview({ pulse: true }); });
+    button.addEventListener('click', () => { state.customId = frame.id; applyBranding(); renderFrames(); updatePreview({ pulse: true }); });
     designs.append(button);
   }
 }
@@ -450,7 +588,9 @@ function setDesignStep(step, { instant = false } = {}) {
   stepTimer.stop();
   designStep = step; document.body.dataset.wizardStep = String(step);
   document.querySelectorAll('[data-design-step]').forEach(panel => { panel.hidden = Number(panel.dataset.designStep) !== step; });
-  applyBranding(); renderFrames(); updateLayoutButtons();
+  applyBranding();
+  if (step === 2 || !renderedFramesStructKey) renderFrames();
+  updateLayoutButtons();
   if (screen === 'design') {
     stepTimer.start(DESIGN_STEP_MS, { key: `design-${step}`, warnAtMs: 10000 });
     if (document.querySelector('dialog[open]')) stepTimer.pause();
@@ -764,14 +904,24 @@ function showSelection(){
 $('#selection-reset').addEventListener('click',()=>{if(completingSelection)return;slotSwapper?.cancelPending();if($('#selection-swap-status'))$('#selection-swap-status').textContent='';selectedIndices=[];renderSelection();});
 $('#selection-confirm').addEventListener('click',()=>{if(completingSelection||selectedIndices.length!==4)return;slotSwapper?.cancelPending();completingSelection=true;stepTimer.stop();completeSelection([...selectedIndices]);});
 function processingFailure(error){
-  photoError=error.message;renderProcessingError();$('#upload-retry').hidden=true;$('#photo-only').hidden=true;$('#offline-save-next').hidden=true;$('#local-download-photo').hidden=true;$('#processing-back').hidden=false;
+  const hasUnsavedPhoto = Boolean(resultBlob && !uploaded && !queuedCurrentUpload);
+  const suffix = hasUnsavedPhoto ? ' 지금 벗어나면 사진이 사라져요. 먼저 ‘이 기기에 사진 저장’으로 저장해 주세요.' : '';
+  photoError = `${error?.message || '처리 중 문제가 생겼어요.'}${suffix}`;
+  if (hasUnsavedPhoto && !queueSaveError) queueSaveError = error?.message || '기기 임시 보관에 실패했어요.';
+  renderProcessingError();
+  $('#upload-retry').hidden = !resultBlob;
+  $('#photo-only').hidden = true;
+  $('#offline-save-next').hidden = true;
+  $('#local-download-photo').hidden = !resultBlob;
+  $('#local-download-video').hidden = !videoBlob;
+  $('#processing-back').hidden = false;
 }
 async function completeSelection(indices){
   // Release rejected stills now; finish() synchronously prunes the matching clip buffers.
   const chosen=indices.map(i=>state.shots[i]);state.shots.forEach((s,i)=>{if(!indices.includes(i))s.width=0;});state.shots=chosen;clearSelection();
   try{
     uploadId = crypto.randomUUID(); const movieId = uploadId;
-    resultUrl = ''; resultQrDataUrl = ''; resultExpiresAt = 0;
+    resultUrl = ''; resultQrDataUrl = ''; resultExpiresAt = 0; resultContinuationToken = '';
     queuedCurrentUpload = false; queueSaveError = ''; offlineQueuedResult = false;
     const finalConfig = config(state.shots);
     const expectedVideoForTeam = videoExpected;
@@ -786,41 +936,36 @@ async function completeSelection(indices){
           videoBlob = blob; videoProcessing = false; processing.update('encoding',1);
           if(settings.testMode){videoUploaded=true;processing.update('video',1);revealResultWhenReady();return;}
           if (queuedCurrentUpload) {
-            const existing = await uploadQueue.readRecord(movieId).catch(() => null);
-            if (existing) {
-              const nextStatus = existing.status === 'needs_auth'
-                ? 'needs_auth'
-                : (existing.photoUploaded ? 'pending_video' : 'pending_photo');
-              await uploadQueue.saveRecord({
-                ...existing,
-                videoBlob: blob,
-                videoMime: blob.type || 'video/webm',
-                videoExpected: true,
-                status: nextStatus
-              });
-              if (session.paired && navigator.onLine !== false) uploadQueue.drain({ manual: false });
+            const attachRes = await uploadQueue.attachLateVideo(movieId, blob, blob.type || 'video/webm');
+            if (attachRes.saved) {
+              if (screen === 'result' && offlineQueuedResult) {
+                $('#result-ready-note').textContent = '사진과 타임랩스 영상 모두 기기에 보관됐어요 · 운영 설정에서 재전송 및 QR 복구가 가능해요.';
+              }
+              if (screen !== 'processing' && session.paired && navigator.onLine !== false) {
+                uploadQueue.drain({ manual: false });
+              }
+            } else {
+              queueSaveError = attachRes.message || '영상을 기기 저장소에 보관하지 못했어요.';
+              if (screen === 'result' && offlineQueuedResult) {
+                $('#result-ready-note').textContent = '사진만 기기에 보관됐어요. 영상은 용량 한도로 기기 저장에 실패해 메모리에 임시 보유 중이에요. 운영 설정에서 저장·재전송해 주세요.';
+              } else if (screen === 'processing') {
+                videoError = `${queueSaveError} 사진만 기기 보관 중이며 영상은 메모리에 임시 보유 중이에요. 이 기기에 영상을 직접 저장하거나 대기 항목을 정리해 주세요.`;
+                renderProcessingError();
+              }
             }
           }
           if (uploaded && screen === 'processing') uploadMovie();
           return;
         }
-        // Previous team already moved on while video was still encoding: attach videoBlob to its queued record safely.
+        // Previous team already moved on while video was still encoding: attach videoBlob safely without polluting next team UI.
         if (queuedUploadIds.has(movieId) && !settings.testMode) {
-          const existing = await uploadQueue.readRecord(movieId).catch(() => null);
-          if (existing) {
-            const nextStatus = existing.status === 'needs_auth'
-              ? 'needs_auth'
-              : (existing.photoUploaded ? 'pending_video' : 'pending_photo');
-            await uploadQueue.saveRecord({
-              ...existing,
-              videoBlob: blob,
-              videoMime: blob.type || 'video/webm',
-              videoExpected: true,
-              status: nextStatus
-            });
+          const attachRes = await uploadQueue.attachLateVideo(movieId, blob, blob.type || 'video/webm');
+          if (attachRes.saved) {
+            queuedUploadIds.delete(movieId);
             if (session.paired && navigator.onLine !== false) uploadQueue.drain({ manual: false });
+          } else if ($('#settings-dialog')?.open) {
+            renderQueueOps();
           }
-          queuedUploadIds.delete(movieId);
         }
       }).catch(async () => {
         if (uploadId === movieId) {
@@ -832,7 +977,10 @@ async function completeSelection(indices){
                 ...existing,
                 videoUnavailable: true,
                 status: existing.status === 'needs_auth' ? 'needs_auth' : (existing.photoUploaded ? 'pending_video' : 'pending_photo')
-              });
+              }, { bypassCapacity: true });
+              if (screen !== 'processing' && session.paired && navigator.onLine !== false) {
+                uploadQueue.drain({ manual: false });
+              }
             }
           }
           if(settings.testMode){videoSkipped=true;toast(videoError);revealResultWhenReady();}else renderProcessingError();
@@ -845,7 +993,7 @@ async function completeSelection(indices){
               ...existing,
               videoUnavailable: true,
               status: existing.status === 'needs_auth' ? 'needs_auth' : (existing.photoUploaded ? 'pending_video' : 'pending_photo')
-            });
+            }, { bypassCapacity: true });
             if (session.paired && navigator.onLine !== false) uploadQueue.drain({ manual: false });
           }
           queuedUploadIds.delete(movieId);
@@ -866,15 +1014,15 @@ async function completeSelection(indices){
     $('#qr-area').hidden=settings.testMode;
     if(settings.testMode){uploaded=true;processing.update('photo',1);$('#expiry-label').textContent='';await revealResultWhenReady();}
     else if (navigator.onLine === false) {
-      await persistCurrentTeamToQueue({
+      const saveRes = await persistCurrentTeamToQueue({
         reason: 'offline',
         statusOverride: videoProcessing ? 'encoding_video' : 'pending_photo',
         errorMessage: '인터넷 연결이 끊겨 기기에 임시 보관하고 있어요.'
       });
-      if (queuedCurrentUpload) {
+      if (queuedCurrentUpload && saveRes.saved) {
         revealOfflineQueuedResult();
       } else {
-        photoError = queueSaveError || '인터넷이 끊겼고 기기 임시 보관에 실패했어요. 이 기기에 사진을 직접 저장해 주세요.';
+        photoError = `${queueSaveError || '인터넷이 끊겼고 기기 임시 보관에 실패했어요.'} 지금 벗어나면 사진이 사라지니 ‘이 기기에 사진 저장’으로 먼저 저장해 주세요.`;
         renderProcessingError();
       }
     } else {
@@ -924,6 +1072,7 @@ $('#capture-start').addEventListener('click',beginCapture);
 const uploadQueue = createUploadQueue({
   getSession: () => session,
   isTestMode: () => Boolean(settings.testMode),
+  getForegroundUploadId: () => (screen === 'processing' ? uploadId : null),
   onAuthExpired: () => {
     session.paired = false;
     refreshPairUI();
@@ -976,6 +1125,7 @@ async function persistCurrentTeamToQueue({ reason = 'failed', statusOverride = n
     photoUploaded: uploaded,
     videoUploaded,
     videoUnavailable: videoSkipped || videoFailed,
+    continuationToken: resultContinuationToken,
     resultUrl,
     qrDataUrl: resultQrDataUrl,
     expiresAt: resultExpiresAt,
@@ -1001,14 +1151,26 @@ function revealOfflineQueuedResult() {
   if (uploaded && resultQrDataUrl) {
     $('#qr-area').hidden = false;
     $('#offline-result-box').hidden = true;
-    $('#result-ready-note').textContent = '사진 QR이 준비됐어요. 타임랩스 영상은 기기에 보관돼 자동으로 전송돼요.';
+    $('#result-ready-note').textContent = videoProcessing
+      ? '사진 QR이 준비됐어요. 타임랩스 영상은 마무리 후 기기에 보관돼 자동으로 전송돼요.'
+      : '사진 QR이 준비됐어요. 타임랩스 영상은 기기에 보관돼 자동으로 전송돼요.';
   } else {
     $('#qr-area').hidden = true;
     $('#offline-result-box').hidden = false;
+    const titleEl = $('#offline-result-box b');
+    if (titleEl) {
+      titleEl.textContent = videoProcessing
+        ? '사진을 기기에 보관했어요.'
+        : (videoExpected && !videoSkipped && !videoFailed && videoBlob ? '사진과 영상을 기기에 보관했어요.' : '기기에 보관했어요.');
+    }
     $('#offline-result-detail').textContent = session.paired
-      ? '인터넷이 연결되면 자동으로 전송돼요. 운영 선생님께 알려주세요.'
+      ? (videoProcessing
+        ? '사진은 기기에 보관했고, 타임랩스 영상은 마무리 중이에요. 인터넷이 연결되면 자동으로 전송돼요. 운영 선생님께 알려주세요.'
+        : '인터넷이 연결되면 자동으로 전송돼요. 운영 선생님께 알려주세요.')
       : '운영 PIN 연결이 필요해 기기에 보관했어요. 운영 선생님께 알려주세요.';
-    $('#result-ready-note').textContent = '임시 보관 완료 · 운영 설정에서 재전송 및 QR 복구가 가능해요.';
+    $('#result-ready-note').textContent = videoProcessing
+      ? '사진 임시 보관 완료 · 영상 마무리 후 함께 보관돼요.'
+      : '임시 보관 완료 · 운영 설정에서 재전송 및 QR 복구가 가능해요.';
   }
   showScreen('result');
 }
@@ -1024,6 +1186,23 @@ function downloadInMemoryPhoto() {
     a.click();
     a.remove();
     toast('이 기기에 사진을 저장했어요.');
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
+
+function downloadInMemoryVideo() {
+  if (!videoBlob) return;
+  const ext = videoBlob.type?.includes('mp4') ? 'mp4' : 'webm';
+  const url = URL.createObjectURL(videoBlob);
+  try {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `photobooth-timelapse-${(uploadId || 'local').slice(0, 8)}.${ext}`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    toast('이 기기에 영상을 저장했어요.');
   } finally {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
@@ -1053,6 +1232,7 @@ async function uploadResult() {
     resultUrl = result.url || '';
     resultQrDataUrl = result.qr || '';
     resultExpiresAt = Number(result.expiresAt) || 0;
+    resultContinuationToken = result.continuationToken || resultContinuationToken;
     // Prepare the final QR offscreen; reveal it only after both files are ready.
     $('#qr-image').src = result.qr; await $('#qr-image').decode();
     if (screen !== 'processing' || expectedUploadId !== uploadId) return;
@@ -1063,16 +1243,19 @@ async function uploadResult() {
         uploadId: expectedUploadId,
         photoUploaded: true,
         photoBlob: null,
+        continuationToken: resultContinuationToken,
         resultUrl,
         qrDataUrl: resultQrDataUrl,
         expiresAt: resultExpiresAt,
         status: videoExpected && !videoUploaded && !videoSkipped ? (videoProcessing ? 'encoding_video' : 'pending_video') : 'uploading'
-      });
+      }, { bypassCapacity: true });
     }
+    // Live connectivity confirmed: wake any stalled background queue items (active team excluded by foreground guard).
+    if (!settings.testMode) uploadQueue.wakeAndDrain({ resetAttempts: true }).catch(() => {});
     processing.update('photo',1); uploadMovie(); revealResultWhenReady();
   } catch (error) {
     if (screen !== 'processing' || expectedUploadId !== uploadId) return;
-    const isAuth = error?.status === 401 || /HTTP 401\b/.test(String(error?.message || ''));
+    const isAuth = error?.stage !== 'direct-put' && (error?.status === 401 || /HTTP 401\b/.test(String(error?.message || '')));
     const isPermanent = [400, 413, 415, 422].includes(error?.status);
     if (isAuth) { session.paired = false; refreshPairUI(); }
     const baseMsg = error.name === 'AbortError'
@@ -1086,8 +1269,10 @@ async function uploadResult() {
     });
     if (screen !== 'processing' || expectedUploadId !== uploadId) return;
     photoError = saveRes.saved
-      ? `${baseMsg} 기기에 임시 보관했어요. 다시 시도하거나 다음으로 넘어갈 수 있어요.`
-      : `${baseMsg} ${saveRes.message || '자동 임시 보관에 실패했어요.'}`;
+      ? (videoProcessing
+        ? `${baseMsg} 사진은 기기에 임시 보관했고 영상은 마무리 중이에요. 다시 시도하거나 다음으로 넘어갈 수 있어요.`
+        : `${baseMsg} 기기에 임시 보관했어요. 다시 시도하거나 다음으로 넘어갈 수 있어요.`)
+      : `${baseMsg} ${saveRes.message || '자동 임시 보관에 실패했어요.'} 지금 벗어나면 사진이 사라지니 ‘이 기기에 사진 저장’으로 먼저 저장해 주세요.`;
   } finally {
     clearTimeout(timeout);
     if (expectedUploadId === uploadId) { uploading = false; renderProcessingError(); }
@@ -1099,6 +1284,7 @@ $('#offline-save-next').addEventListener('click', () => {
   revealOfflineQueuedResult();
 });
 $('#local-download-photo').addEventListener('click', downloadInMemoryPhoto);
+$('#local-download-video').addEventListener('click', downloadInMemoryVideo);
 function renderProcessingError() {
   if (screen !== 'processing') return;
   $('#processing-error').hidden = !photoError && !videoError;
@@ -1108,6 +1294,7 @@ function renderProcessingError() {
   $('#photo-only').hidden = !!photoError || !videoError || !uploaded || videoUploading;
   $('#offline-save-next').hidden = !queuedCurrentUpload || uploading || videoUploading;
   $('#local-download-photo').hidden = !resultBlob || !queueSaveError;
+  $('#local-download-video').hidden = !videoBlob || !queueSaveError;
 }
 async function revealResultWhenReady() {
   if (screen !== 'processing' || revealing || !uploaded || (videoExpected && !videoUploaded && !videoSkipped)) return;
@@ -1145,12 +1332,12 @@ async function uploadMovie() {
   try {
     if (session.uploadMode === 'supabase') {
       const { uploadVideo } = await import('./direct-upload.js');
-      await uploadVideo(videoBlob,expectedId,controller.signal, fraction => { if (uploadId === expectedId) processing.update('video',fraction); });
+      await uploadVideo(videoBlob,expectedId,controller.signal, fraction => { if (uploadId === expectedId) processing.update('video',fraction); }, resultContinuationToken);
     } else if (session.uploadMode === 'blob') {
       const { uploadVideo } = await import('./blob-upload.js');
-      await uploadVideo(videoBlob,expectedId,controller.signal, fraction => { if (uploadId === expectedId) processing.update('video',fraction); });
+      await uploadVideo(videoBlob,expectedId,controller.signal, fraction => { if (uploadId === expectedId) processing.update('video',fraction); }, resultContinuationToken);
     } else {
-      const response = await fetch('/api/videos',{method:'POST',headers:{'Content-Type':videoBlob.type,'X-Upload-Id':expectedId},body:videoBlob,signal:controller.signal});
+      const response = await fetch('/api/videos',{method:'POST',headers:{'Content-Type':videoBlob.type,'X-Upload-Id':expectedId,...(resultContinuationToken ? {'X-Upload-Continuation':resultContinuationToken} : {})},body:videoBlob,signal:controller.signal});
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         if (response.status === 401) { session.paired = false; refreshPairUI(); }
@@ -1158,11 +1345,13 @@ async function uploadMovie() {
       }
     }
     if (uploadId !== expectedId) return;
-    videoUploaded = true; processing.update('video',1); revealResultWhenReady();
+    videoUploaded = true; processing.update('video',1);
+    if (!settings.testMode) uploadQueue.wakeAndDrain({ resetAttempts: true }).catch(() => {});
+    revealResultWhenReady();
   } catch (error) {
     if (uploadId !== expectedId) return;
-    const isAuth = error?.status === 401 || /HTTP 401\b/.test(String(error?.message || ''));
-    const isPermanent = [400, 413, 415, 422].includes(error?.status);
+    const isAuth = error?.stage !== 'direct-put' && (error?.status === 401 || /HTTP 401\b/.test(String(error?.message || '')));
+    const isPermanent = [400, 404, 413, 415, 422].includes(error?.status);
     if (isAuth) { session.paired = false; refreshPairUI(); }
     const baseMsg = error?.name === 'AbortError' ? '영상 전송 시간이 초과되었어요.' : (error?.message || '영상 전송이 끊겼어요.');
     const saveRes = await persistCurrentTeamToQueue({
@@ -1175,7 +1364,7 @@ async function uploadMovie() {
     if (uploadId !== expectedId) return;
     videoError = saveRes.saved
       ? `${baseMsg} 사진 QR은 이미 발급됐고, 영상은 기기에 임시 보관했어요.`
-      : `${baseMsg} ${saveRes.message || '영상 자동 보관에 실패했어요.'}`;
+      : `${baseMsg} ${saveRes.message || '영상 자동 보관에 실패했어요.'} ‘이 기기에 영상 저장’으로 직접 저장하거나 사진만 받아갈 수 있어요.`;
   } finally {
     clearTimeout(timeout);
     if (uploadId === expectedId) {
@@ -1188,7 +1377,7 @@ $('#photo-only').addEventListener('click', async () => {
   const expectedId = uploadId;
   $('#photo-only').disabled = true;
   try {
-    const response = await fetch('/api/videos/unavailable',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uploadId:expectedId}),signal:AbortSignal.timeout(15000)});
+    const response = await fetch('/api/videos/unavailable',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({uploadId:expectedId,...(resultContinuationToken ? {continuationToken:resultContinuationToken} : {})}),signal:AbortSignal.timeout(15000)});
     if (!response.ok) throw new Error();
     if (expectedId !== uploadId) return;
     videoSkipped = true; videoError = ''; revealResultWhenReady();
@@ -1197,6 +1386,7 @@ $('#photo-only').addEventListener('click', async () => {
 });
 $('#processing-back').addEventListener('click', () => {
   timelapse?.cancel(); timelapse = null; uploadId = null; resultBlob = null;
+  resultContinuationToken = '';
   queuedCurrentUpload = false; queueSaveError = ''; offlineQueuedResult = false;
   videoProcessing = false; enterDesign(3);
 });
@@ -1225,7 +1415,7 @@ function resetSession() {
   videoBlob = null; videoExpected = videoProcessing = videoUploading = videoUploaded = videoFailed = false;
   videoSkipped = revealing = false; photoError = videoError = ''; uploading = false;
   queuedCurrentUpload = false; queueSaveError = ''; offlineQueuedResult = false;
-  resultUrl = ''; resultQrDataUrl = ''; resultExpiresAt = 0;
+  resultUrl = ''; resultQrDataUrl = ''; resultExpiresAt = 0; resultContinuationToken = '';
   state.shots.forEach(s=>s.width=0);clearSelection();
   run++; state = freshState(); designStep = 1; previewVersion++;
   resultBlob = null; uploadId = null; uploaded = false;
@@ -1238,17 +1428,26 @@ function resetSession() {
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden && capturing) run++;
-  if (!document.hidden && screen === 'camera') keepAwake();
-  if (!document.hidden) syncIdle(false);
+  if (document.hidden) {
+    clearInterval(remoteExpiryTimer);
+    clearTimeout(remoteExpiryHudTimer);
+    remoteExpiryHudTimer = 0;
+  } else {
+    if (screen === 'camera') keepAwake();
+    syncIdle(false);
+    syncRemoteExpiryHud();
+    if ($('#settings-dialog')?.open) renderRemoteUI(remoteCamera.getState());
+  }
 });
 window.addEventListener('offline', () => toast('인터넷 연결이 끊겼어요. 촬영 결과는 유지돼요.'));
-window.addEventListener('pageshow',async event=>{if(event.persisted){try{settings.customFrames=await readFrames();if(screen==='design'){renderFrames();updatePreview();}}catch{toast('기기 프레임을 불러오지 못했어요. 운영 설정을 확인해 주세요.');}}});
+window.addEventListener('pageshow',async event=>{if(event.persisted){try{settings.customFrames=await readFrames();framesRevision++;if(screen==='design'){renderFrames({force:true});updatePreview();}}catch{toast('기기 프레임을 불러오지 못했어요. 운영 설정을 확인해 주세요.');}}});
 window.addEventListener('pagehide', () => {
   stepTimer.stop();
   printStage?.dispose();
   slotSwapper?.dispose();
   uploadQueue?.dispose();
   clearInterval(remoteExpiryTimer);
+  clearTimeout(remoteExpiryHudTimer);
   if (remoteCamera.getState().roomId) remoteCamera.disconnect({ notifyServer: true, keepalive: true });
 });
 window.addEventListener('resize', () => {
@@ -1420,9 +1619,15 @@ async function renderQueueOps() {
 
   const summary = await uploadQueue.getSummary();
   const capMb = Math.round(summary.maxBytes / (1024 * 1024));
-  summaryEl.textContent = `전송 대기 ${summary.pendingCount}/${summary.maxTeams}팀 · ${formatBytes(summary.totalBytes)} / ${capMb} MB`;
+  if (summary.storageError) {
+    summaryEl.textContent = `기기 보관함 확인 불가 (${summary.storageErrorCode || 'IDB_UNAVAILABLE'})`;
+    summaryEl.dataset.storageError = 'true';
+  } else {
+    summaryEl.textContent = `전송 대기 ${summary.pendingCount}/${summary.maxTeams}팀 · ${formatBytes(summary.totalBytes)} / ${capMb} MB`;
+    delete summaryEl.dataset.storageError;
+  }
   if (retryAllBtn) {
-    retryAllBtn.hidden = summary.pendingCount === 0;
+    retryAllBtn.hidden = summary.storageError || summary.pendingCount === 0;
     retryAllBtn.disabled = uploadQueue.isDraining() || !session.paired || settings.testMode;
   }
 
@@ -1436,12 +1641,25 @@ async function renderQueueOps() {
   };
 
   listEl.replaceChildren();
-  if (!summary.items.length) {
+  if (summary.storageError && !summary.items.length) {
+    const err = document.createElement('p');
+    err.className = 'ops-warning';
+    err.dataset.level = 'error';
+    err.textContent = `기기 임시 보관함(IndexedDB)을 읽지 못했어요: ${summary.storageErrorMessage || '저장소 접근 불가'}`;
+    listEl.append(err);
+  } else if (!summary.items.length) {
     const empty = document.createElement('p');
     empty.className = 'ops-queue-empty';
     empty.textContent = '전송 대기 중인 항목이 없어요.';
     listEl.append(empty);
   } else {
+    if (summary.storageError) {
+      const err = document.createElement('p');
+      err.className = 'ops-warning';
+      err.dataset.level = 'error';
+      err.textContent = `기기 저장소 접근 실패(${summary.storageErrorCode || 'IDB_UNAVAILABLE'}) · 아래 메모리 보유 항목을 먼저 저장해 주세요.`;
+      listEl.append(err);
+    }
     for (const item of summary.items) {
       const card = document.createElement('div');
       card.className = 'ops-queue-item';
@@ -1461,11 +1679,22 @@ async function renderQueueOps() {
       const meta = document.createElement('p');
       meta.className = 'ops-queue-meta';
       const parts = [
-        item.photoUploaded ? '사진 완료' : '사진 대기',
-        item.videoExpected ? (item.videoUploaded ? '영상 완료' : item.videoUnavailable ? '영상 생략' : '영상 대기') : '영상 없음'
+        item.photoUploaded ? '사진 완료' : (item.hasPhotoBlob ? '사진 기기 보관' : '사진 대기'),
+        item.videoExpected
+          ? (item.videoUploaded
+            ? '영상 완료'
+            : item.videoUnavailable
+              ? '영상 생략'
+              : item.hasVideoBlob
+                ? '영상 기기 보관'
+                : item.hasInMemoryVideo
+                  ? '영상 기기저장 실패(메모리 보유)'
+                  : '영상 대기')
+          : '영상 없음'
       ];
       if (item.attempts > 0) parts.push(`시도 ${item.attempts}회`);
-      if (item.lastError) parts.push(item.lastError);
+      if (item.videoStorageError) parts.push(item.videoStorageError);
+      else if (item.lastError) parts.push(item.lastError);
       meta.textContent = parts.join(' · ');
 
       const actions = document.createElement('div');
@@ -1485,6 +1714,15 @@ async function renderQueueOps() {
         dlBtn.textContent = '사진 저장';
         dlBtn.addEventListener('click', () => { uploadQueue.downloadPendingPhoto(item.uploadId).catch(() => toast('사진을 저장하지 못했어요.')); });
         actions.append(dlBtn);
+      }
+
+      if (item.hasVideoBlob || item.hasInMemoryVideo) {
+        const dlVidBtn = document.createElement('button');
+        dlVidBtn.type = 'button';
+        dlVidBtn.className = 'button secondary';
+        dlVidBtn.textContent = '영상 저장';
+        dlVidBtn.addEventListener('click', () => { uploadQueue.downloadPendingVideo(item.uploadId).catch(() => toast('영상을 저장하지 못했어요.')); });
+        actions.append(dlVidBtn);
       }
 
       if (item.qrDataUrl) {
@@ -1834,10 +2072,10 @@ $('#settings-form').addEventListener('submit', async event => {
   if (document.activeElement === $('#booth-pin')) { $('#pair-button').click(); return; }
   const next = { ...draft, school: $('#setting-school').value.trim().replace(/^haegang high school$/i,'Haegang High School'), countdown: 5, mirror: $('#setting-mirror').value === 'true', fillLight: $('#setting-fill-light').value === 'true',captureMode:$('#setting-capture-mode').value,testMode:$('#setting-test-mode').value==='true' };
   try {
-    await writeFrames(next.customFrames);await writeSettings(next);next.customFrames=await readFrames();settings = next;
+    await writeFrames(next.customFrames);await writeSettings(next);next.customFrames=await readFrames();settings = next; framesRevision++;
     document.body.dataset.fillLight = String(!!settings.fillLight);
     if (!settings.customFrames.some(item => item.id === state.customId)) state.customId = null;
-    applyBranding(); renderFrames();
+    applyBranding(); renderFrames({ force: true });
     if (screen === 'design') updatePreview();
     cameraSourceChangedInDialog = false;
     $('#settings-dialog').close(); toast('부스 설정을 저장했어요.');

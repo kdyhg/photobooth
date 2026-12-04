@@ -140,6 +140,14 @@ export function createPreflightRunner({
   async function evaluateLocalQueue() {
     try {
       const summary = await getQueueSummary();
+      if (summary?.storageError) {
+        return {
+          id: 'localQueue',
+          label: '기기 임시 보관 · 여유 공간',
+          status: 'fail',
+          detail: `기기 저장소(IndexedDB)를 확인하지 못했어요(${summary.storageErrorCode || 'IDB_UNAVAILABLE'}). ${summary.storageErrorMessage || '브라우저 저장 공간 권한을 확인해 주세요.'}`
+        };
+      }
       let estNote = '';
       let lowDisk = false;
       if (navigator.storage?.estimate) {

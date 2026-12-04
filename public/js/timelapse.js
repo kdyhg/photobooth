@@ -81,6 +81,11 @@ export function startTimelapse(video, ratio, mirror, shotCount = 4) {
       foreground=document.createElement('canvas');foreground.width=canvas.width;foreground.height=canvas.height;
       const fg=foreground.getContext('2d');fg.scale(scale,scale);
       await drawOverlay(fg,config);await drawFooter(fg,config);
+      // Sample the static background + overlay + footer once (5 reads total instead of per-frame GPU readbacks)
+      // and pre-render the capture date onto the cached foreground after overlay/footer.
+      context.setTransform(scale,0,0,scale,0,0);drawBackground(context,config,[]);
+      context.drawImage(foreground,0,0,g.width,g.height);
+      drawCaptureDate(fg,config,scale,{sampleCtx:context});
       let previousTime = -1;
       async function draw(sourceTime) {
         if (sourceTime < previousTime) positions.fill(0);
@@ -107,7 +112,6 @@ export function startTimelapse(video, ratio, mirror, shotCount = 4) {
         if (cancelled) throw new Error('영상 만들기가 중단됐어요.');
         context.setTransform(scale,0,0,scale,0,0);drawBackground(context,config,images);
         context.drawImage(foreground,0,0,g.width,g.height);
-        drawCaptureDate(context,config,scale);
       }
       await draw(0);
       encoderStream = canvas.captureStream(fps);

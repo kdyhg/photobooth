@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -1773,9 +1774,11 @@ test('POST /api/ops/preflight enforces auth/origin, distinguishes local unconfig
   assert.equal(localData.checks.gateway.status, 'unconfigured');
   assert.equal(localRaw.includes('123456'), false, 'must never leak booth PIN');
 
-  // 2) Mocked cloud Drive + Gateway: performs real quota & /health probes (not just enabled flags!), reports honest scope, and never leaks tokens/folder IDs.
+  // 2) Real createGatewayHandler() + Drive quota probe: proves client <-> Worker /healthz contract (not a mocked /health!), distinguishes driveConfigured true vs false, and never leaks secrets.
   let quotaCalls = 0;
   let gwCalls = 0;
+  const gwHandler = createGatewayHandler();
+  let gwDriveConfigured = true;
   const mockDrive = {
     enabled: true,
     getQuota: async () => {
@@ -1786,10 +1789,20 @@ test('POST /api/ops/preflight enforces auth/origin, distinguishes local unconfig
   const mockGw = createMediaGatewayClient({
     url: 'https://gw.example.workers.dev',
     secret: 'preflight-gateway-secret-must-be-32-chars-long',
-    fetchImpl: async url => {
+    fetchImpl: async (url, init) => {
       gwCalls++;
-      assert.equal(url, 'https://gw.example.workers.dev/health');
-      return new Response(JSON.stringify({ ok: true, driveConfigured: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+      assert.equal(url, 'https://gw.example.workers.dev/healthz');
+      const env = {
+        ALLOWED_ORIGIN: 'https://photobooth-hg.vercel.app',
+        MEDIA_GATEWAY_SECRET: 'preflight-gateway-secret-must-be-32-chars-long',
+        ...(gwDriveConfigured ? {
+          GOOGLE_CLIENT_ID: 'cid',
+          GOOGLE_CLIENT_SECRET: 'csec',
+          GOOGLE_REFRESH_TOKEN: 'rtok',
+          GOOGLE_DRIVE_FOLDER_ID: 'fid'
+        } : {})
+      };
+      return gwHandler(new Request(url, init), env);
     }
   });
   const cloud = await booth(t, {
@@ -1813,6 +1826,16 @@ test('POST /api/ops/preflight enforces auth/origin, distinguishes local unconfig
   assert.equal(cloudData.checks.gateway.scope, 'health-only');
   assert.match(cloudData.checks.gateway.detail, /실제 업로드 미검증/);
   assert.equal(cloudRaw.includes('preflight-gateway-secret'), false, 'must never leak gateway secret');
+
+  gwDriveConfigured = false;
+  const warnRes = await fetch(`${cloud.origin}/api/ops/preflight`, {
+    method: 'POST',
+    headers: { Origin: cloud.origin, Cookie: cloud.cookie }
+  });
+  assert.equal(warnRes.status, 200);
+  const warnData = await warnRes.json();
+  assert.equal(warnData.checks.gateway.status, 'warn');
+  assert.equal(warnData.checks.gateway.code, 'GATEWAY_DRIVE_UNCONFIGURED');
 
   // 3) Timeout & failure isolation: hanging Drive + failing Gateway resolve cleanly within timeout without blocking /api/session!
   const slowDrive = {
@@ -1845,4 +1868,218 @@ test('POST /api/ops/preflight enforces auth/origin, distinguishes local unconfig
   assert.equal(pfData.checks.drive.code, 'DRIVE_TIMEOUT');
   assert.equal(pfData.checks.gateway.status, 'fail');
   assert.equal(pfData.checks.gateway.code, 'GATEWAY_HTTP_503');
+});
+
+test('PIN re-pair preserves same-device photo idempotency and video attachment while blocking cross-device forgery and supporting legacy 3-part cookies', async t => {
+  const secret = 'test-session-secret-for-repair-continuity';
+  const b = await booth(t, { secret });
+  const image = await readFile(new URL('../public/templates/strip-overlay.png', import.meta.url));
+  const mp4 = Buffer.alloc(128); mp4.write('ftyp', 4); mp4.write('isom', 8);
+
+  const extractCookies = res => {
+    const raw = typeof res.headers.getSetCookie === 'function'
+      ? res.headers.getSetCookie()
+      : [res.headers.get('set-cookie')].filter(Boolean);
+    const map = {};
+    for (const c of raw) {
+      const pair = c.split(';')[0];
+      const eq = pair.indexOf('=');
+      if (eq > 0) map[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+    }
+    return map;
+  };
+  const cookieHeader = jar => Object.entries(jar).filter(([, v]) => v).map(([k, v]) => `${k}=${v}`).join('; ');
+
+  // 1) Device A pairs -> receives both booth_session (4-part) and persistent booth_device cookie.
+  const pairA1 = await fetch(`${b.origin}/api/pair`, {
+    method: 'POST',
+    headers: { Origin: b.origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin: 'test-pin-only' })
+  });
+  assert.equal(pairA1.status, 200);
+  const jarA = extractCookies(pairA1);
+  assert.ok(jarA.booth_session, 'booth_session set');
+  assert.ok(jarA.booth_device, 'booth_device set');
+  assert.equal(jarA.booth_session.split('.').length, 4, 'new session uses 4-part device-bound format');
+
+  // Upload photo with expectVideo=1 under session A1.
+  const uploadId = 'repair-continuity-upload-0001';
+  const photoRes = await fetch(`${b.origin}/api/photos`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: cookieHeader(jarA), 'Content-Type': 'image/png', 'X-Upload-Id': uploadId, 'X-Expect-Video': '1' },
+    body: image
+  });
+  assert.equal(photoRes.status, 201);
+  const photo = await photoRes.json();
+  const token = photo.url.split('/').at(-1);
+  assert.ok(photo.continuationToken, 'photo response includes signed continuationToken');
+
+  // Unpair Device A -> booth_session cleared, booth_device preserved in browser jar!
+  const unpairRes = await fetch(`${b.origin}/api/unpair`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: cookieHeader(jarA) }
+  });
+  assert.equal(unpairRes.status, 200);
+  const unpairCookies = extractCookies(unpairRes);
+  assert.equal(unpairCookies.booth_session, '');
+  assert.equal(unpairCookies.booth_device, undefined, 'unpair must preserve booth_device');
+
+  // Re-pair Device A -> new session nonce, SAME booth_device!
+  const pairA2 = await fetch(`${b.origin}/api/pair`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: `booth_device=${jarA.booth_device}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin: 'test-pin-only' })
+  });
+  assert.equal(pairA2.status, 200);
+  const jarA2 = { booth_device: jarA.booth_device, ...extractCookies(pairA2) };
+  assert.notEqual(jarA2.booth_session, jarA.booth_session);
+  assert.equal(jarA2.booth_device, jarA.booth_device);
+
+  // Retry photo upload under new session A2 -> idempotent same URL, single record!
+  const retryPhotoRes = await fetch(`${b.origin}/api/photos`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: cookieHeader(jarA2), 'Content-Type': 'image/png', 'X-Upload-Id': uploadId, 'X-Expect-Video': '1' },
+    body: image
+  });
+  assert.equal(retryPhotoRes.status, 201);
+  const retryPhoto = await retryPhotoRes.json();
+  assert.equal(retryPhoto.url, photo.url, 'same-device retry after PIN re-pair must stay idempotent');
+
+  // Attach delayed video under new session A2 -> succeeds (201) on same QR!
+  const videoRes = await fetch(`${b.origin}/api/videos`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: cookieHeader(jarA2), 'Content-Type': 'video/mp4', 'X-Upload-Id': uploadId },
+    body: mp4
+  });
+  assert.equal(videoRes.status, 201);
+  const metaAfterVideo = await (await fetch(`${b.origin}/api/photos/${token}`)).json();
+  assert.equal(metaAfterVideo.videoStatus, 'ready');
+
+  // 2) Device A uploads photo #2, then cookies are completely wiped (no booth_device) and re-paired -> continuationToken still attaches video!
+  const uploadId2 = 'repair-continuity-upload-0002';
+  const photo2Res = await fetch(`${b.origin}/api/photos`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: cookieHeader(jarA2), 'Content-Type': 'image/png', 'X-Upload-Id': uploadId2, 'X-Expect-Video': '1' },
+    body: image
+  });
+  assert.equal(photo2Res.status, 201);
+  const photo2 = await photo2Res.json();
+  const token2 = photo2.url.split('/').at(-1);
+
+  // Simulate cookie wipe: fresh pair without booth_device cookie -> gets a DIFFERENT deviceId.
+  const pairB = await fetch(`${b.origin}/api/pair`, {
+    method: 'POST',
+    headers: { Origin: b.origin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pin: 'test-pin-only' })
+  });
+  const jarB = extractCookies(pairB);
+  assert.notEqual(jarB.booth_device, jarA.booth_device);
+
+  // Cross-device forgery WITHOUT continuationToken MUST be rejected (404)!
+  const forgedVideo = await fetch(`${b.origin}/api/videos`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: cookieHeader(jarB), 'Content-Type': 'video/mp4', 'X-Upload-Id': uploadId2 },
+    body: mp4
+  });
+  assert.equal(forgedVideo.status, 404, 'different device without continuationToken cannot attach to another device photo');
+
+  // Tampered continuationToken MUST be rejected (404)!
+  const tamperedCont = await fetch(`${b.origin}/api/videos`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: cookieHeader(jarB), 'Content-Type': 'video/mp4', 'X-Upload-Id': uploadId2, 'X-Upload-Continuation': `${photo2.continuationToken}x` },
+    body: mp4
+  });
+  assert.equal(tamperedCont.status, 404);
+
+  // Wrong uploadId with photo2's continuationToken MUST be rejected (404)!
+  const wrongIdCont = await fetch(`${b.origin}/api/videos`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: cookieHeader(jarB), 'Content-Type': 'video/mp4', 'X-Upload-Id': 'different-upload-id-9999', 'X-Upload-Continuation': photo2.continuationToken },
+    body: mp4
+  });
+  assert.equal(wrongIdCont.status, 404);
+
+  // Valid continuationToken behind paired auth attaches video cleanly to photo #2!
+  const contVideoRes = await fetch(`${b.origin}/api/videos`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: cookieHeader(jarB), 'Content-Type': 'video/mp4', 'X-Upload-Id': uploadId2, 'X-Upload-Continuation': photo2.continuationToken },
+    body: mp4
+  });
+  assert.equal(contVideoRes.status, 201);
+  const meta2 = await (await fetch(`${b.origin}/api/photos/${token2}`)).json();
+  assert.equal(meta2.videoStatus, 'ready');
+
+  // Cross-device photo upload with same uploadId creates Device B's own record without overwriting Device A's photo!
+  const crossPhotoRes = await fetch(`${b.origin}/api/photos`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: cookieHeader(jarB), 'Content-Type': 'image/png', 'X-Upload-Id': uploadId },
+    body: image
+  });
+  assert.equal(crossPhotoRes.status, 201);
+  const crossPhoto = await crossPhotoRes.json();
+  assert.notEqual(crossPhoto.url, photo.url, 'different device must not collide with Device A photo');
+
+  // 3) Legacy 3-part booth_session cookie (expires.nonce.sig) remains valid for existing paired iPads during rollout!
+  const legacyExp = String(Date.now() + 3600_000);
+  const legacyNonce = 'a'.repeat(32);
+  const legacySig = crypto.createHmac('sha256', secret).update(`${legacyExp}.${legacyNonce}`).digest('hex');
+  const legacyCookie = `booth_session=${legacyExp}.${legacyNonce}.${legacySig}`;
+  const legacySession = await (await fetch(`${b.origin}/api/session`, { headers: { Cookie: legacyCookie } })).json();
+  assert.equal(legacySession.paired, true);
+  const legacyUpload = await fetch(`${b.origin}/api/photos`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: legacyCookie, 'Content-Type': 'image/png', 'X-Upload-Id': 'legacy-3part-upload-0001' },
+    body: image
+  });
+  assert.equal(legacyUpload.status, 201);
+});
+
+test('iPhone remote camera room defaults to 4h TTL with matching signaling document expiresAt and short 10m join QR TTL', async t => {
+  const savedSignalDocs = new Map();
+  const baseDir = await mkdtemp(path.join(os.tmpdir(), 'four-shots-4h-'));
+  t.after(() => rm(baseDir, { recursive: true, force: true }));
+  const baseStorage = await fileStorage(baseDir);
+  const spyStorage = {
+    ...baseStorage,
+    async createSignalDoc(key, data) {
+      savedSignalDocs.set(key, structuredClone(data));
+      return baseStorage.createSignalDoc(key, data);
+    },
+    async writeSignalDoc(key, data, opts) {
+      savedSignalDocs.set(key, structuredClone(data));
+      return baseStorage.writeSignalDoc(key, data, opts);
+    }
+  };
+  const b = await booth(t, { storage: spyStorage });
+  const createRes = await fetch(`${b.origin}/api/camera/rooms`, {
+    method: 'POST',
+    headers: { Origin: b.origin, Cookie: b.cookie }
+  });
+  assert.equal(createRes.status, 201);
+  const room = await createRes.json();
+  assert.equal(room.expiresAt - room.createdAt, 4 * 3600_000, 'default room TTL must be 4 hours');
+  assert.equal(room.joinExpiresAt - room.createdAt, 10 * 60_000, 'join QR TTL must remain short (10 minutes)');
+
+  // Join room using QR fragment sender token and post a signal -> both claim and signal box docs carry explicit 4h expiresAt!
+  const joinToken = new URLSearchParams(new URL(room.senderUrl).hash.slice(1)).get('token');
+  const joinRes = await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/join`, {
+    method: 'POST',
+    headers: { Origin: b.origin, 'X-Camera-Token': joinToken }
+  });
+  assert.equal(joinRes.status, 200);
+  const { senderSessionToken } = await joinRes.json();
+
+  const sigRes = await fetch(`${b.origin}/api/camera/rooms/${room.roomId}/signals`, {
+    method: 'POST',
+    headers: { Origin: b.origin, 'Content-Type': 'application/json', 'X-Camera-Role': 'sender', 'X-Camera-Token': senderSessionToken },
+    body: JSON.stringify({ messages: [{ type: 'offer', gen: 1, payload: { type: 'offer', sdp: 'v=0\r\n' } }] })
+  });
+  assert.equal(sigRes.status, 200);
+
+  const metaDoc = savedSignalDocs.get(`${room.roomId}-meta`);
+  const claimDoc = savedSignalDocs.get(`${room.roomId}-claim`);
+  const boxDoc = savedSignalDocs.get(`${room.roomId}-box-sender`);
+  assert.equal(metaDoc?.expiresAt, room.expiresAt);
+  assert.equal(claimDoc?.expiresAt, room.expiresAt, 'claim doc must match 4h room expiresAt');
+  assert.equal(boxDoc?.expiresAt, room.expiresAt, 'signal box doc must match 4h room expiresAt');
 });

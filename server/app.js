@@ -13,6 +13,7 @@ import { createMediaGatewayClient } from './media-gateway.js';
 const PUBLIC_DIR = fileURLToPath(new URL('../public/', import.meta.url));
 const TOKEN = /^[a-f0-9]{64}$/;
 const SESSION_AGE = 30 * 24 * 60 * 60 * 1000;
+const DEVICE_AGE = 365 * 24 * 60 * 60 * 1000;
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const digest = value => createHash('sha256').update(value).digest();
 const equal = (a, b) => timingSafeEqual(digest(String(a)), digest(String(b)));
@@ -187,15 +188,41 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     next();
   }
   const sign = payload => createHmac('sha256', secret).update(payload).digest('hex');
-  function cookieValue(req) {
-    return req.headers.cookie?.split(';').map(item => item.trim()).find(item => item.startsWith('booth_session='))?.slice(14) || '';
+  function readCookie(req, name) {
+    const prefix = `${name}=`;
+    return req.headers.cookie?.split(';').map(item => item.trim()).find(item => item.startsWith(prefix))?.slice(prefix.length) || '';
   }
-  function authenticated(req) {
+  function cookieValue(req) {
+    return readCookie(req, 'booth_session');
+  }
+  function verifiedDeviceId(req) {
+    const raw = readCookie(req, 'booth_device');
+    const parts = raw.split('.');
+    if (parts.length !== 2 || !/^[a-f0-9]{32}$/.test(parts[0]) || !/^[a-f0-9]{64}$/.test(parts[1])) return '';
+    return equal(sign(`dev:${parts[0]}`), parts[1]) ? parts[0] : '';
+  }
+  function parseSession(req) {
     const cookie = cookieValue(req);
     const parts = cookie.split('.');
-    if (parts.length !== 3 || !/^\d+$/.test(parts[0]) || !/^[a-f0-9]{32}$/.test(parts[1])) return false;
-    const expires = Number(parts[0]);
-    return expires > Date.now() && expires <= Date.now() + SESSION_AGE + 10000 && equal(sign(`${parts[0]}.${parts[1]}`), parts[2]);
+    if (parts.length === 4) {
+      if (!/^\d+$/.test(parts[0]) || !/^[a-f0-9]{32}$/.test(parts[1]) || !/^[a-f0-9]{32}$/.test(parts[2])) return null;
+      const expires = Number(parts[0]);
+      if (expires > Date.now() && expires <= Date.now() + SESSION_AGE + 10000 && equal(sign(`${parts[0]}.${parts[1]}.${parts[2]}`), parts[3])) {
+        return { raw: cookie, deviceId: parts[2] };
+      }
+      return null;
+    }
+    if (parts.length === 3) {
+      if (!/^\d+$/.test(parts[0]) || !/^[a-f0-9]{32}$/.test(parts[1])) return null;
+      const expires = Number(parts[0]);
+      if (expires > Date.now() && expires <= Date.now() + SESSION_AGE + 10000 && equal(sign(`${parts[0]}.${parts[1]}`), parts[2])) {
+        return { raw: cookie, deviceId: '' };
+      }
+    }
+    return null;
+  }
+  function authenticated(req) {
+    return Boolean(parseSession(req));
   }
   function requireBooth(req, res, next) {
     if (!authenticated(req)) return res.status(401).json({ error: '촬영 기기 연결이 필요해요. 운영 설정에서 PIN을 입력해 주세요.' });
@@ -228,8 +255,13 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
   }));
   app.post('/api/pair', sameOrigin, rateLimit('pair', 12, 15 * 60000), express.json({ limit: '2kb' }), (req, res) => {
     if (typeof req.body?.pin !== 'string' || !equal(req.body.pin, pin)) return res.status(401).json({ error: '운영 PIN이 맞지 않아요.' });
-    const payload = `${Date.now() + SESSION_AGE}.${randomBytes(16).toString('hex')}`;
-    res.cookie('booth_session', `${payload}.${sign(payload)}`, { httpOnly: true, secure: originFor(req).startsWith('https:'), sameSite: 'strict', maxAge: SESSION_AGE, path: '/' });
+    const deviceId = verifiedDeviceId(req) || randomBytes(16).toString('hex');
+    const payload = `${Date.now() + SESSION_AGE}.${randomBytes(16).toString('hex')}.${deviceId}`;
+    const secure = originFor(req).startsWith('https:');
+    // Set booth_session first to preserve Set-Cookie ordering, plus a stable signed HttpOnly device cookie
+    // so re-pairing on the same kiosk retains upload ownership without weakening cross-device isolation.
+    res.cookie('booth_session', `${payload}.${sign(payload)}`, { httpOnly: true, secure, sameSite: 'strict', maxAge: SESSION_AGE, path: '/' });
+    res.cookie('booth_device', `${deviceId}.${sign(`dev:${deviceId}`)}`, { httpOnly: true, secure, sameSite: 'strict', maxAge: DEVICE_AGE, path: '/' });
     res.json({ paired: true });
   });
   app.post('/api/unpair', sameOrigin, (req, res) => {
@@ -242,9 +274,33 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     if (meta && meta.expiresAt <= Date.now()) { await storage.remove(id); return null; }
     return meta;
   }
-  function uploadKey(req, requestId) {
+  function normalizeRequestId(requestId) {
     if (typeof requestId !== 'string' || !/^[a-zA-Z0-9-]{16,80}$/.test(requestId)) throw Object.assign(new Error('사진 전송 번호가 올바르지 않아요.'), { status: 400 });
-    return createHmac('sha256', secret).update(`${cookieValue(req)}:${requestId}`).digest('hex');
+    return requestId;
+  }
+  function uploadKey(req, requestId) {
+    const cleanId = normalizeRequestId(requestId);
+    const sess = parseSession(req);
+    const ownerScope = sess?.deviceId ? `dev:${sess.deviceId}` : cookieValue(req);
+    return createHmac('sha256', secret).update(`${ownerScope}:${cleanId}`).digest('hex');
+  }
+  function createContinuationToken(id, requestId, expiresAt) {
+    const payload = Buffer.from(JSON.stringify({ v: 1, op: 'upload-cont', id, uploadId: requestId, exp: Number(expiresAt) || 0 }), 'utf8').toString('base64url');
+    const sig = createHmac('sha256', secret).update(`cont:${payload}`).digest('base64url');
+    return `${payload}.${sig}`;
+  }
+  function verifyContinuationToken(token, expectedRequestId) {
+    if (typeof token !== 'string' || !token) return null;
+    const parts = token.split('.');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+    const expectedSig = createHmac('sha256', secret).update(`cont:${parts[0]}`).digest('base64url');
+    if (!equal(expectedSig, parts[1])) return null;
+    let payload;
+    try { payload = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf8')); } catch { return null; }
+    if (!payload || payload.v !== 1 || payload.op !== 'upload-cont') return null;
+    if (!TOKEN.test(String(payload.id || '')) || payload.uploadId !== expectedRequestId) return null;
+    if (Number(payload.exp) <= Date.now()) return null;
+    return payload;
   }
   function pngDimensions(bytes) {
     if (!Buffer.isBuffer(bytes) || bytes.length < 57 || bytes.length > 12 * 1024 * 1024 || !bytes.subarray(0, 8).equals(pngSignature) || bytes.toString('ascii', 12, 16) !== 'IHDR' || bytes.toString('ascii', bytes.length - 8, bytes.length - 4) !== 'IEND') throw Object.assign(new Error('올바른 PNG 사진이 아니에요.'), { status: 400 });
@@ -252,10 +308,16 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     if (!((width===600||width===1200)&&height===1800 || width===1800&&height===1200)) throw Object.assign(new Error('사진 크기가 올바르지 않아요.'), { status: 400 });
     return { width, height };
   }
-  async function photoResponse(req, id, meta) {
+  async function photoResponse(req, id, meta, requestId = null) {
     const url = `${originFor(req)}/p/${id}`;
     const qr = await QRCode.toDataURL(url, { width: 360, margin: 4, errorCorrectionLevel: 'M', color: { dark: '#111111', light: '#ffffff' } });
-    return { url, qr, expiresAt: meta.expiresAt, videoStatus: meta.videoStatus || 'none' };
+    return {
+      url,
+      qr,
+      expiresAt: meta.expiresAt,
+      videoStatus: meta.videoStatus || 'none',
+      ...(requestId ? { continuationToken: createContinuationToken(id, requestId, meta.expiresAt) } : {})
+    };
   }
   function videoType(type) {
     if (!['video/mp4','video/webm'].includes(type)) throw Object.assign(new Error('지원하지 않는 영상 형식이에요.'),{status:400});
@@ -266,18 +328,32 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
       (type === 'video/mp4' ? bytes.toString('ascii',4,8) === 'ftyp' : bytes.subarray(0,4).equals(Buffer.from([0x1a,0x45,0xdf,0xa3])));
     if (!valid) throw Object.assign(new Error('영상 파일이 올바르지 않아요.'),{status:400});
   }
+  async function resolveOwnedPhoto(req, requestId, continuationToken) {
+    const cleanId = normalizeRequestId(requestId);
+    const primaryId = uploadKey(req, cleanId);
+    const primaryMeta = await metadata(primaryId);
+    if (primaryMeta) return { id: primaryId, meta: primaryMeta };
+    const cont = verifyContinuationToken(continuationToken, cleanId);
+    if (cont) {
+      const contMeta = await metadata(cont.id);
+      if (contMeta) return { id: cont.id, meta: contMeta };
+    }
+    return null;
+  }
   async function ownedPhoto(req) {
-    const id = uploadKey(req,req.body?.uploadId || req.get('x-upload-id'));
-    const meta = await metadata(id);
-    if (!meta) throw Object.assign(new Error('연결할 사진을 찾지 못했어요.'),{status:404});
-    return {id,meta};
+    const requestId = req.body?.uploadId || req.get('x-upload-id');
+    const contToken = req.body?.continuationToken || req.get('x-upload-continuation') || '';
+    const resolved = await resolveOwnedPhoto(req, requestId, contToken);
+    if (!resolved) throw Object.assign(new Error('연결할 사진을 찾지 못했어요.'),{status:404});
+    return resolved;
   }
   if (storage.mode === 'blob' || storage.mode === 'supabase' || (mediaGateway.enabled && drivePrimaryActive)) {
     app.post('/api/photos/prepare', sameOrigin, requireBooth, rateLimit('upload-prepare', 180, 3600000), express.json({ limit: '2kb' }), async (req, res) => {
-      const id = uploadKey(req, req.body?.uploadId);
+      const requestId = normalizeRequestId(req.body?.uploadId);
+      const id = uploadKey(req, requestId);
       const meta = await metadata(id);
       const pathname = typeof storage.imagePath === 'function' ? storage.imagePath(id) : `photos/${id}.png`;
-      if (meta) return res.json({ pathname, existing: await photoResponse(req, id, meta) });
+      if (meta) return res.json({ pathname, existing: await photoResponse(req, id, meta, requestId) });
       if (mediaGateway.enabled && drivePrimaryActive) {
         const { day, name, boothKey } = driveAssetName({ id, type: 'image/png', createdAt: Date.now(), kind: 'photo' });
         const uploadUrl = mediaGateway.createUploadUrl({ id, kind: 'photo', target: 'drive', contentType: 'image/png', maxBytes: 12 * 1024 * 1024, day, name, boothKey });
@@ -296,9 +372,15 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
         const result = await handleUpload({ request: req, body: req.body, token: storage.token,
           onBeforeGenerateToken: async (pathname, payload) => {
             const data = JSON.parse(payload || '{}');
-            const id = uploadKey(req,data.uploadId);
             const isVideo = data.kind === 'video', type = isVideo ? videoType(data.contentType) : 'image/png';
-            if (isVideo && !await metadata(id)) throw new Error('연결할 사진을 찾지 못했어요.');
+            let id;
+            if (isVideo) {
+              const resolved = await resolveOwnedPhoto(req, data.uploadId, data.continuationToken || '');
+              if (!resolved) throw new Error('연결할 사진을 찾지 못했어요.');
+              id = resolved.id;
+            } else {
+              id = uploadKey(req, data.uploadId);
+            }
             if (pathname !== (isVideo ? storage.videoPath(id,type) : storage.imagePath(id))) throw new Error('전송 경로가 올바르지 않아요.');
             return { allowedContentTypes: [type], maximumSizeInBytes: 12 * 1024 * 1024, validUntil: Date.now() + 5 * 60000, addRandomSuffix: false, allowOverwrite: true, cacheControlMaxAge: 60, ttlDays: storage.ttlDays };
           }
@@ -307,7 +389,8 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
       });
     }
     app.post('/api/photos/complete', sameOrigin, requireBooth, express.json({ limit: '4kb' }), async (req, res) => {
-      const id = uploadKey(req, req.body?.uploadId);
+      const requestId = normalizeRequestId(req.body?.uploadId);
+      const id = uploadKey(req, requestId);
       let meta = await metadata(id);
       if (!meta) {
         const expectVideo = !!req.body?.expectVideo;
@@ -352,9 +435,9 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
           scheduleOpportunisticCleanup();
         }
       }
-      res.status(201).json(await photoResponse(req, id, meta));
+      res.status(201).json(await photoResponse(req, id, meta, requestId));
     });
-    app.post('/api/videos/prepare',sameOrigin,requireBooth,rateLimit('video-prepare', 180, 3600000),express.json({limit:'2kb'}),async (req,res) => {
+    app.post('/api/videos/prepare',sameOrigin,requireBooth,rateLimit('video-prepare', 180, 3600000),express.json({limit:'4kb'}),async (req,res) => {
       const {id,meta} = await ownedPhoto(req), type = videoType(req.body?.contentType);
       const pathname = typeof storage.videoPath === 'function' ? storage.videoPath(id,type) : `photos/${id}.${type === 'video/mp4' ? 'mp4' : 'webm'}`;
       if (meta.videoStatus === 'ready') return res.json({pathname,existing:true});
@@ -410,7 +493,8 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     const bytes = req.body;
     const { width, height } = pngDimensions(bytes);
     // Same upload retry + same paired device resolves to the same unguessable URL.
-    const id = uploadKey(req, req.get('x-upload-id'));
+    const requestId = normalizeRequestId(req.get('x-upload-id'));
+    const id = uploadKey(req, requestId);
     let meta = await metadata(id);
     if (!meta) {
       meta = {
@@ -427,7 +511,7 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
       if (drivePrimaryRequested) scheduleArchive(id);
       else backup(id,bytes,'image/png',meta,'photo');
     }
-    res.status(201).json(await photoResponse(req, id, meta));
+    res.status(201).json(await photoResponse(req, id, meta, requestId));
   });
   app.post('/api/videos',sameOrigin,requireBooth,rateLimit('video-upload',180,3600000),express.raw({type:['video/mp4','video/webm'],limit:'12mb',inflate:false}),async (req,res) => {
     const {id,meta} = await ownedPhoto(req), type = videoType(req.get('content-type')?.split(';')[0]);
@@ -446,7 +530,7 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     else backup(id,req.body,type,meta,'timelapse');
     res.status(201).json({ready:true});
   });
-  app.post('/api/videos/unavailable',sameOrigin,requireBooth,express.json({limit:'2kb'}),async (req,res) => {
+  app.post('/api/videos/unavailable',sameOrigin,requireBooth,express.json({limit:'4kb'}),async (req,res) => {
     const {id,meta} = await ownedPhoto(req);
     if (meta.videoStatus !== 'ready') {
       const photoInDrive = meta.photoStorage === 'drive';
