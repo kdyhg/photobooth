@@ -28,7 +28,7 @@ function kstTodayInfo(nowMs = Date.now()) {
   return { dateStr, startMs: Date.parse(`${dateStr}T00:00:00+09:00`) };
 }
 
-export async function createApp({ dataDir, storage, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false, scheduleBackground = () => {}, driveBackup = createDriveBackup(), mediaGateway = createMediaGatewayClient(), primaryMediaStorage = String(process.env.MEDIA_PRIMARY_STORAGE || '').trim().toLowerCase(), gatewaySupabaseFallback = String(process.env.MEDIA_GATEWAY_SUPABASE_FALLBACK || '').trim() === '1', iceServers = parseIceServers(), signalingJoinTtlMs, signalingRoomTtlMs, signalingNow }) {
+export async function createApp({ dataDir, storage, pin, secret = randomBytes(32).toString('hex'), publicUrl = '', ttlMs = 86400000, trustProxy = false, scheduleBackground = () => {}, driveBackup = createDriveBackup(), mediaGateway = createMediaGatewayClient(), primaryMediaStorage = String(process.env.MEDIA_PRIMARY_STORAGE || '').trim().toLowerCase(), gatewaySupabaseFallback = String(process.env.MEDIA_GATEWAY_SUPABASE_FALLBACK || '').trim() === '1', iceServers = parseIceServers(), signalingJoinTtlMs, signalingRoomTtlMs, signalingNow, preflightTimeoutMs = 4500 }) {
   if (!pin || pin.length < 6) throw new Error('BOOTH_PIN must have at least 6 characters.');
   if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new Error('PHOTO_TTL_HOURS must be positive.');
   const drivePrimaryRequested = primaryMediaStorage === 'drive';
@@ -651,6 +651,170 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
       else if (outcome.status === 'failed') failed += 1;
     }
     res.json({ attempted: items.length, archived, failed });
+  });
+  function withTimeout(promise, ms, code = 'PREFLIGHT_TIMEOUT') {
+    let timer;
+    return Promise.race([
+      Promise.resolve().then(() => promise),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error('점검 응답 시간이 초과되었어요.'), { code })), ms);
+      })
+    ]).finally(() => clearTimeout(timer));
+  }
+  app.post('/api/ops/preflight', sameOrigin, requireBooth, rateLimit('ops-preflight', 20, 15 * 60000), async (_req, res) => {
+    const checkedAt = Date.now();
+    const timeoutMs = Math.max(200, Math.min(10000, Number(preflightTimeoutMs) || 4500));
+
+    const storageTask = (async () => {
+      const started = Date.now();
+      try {
+        if (typeof storage.healthCheck === 'function') {
+          const result = await withTimeout(storage.healthCheck(), timeoutMs, 'STORAGE_TIMEOUT');
+          const latencyMs = Date.now() - started;
+          if (!result?.ok) {
+            return { id: 'storage', status: 'fail', latencyMs, scope: 'read-only', code: result?.code || 'STORAGE_UNHEALTHY', detail: '저장소 상태 확인에 실패했어요.' };
+          }
+          if (storage.mode === 'supabase' && result.migration002Applied === false) {
+            return { id: 'storage', status: 'warn', latencyMs, scope: 'read-only', code: 'MIGRATION_002_PENDING', detail: '저장소 연결 확인 · 002 마이그레이션 미적용 (실제 쓰기 미검증)' };
+          }
+          return { id: 'storage', status: 'ok', latencyMs, scope: 'read-only', detail: `${storage.mode} 저장소 읽기 확인 (실제 쓰기 미검증)` };
+        }
+        await withTimeout(storage.listIds(), timeoutMs, 'STORAGE_TIMEOUT');
+        return {
+          id: 'storage',
+          status: 'ok',
+          latencyMs: Date.now() - started,
+          scope: 'read-only',
+          detail: storage.mode === 'file'
+            ? '로컬 파일 저장소 읽기 확인 (로컬 모드 · 실제 쓰기 미검증)'
+            : `${storage.mode} 저장소 읽기 확인 (실제 쓰기 미검증)`
+        };
+      } catch (error) {
+        return {
+          id: 'storage',
+          status: 'fail',
+          latencyMs: Date.now() - started,
+          scope: 'read-only',
+          code: String(error?.code || 'STORAGE_CHECK_FAILED').slice(0, 48),
+          detail: '사진 저장소 연결을 확인하지 못했어요.'
+        };
+      }
+    })();
+
+    const driveTask = (async () => {
+      const started = Date.now();
+      if (!driveBackup.enabled) {
+        if (drivePrimaryRequested) {
+          return { id: 'drive', status: 'fail', latencyMs: 0, scope: 'config', code: 'DRIVE_CONFIG_MISSING', detail: 'Drive 원본 보관 모드이지만 Google Drive OAuth 설정이 비어 있어요.' };
+        }
+        return {
+          id: 'drive',
+          status: 'unconfigured',
+          latencyMs: 0,
+          scope: 'config',
+          detail: storage.mode === 'file'
+            ? '로컬 파일 모드 · Google Drive 미설정(정상)'
+            : 'Google Drive 미설정 · 기본 저장소만 사용'
+        };
+      }
+      if (typeof driveBackup.getQuota !== 'function') {
+        return { id: 'drive', status: 'warn', latencyMs: 0, scope: 'config-only', detail: 'Drive 설정은 존재하지만 실시간 용량 조회를 지원하지 않아요 (실제 저장 미검증).' };
+      }
+      try {
+        const q = await withTimeout(driveBackup.getQuota({ force: true }), timeoutMs, 'DRIVE_TIMEOUT');
+        const latencyMs = Date.now() - started;
+        if (!q || typeof q !== 'object') {
+          return { id: 'drive', status: 'warn', latencyMs, scope: 'token-quota-read', detail: 'Drive 응답이 비어 있어요 (실제 저장 미검증).' };
+        }
+        const limit = Number.isFinite(Number(q.limit)) && q.limit !== null ? Number(q.limit) : null;
+        const remaining = Number.isFinite(Number(q.remaining)) && q.remaining !== null ? Number(q.remaining) : null;
+        const lowQuota = limit !== null && remaining !== null && (remaining < 1024 * 1024 * 1024 || remaining / limit < 0.15);
+        return {
+          id: 'drive',
+          status: lowQuota ? 'warn' : 'ok',
+          latencyMs,
+          scope: 'token-quota-read',
+          remainingBytes: remaining,
+          limitBytes: limit,
+          ...(lowQuota ? { code: 'DRIVE_QUOTA_LOW' } : {}),
+          detail: lowQuota
+            ? 'OAuth 토큰·용량 읽기 확인 · 잔여 용량 부족 주의 (실제 파일 쓰기 미검증)'
+            : 'OAuth 토큰·용량 읽기 확인 (실제 파일 쓰기 미검증)'
+        };
+      } catch (error) {
+        return {
+          id: 'drive',
+          status: 'fail',
+          latencyMs: Date.now() - started,
+          scope: 'token-quota-read',
+          code: String(error?.code || 'DRIVE_CHECK_FAILED').slice(0, 48),
+          detail: error?.code === 'DRIVE_TIMEOUT'
+            ? 'Google Drive 점검 응답 시간이 초과되었어요.'
+            : 'Google Drive 토큰 또는 용량 조회에 실패했어요.'
+        };
+      }
+    })();
+
+    const gatewayTask = (async () => {
+      if (!mediaGateway.enabled) {
+        return {
+          id: 'gateway',
+          status: 'unconfigured',
+          latencyMs: 0,
+          scope: 'config',
+          detail: storage.mode === 'file'
+            ? '로컬 파일 모드 · 미디어 게이트웨이 미설정(정상)'
+            : '미디어 게이트웨이 미설정 · 기본 서버 경로 사용'
+        };
+      }
+      if (typeof mediaGateway.checkHealth !== 'function') {
+        return { id: 'gateway', status: 'warn', latencyMs: 0, scope: 'config-only', detail: '게이트웨이 설정됨 · 상태 점검 함수 없음 (실제 업로드 미검증)' };
+      }
+      const result = await withTimeout(mediaGateway.checkHealth({ timeoutMs }), timeoutMs + 200, 'GATEWAY_TIMEOUT')
+        .catch(error => ({ configured: true, ok: false, latencyMs: timeoutMs, code: error?.code || 'GATEWAY_TIMEOUT' }));
+      if (!result.ok) {
+        return {
+          id: 'gateway',
+          status: 'fail',
+          latencyMs: Number(result.latencyMs) || 0,
+          scope: 'health-only',
+          code: String(result.code || 'GATEWAY_UNAVAILABLE').slice(0, 48),
+          detail: result.code === 'GATEWAY_TIMEOUT'
+            ? '미디어 게이트웨이 응답 시간이 초과되었어요.'
+            : '미디어 게이트웨이 헬스 확인에 실패했어요.'
+        };
+      }
+      if (drivePrimaryRequested && result.driveConfigured === false) {
+        return {
+          id: 'gateway',
+          status: 'warn',
+          latencyMs: Number(result.latencyMs) || 0,
+          scope: 'health-only',
+          code: 'GATEWAY_DRIVE_UNCONFIGURED',
+          detail: '게이트웨이 응답 정상 · 단 게이트웨이 측 Drive 설정이 비활성 상태예요.'
+        };
+      }
+      return {
+        id: 'gateway',
+        status: 'ok',
+        latencyMs: Number(result.latencyMs) || 0,
+        scope: 'health-only',
+        detail: '게이트웨이 헬스 응답 확인 (실제 업로드 미검증)'
+      };
+    })();
+
+    const [storageRes, driveRes, gatewayRes] = await Promise.all([storageTask, driveTask, gatewayTask]);
+    res.json({
+      checkedAt,
+      storageMode: storage.mode,
+      primaryMediaStorage: drivePrimaryRequested ? 'drive' : storage.mode,
+      checks: {
+        auth: { id: 'auth', status: 'ok', scope: 'session-cookie', detail: '운영 PIN 세션 유효' },
+        storage: storageRes,
+        drive: driveRes,
+        gateway: gatewayRes
+      }
+    });
   });
   app.post('/api/camera/rooms', sameOrigin, requireBooth, rateLimit('camera-room', 40, 15 * 60000), async (req, res) => {
     const room = await signaling.createRoom({ boothCookie: cookieValue(req), origin: originFor(req) });

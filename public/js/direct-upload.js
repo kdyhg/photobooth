@@ -31,7 +31,7 @@ async function putDirect(url, blob, contentType, signal, onProgress = () => {}) 
         try { parsed = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch { /* Non-JSON response is fine. */ }
         resolve(parsed);
       } else {
-        reject(new Error(`저장소 직접 전송에 실패했어요(HTTP ${xhr.status}).`));
+        reject(Object.assign(new Error(`저장소 직접 전송에 실패했어요(HTTP ${xhr.status}).`), { status: xhr.status }));
       }
     };
     xhr.onerror = () => {
@@ -46,10 +46,11 @@ async function putDirect(url, blob, contentType, signal, onProgress = () => {}) 
   });
 }
 
-function formatServerError(data, fallback) {
+function formatServerError(data, fallback, status = 0) {
   const base = data?.error || fallback;
   const code = typeof data?.code === 'string' && /^[A-Z0-9_]{2,40}$/.test(data.code) ? data.code : '';
-  return code && !base.includes(code) ? `${base} [${code}]` : base;
+  const msg = code && !base.includes(code) ? `${base} [${code}]` : base;
+  return Object.assign(new Error(msg), { ...(status ? { status } : {}), ...(code ? { code } : {}) });
 }
 
 export async function uploadPhoto(blob, uploadId, signal, expectVideo = false, onProgress = () => {}) {
@@ -57,14 +58,14 @@ export async function uploadPhoto(blob, uploadId, signal, expectVideo = false, o
   const body = JSON.stringify({ uploadId, expectVideo });
   const prepared = await fetch('/api/photos/prepare', { method: 'POST', headers, body, signal });
   const data = await prepared.json().catch(() => ({}));
-  if (!prepared.ok) throw new Error(formatServerError(data, '사진 전송을 준비하지 못했어요.'));
+  if (!prepared.ok) throw formatServerError(data, '사진 전송을 준비하지 못했어요.', prepared.status);
   if (data.existing) return data.existing;
   if (!data.uploadUrl) throw new Error('저장소 업로드 주소를 받지 못했어요.');
   const putResult = await putDirect(data.uploadUrl, blob, 'image/png', signal, onProgress);
   const completeBody = JSON.stringify({ uploadId, expectVideo, ...(putResult?.receipt ? { receipt: putResult.receipt } : {}) });
   const completed = await fetch('/api/photos/complete', { method: 'POST', headers, body: completeBody, signal });
   const result = await completed.json().catch(() => ({}));
-  if (!completed.ok) throw new Error(formatServerError(result, '사진 전송을 마치지 못했어요.'));
+  if (!completed.ok) throw formatServerError(result, '사진 전송을 마치지 못했어요.', completed.status);
   return result;
 }
 
@@ -74,12 +75,12 @@ export async function uploadVideo(blob, uploadId, signal, onProgress = () => {})
   const body = JSON.stringify({ uploadId, contentType, kind: 'video' });
   const prepared = await fetch('/api/videos/prepare', { method: 'POST', headers, body, signal });
   const data = await prepared.json().catch(() => ({}));
-  if (!prepared.ok) throw new Error(formatServerError(data, '영상 전송을 준비하지 못했어요.'));
+  if (!prepared.ok) throw formatServerError(data, '영상 전송을 준비하지 못했어요.', prepared.status);
   if (data.existing) return;
   if (!data.uploadUrl) throw new Error('영상 업로드 주소를 받지 못했어요.');
   const putResult = await putDirect(data.uploadUrl, blob, contentType, signal, onProgress);
   const completeBody = JSON.stringify({ uploadId, contentType, kind: 'video', ...(putResult?.receipt ? { receipt: putResult.receipt } : {}) });
   const response = await fetch('/api/videos/complete', { method: 'POST', headers, body: completeBody, signal });
   const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(formatServerError(result, '영상 전송을 마치지 못했어요.'));
+  if (!response.ok) throw formatServerError(result, '영상 전송을 마치지 못했어요.', response.status);
 }

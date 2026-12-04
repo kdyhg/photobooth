@@ -23,12 +23,17 @@ function equalStrings(a, b) {
 export function createMediaGatewayClient({
   url = process.env.MEDIA_GATEWAY_URL,
   secret = process.env.MEDIA_GATEWAY_SECRET,
-  now = Date.now
+  now = Date.now,
+  fetchImpl = globalThis.fetch
 } = {}) {
   const rawUrl = typeof url === 'string' ? url.trim() : '';
   const rawSecret = typeof secret === 'string' ? secret.trim() : '';
   if (!rawUrl || !rawSecret) {
-    return { enabled: false, origin: null };
+    return {
+      enabled: false,
+      origin: null,
+      checkHealth: async () => ({ configured: false, ok: false, code: 'GATEWAY_UNCONFIGURED' })
+    };
   }
   let parsed;
   try {
@@ -117,6 +122,44 @@ export function createMediaGatewayClient({
     return payload;
   }
 
+  async function checkHealth({ timeoutMs = 4500 } = {}) {
+    const endpoint = `${baseOrigin}${basePath}/health`;
+    const started = now();
+    try {
+      const response = await fetchImpl(endpoint, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(timeoutMs)
+      });
+      const latencyMs = Math.max(0, now() - started);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || data?.ok !== true) {
+        return {
+          configured: true,
+          ok: false,
+          status: response.status,
+          latencyMs,
+          code: response.ok ? 'GATEWAY_UNHEALTHY' : `GATEWAY_HTTP_${response.status}`
+        };
+      }
+      return {
+        configured: true,
+        ok: true,
+        status: response.status,
+        latencyMs,
+        driveConfigured: typeof data.driveConfigured === 'boolean' ? data.driveConfigured : null
+      };
+    } catch (error) {
+      const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError';
+      return {
+        configured: true,
+        ok: false,
+        latencyMs: Math.max(0, now() - started),
+        code: isTimeout ? 'GATEWAY_TIMEOUT' : 'GATEWAY_UNREACHABLE'
+      };
+    }
+  }
+
   return {
     enabled: true,
     origin: baseOrigin,
@@ -124,6 +167,7 @@ export function createMediaGatewayClient({
     verifyToken,
     createDownloadUrl,
     createUploadUrl,
-    verifyUploadReceipt
+    verifyUploadReceipt,
+    checkHealth
   };
 }

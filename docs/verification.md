@@ -340,3 +340,29 @@ Windows WebKit의 비공개 컨텍스트는 IndexedDB Blob 커밋을 지원하�
 
 - 운영용 `BOOTH_PIN`은 보안상 채팅으로 요청·추측·변경하지 않았으므로, 프로덕션 `https://photobooth-hg.vercel.app`에서 운영 PIN 인증을 거친 실제 `/api/pair` → `/api/photos/prepare` → Worker 업로드 → `/complete` → QR 수령 페이지 전체 쓰기 경로는 현장에서 운영자가 본인 PIN으로 1회 테스트 촬영해 확인해야 합니다.
 - 실제 iPad(iPadOS Safari/홈 화면 PWA), 실제 iPhone 13 Pro(iOS Safari 원격 카메라·1x 렌즈·화면 잠금), 실제 휴대폰 카메라 QR 스캔·iOS 사진 앱 저장, 그리고 행사장/학교 Wi-Fi(클라이언트 격리·NAT 환경)에서의 WebRTC P2P 연결성은 실기기 현장 테스트가 필요합니다.
+
+## v2.6 3D 관성 전환 · 우상단 숫자 타이머 HUD · 네컷 순서 교환 · 오프라인 기기 보관/재전송 · 행사 시작 전 점검
+
+2026-12-04 최종 검증: `npm run build:client` 성공, `npm test` **28 / 28 통과**, `public/js/timelapse.js` 불변(`VIDEO_TIMING = Object.freeze({ fps: 30, shotSeconds: 5, speed: 1.5, repeats: 4 })`, `git diff main` 0줄). 사용자 최종 선택에 따라 대기화면 예시 시연(`welcome-demo`)과 인원별 구도 가이드(`pose-guide`, 혼자/둘이/여럿이) 두 기능은 제외하고 기존 대기화면(중앙 문구·깜박이는 터치 큐·외곽 6개 3D 오브젝트)과 단순 3분할 `'구도 가이드'` 토글을 유지했습니다.
+
+### 구현 및 유지 범위
+
+- **3D 인화지 연속 관성 전환 (`public/js/print-stage.js`, `scripts/three-entry.js`, `public/js/vendor/three.js`)**: 꾸미기 2-1→2-2에서 선택된 레이아웃 인화지가 좌측으로 기울어지며(`-24°` Y 피크, 종이 옆면 두께 노출) 우측 미리보기로 비행한 뒤 미세 오버슈트(`+4.4°`) 후 정면(`0°`)에 반듯하게 안착하며, `NoToneMapping`으로 회색 워시 없이 원본 색을 유지합니다. 2-2→2-3에서는 하단 문구 영역으로 연속 확대되며 `showCaption=false` 완성형 프레임에서는 과도한 확대를 생략합니다. 안착 즉시 RAF를 중지하고 WebGL 미지원·`prefers-reduced-motion` 폴백을 유지합니다.
+- **우상단 순수 숫자 타이머 HUD 및 이전/재촬영 정리 (`public/js/step-timer.js`, `public/index.html`, `public/styles.css`, `public/js/app.js`)**: 꾸미기 3단계 각 30초·6컷 선택 60초 타이머를 우측 상단 `#step-timer-hud`에 단위·밑줄 없는 순수 숫자(`30`, `58`, `10` 이하 앰버)로 통합 표시합니다. 참가자용 `'이전'`(`#frame-back`, `#message-back`, `#camera-back`)과 `'다시 촬영하기'`(`#selection-retake`)를 제거하고, 카메라 오류 전용 `'카메라 다시 연결'`과 비상 `'촬영 중단'`만 유지했습니다.
+- **6컷 실시간 완성 미리보기 및 네컷 순서 교환 (`public/js/slot-swap.js`)**: `geometry(layout)` 기반 5레이아웃 슬롯 매핑으로 드래그·두 번 탭·키보드(`Enter`/`Space`/`Escape`) 순서 교환을 제공하며 `selectedIndices`를 단일 원천으로 왼쪽 번호·미리보기·최종 PNG·타임랩스 순서를 일치시킵니다. 교환 조작 시 60초 타이머를 초기화하지 않고 만료 경합 시 보류 선택을 안전하게 해제합니다.
+- **전송 실패 결과 기기 임시 보관 및 재전송 (`public/js/storage.js`, `public/js/upload-queue.js`, `public/js/direct-upload.js`)**: IndexedDB `v2 → v3` 안전 업그레이드(`settings`/`frames` 보존, `uploadQueue`/`recoveryLog` 추가)로 완성 PNG와 완성 무음영상만 최대 20팀 또는 250MiB 한도로 보관하며 자동 삭제를 금지합니다. 동일 `uploadId` 멱등 재시도, single-flight·교차 탭 잠금, 지수 백오프, 401 재연결 대기, 4xx 영구 중단, 인코딩 중 재로드 복구, 다음 팀 UI 격리, 오프라인 정직 안내(가짜 QR 없음), 운영자 `'전송 대기 · QR 복구'` 목록(2단계 삭제 확인·만료 QR 표기)을 제공합니다.
+- **운영자 '행사 시작 전 점검' (`POST /api/ops/preflight`, `server/media-gateway.js`, `public/js/camera.js`, `public/js/preflight.js`)**: paired-auth·sameOrigin·rateLimit·타임아웃 격리·비밀값 미노출 원칙으로 운영 PIN 인증, 활성 카메라/실수신 프레임(스트림 중단 없음), 저장소·Drive·게이트웨이·로컬 보관 여유를 정직한 범위 표기(`실제 쓰기 미검증`, 로컬 파일 모드 미설정 정상 등)와 함께 점검합니다. 앱 버전 `v2.6`, SW 캐시 `four-shots-shell-v17`.
+
+### 브라우저 E2E 검증 수치 (정직한 전체 + 재검증 보고)
+
+- **전체 E2E 실행 (`npm run test:e2e`, Chromium + WebKit 94건, 33.3분)**: 초기 실행에서 **87 / 94 통과**, 실패 7건은 모두 구버전 단언 3곳(`booth.spec.js:478`의 `v2.5`/`v15` 문자열, `quality.spec.js:40`의 `indexedDB.open(..., 2)` 고정 버전, `quality.spec.js:305`의 구 꾸미기 120초 유휴 검증)과 WebKit 리사이즈 클릭 타이밍 1건(`booth.spec.js:421`)이었습니다.
+- **수정 후 대상 회귀 재실행**: 위 4개 시나리오(Chromium·WebKit 총 **8 / 8 통과** — `booth.spec.js:421`, `booth.spec.js:478`, `quality.spec.js:40`, `quality.spec.js:305`) 모두 통과를 확인했습니다. 신규 [design-stage-timers.spec.js](../tests/browser/design-stage-timers.spec.js)(10/10) 및 [kiosk-upgrades.spec.js](../tests/browser/kiosk-upgrades.spec.js)(12/12: 복원 대기화면·단순 3분할 구도 가이드·네컷 순서 교환·60초 만료 경합·IndexedDB v2→v3/오프라인 큐/401·4xx/250MiB 한도/다음 팀 격리·운영자 사전 점검)는 Chromium·WebKit 양쪽에서 모두 통과했습니다.
+
+### 최신 화면 증거 (합성 테스트)
+
+[복원 대기화면](evidence/welcome.png), [단순 3분할 구도 가이드](evidence/camera.png), [꾸미기 1단계·타이머 HUD](evidence/step1-shape.png), [3D 관성 비행 중간](evidence/step2-flight-mid.png), [3D 프레임 안착](evidence/step2-frame-3d.png), [문구 하단 클로즈업](evidence/step3-caption-closeup.png), [6컷 실시간 미리보기](evidence/select-live-preview.png), [네컷 순서 교환](evidence/select-slot-swap.png), [전송 대기·QR 복구](evidence/ops-queue-recovery.png), [행사 시작 전 점검](evidence/ops-preflight.png), [3D 전환 모션 클립](evidence/print-3d-transition.webm).
+
+### 검증 한계
+
+- 브라우저 테스트는 합성 카메라 스트림 및 로컬 `file` 모드(클라우드 Drive/Supabase/Cloudflare Worker는 모의 서버/스텁)로 수행했으며 실제 학생 사진이나 프로덕션 비밀값은 사용하지 않았습니다.
+- 실제 iPadOS Safari/PWA, iPhone 13 Pro 원격 WebRTC 카메라, 행사장 네트워크 환경 및 프로덕션 `BOOTH_PIN` 인증 기반 실쓰기 경로는 현장 운영 전 실기기에서 1회 확인이 필요합니다.
