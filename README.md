@@ -142,31 +142,61 @@ Caddy가 HTTPS를 처리하고, Node 서버와 사진은 지속 볼륨에서 동
 
 기존 HTTPS 프록시가 있다면 Dockerfile만 사용해도 됩니다. 프록시가 정확히 한 단계이고 Node 포트의 직접 접근이 차단된 환경에서만 `TRUST_PROXY=1`을 설정합니다.
 
-### Vercel 배포
+### Vercel 배포 (무료 운영 구성 · 유료 전환 불필요)
 
 `server.js`와 `vercel.json`이 Vercel의 Express 진입점을 제공합니다. 로컬/Docker용 `server/index.js`와 구분하며 Vercel 실행 중에는 사진·서명키·PIN을 파일에 쓰지 않습니다.
 
-Vercel 프로젝트의 **Storage → Create Database → Blob**에서 **Private** 저장소를 만들고 프로젝트에 연결합니다. `BLOB_READ_WRITE_TOKEN`이 자동으로 추가됩니다. Public 저장소를 쓰면 안 됩니다.
+Vercel Blob Hobby 무료 한도(월 2,000 Advanced Operations)를 초과해 Blob 저장소가 일시 정지된 경우, **유료 플랜 전환 없이 아래 두 가지 무료 운영 경로** 중 하나를 선택할 수 있습니다.
 
-**Settings → Environment Variables**의 Production 환경에 다음을 등록한 뒤 **새 배포**를 합니다. 환경변수 변경은 이미 실행 중인 배포에 소급 적용되지 않습니다.
+#### 방법 A (기본 권장): 기존 Vercel URL 유지 + Supabase 무료 백엔드 (`$0`, 카드 불필요)
+
+기존 `https://photobooth-hg.vercel.app` 주소를 그대로 쓰면서 사진·타임랩스·WebRTC 시그널링을 **Supabase 무료 플랜(비공개 Storage + RLS 잠금 PostgreSQL)**으로 전환합니다. Supabase 환경변수가 설정되면 `@vercel/blob`을 **단 1회도 호출하지 않습니다.**
+
+1. [Supabase](https://supabase.com)에서 무료 계정을 만들고 새 프로젝트를 생성합니다(**Free Plan**, 가까운 리전 예: Seoul 권장).
+2. Supabase 대시보드 → **SQL Editor**에서 이 저장소의 `supabase/migrations/001_photobooth.sql` 내용을 그대로 붙여넣어 실행합니다(여러 번 실행해도 안전).
+   - 비공개 `photobooth` 버킷(파일당 최대 12MB, `image/png`·`video/mp4`·`video/webm` 전용)과 RLS가 잠긴 `booth_photos`·`booth_signals` 테이블이 생성됩니다.
+3. Supabase 대시보드 → **Project Settings → API Keys**에서 다음 두 값을 확인합니다.
+   - **Project URL**: `https://<프로젝트ID>.supabase.co`
+   - **Secret Key**(서버 전용): `sb_secret_...` (또는 레거시 `service_role` 키). **절대 `sb_publishable_` 또는 `anon` 키를 넣지 마세요.**
+4. Vercel 프로젝트 → **Settings → Environment Variables (Production)**에 아래 변수를 등록한 뒤 **Redeploy**합니다(기존 `BOOTH_PIN`, `SESSION_SECRET`, `PUBLIC_URL`, `PHOTO_TTL_HOURS=24` 유지).
 
 | 이름 | 값 |
 |---|---|
+| `STORAGE_MODE` | `supabase` |
+| `SUPABASE_URL` | `https://<프로젝트ID>.supabase.co` |
+| `SUPABASE_SECRET_KEY` | 서버 전용 `sb_secret_...` (또는 레거시 `service_role` 키) |
+| `SUPABASE_BUCKET` | `photobooth` (생략 시 기본값 `photobooth`) |
 | `PUBLIC_URL` | 실제 운영 주소. 예: `https://photobooth-hg.vercel.app` |
 | `BOOTH_PIN` | 본인이 정한 6자 이상의 운영 PIN |
 | `SESSION_SECRET` | 무작위로 생성한 32자 이상의 긴 비밀 값. 모든 인스턴스에서 동일하게 유지 |
-| `BLOB_READ_WRITE_TOKEN` | 비공개 Blob 저장소 연결 시 자동 추가되는 서버 전용 토큰 |
 | `PHOTO_TTL_HOURS` | `24` (생략 시에도 24시간) |
 
-프레임워크는 **Express**, Node.js는 **24.x**, 프로젝트 루트는 저장소 루트로 설정합니다. Build Command와 Output Directory의 수동 덮어쓰기는 해제합니다. 운영 PIN과 서명키·저장소 토큰은 Secret로 저장하고 코드나 `NEXT_PUBLIC_` 변수에 넣지 않습니다. Preview에서도 사용하려면 Preview 환경에 별도의 PIN·서명키를 설정합니다.
+5. 배포 완료 후 `https://<도메인>/healthz?deep=1`에 접속해 `{"ok":true,"mode":"supabase"}`가 나오면 준비 완료입니다. 아이패드 운영 설정 → **앱 최신화**로 `v2.4`를 적용한 뒤 사용하세요.
 
-사진 파일은 브라우저에서 비공개 Blob으로 직접 전송하고 서버는 토큰 발급과 업로드 완료 검증을 합니다. 이 방식은 고해상도 PNG가 기본 Vercel Function 요청 크기 제한을 넘는 문제도 피합니다. 서버는 PNG 형식·규격을 확인한 뒤 QR 링크를 발급합니다. 사진 메타데이터도 비공개 Blob에 저장되어 인스턴스가 바뀌어도 수령할 수 있습니다.
+**무료 한도·수용량 및 주의 사항 (초과 과금 없음 · 유한 한도)**
+- Supabase Free Plan 공식 한도: **Database 500MB · Storage 1GB · 월 Egress 10GB(Uncached 5GB + Cached 5GB)**. 무료 플랜은 초과 자동 과금이 없으며 한도 도달 시 일시 제한됩니다.
+- **예상 수용량**: 1팀당 사진(약 1~2MB) + 13.3초 무음 타임랩스(약 2~4MB) ≈ 3~6MB 기준으로, 24시간 보관 및 자동 정리 기준 동시 약 **150~300팀**, 월 Uncached Egress(5GB) 기준 참가자 다운로드 약 **800~1,500회** 수준입니다.
+- **7일 미사용 자동 일시 정지**: Supabase 무료 프로젝트는 7일 연속 비활성 시 자동 정지됩니다. 행사 전날 또는 당일에 Supabase 대시보드에서 프로젝트가 **Active** 상태인지 확인하세요(일시 정지된 경우 버튼 1회로 무료 복구).
+- **시그널링 요청 절감**: 아이폰 원격 카메라 연결이 성립하면 WebRTC DataChannel(`booth-control`)로 제어·상태 신호를 직접 주고받고 HTTP 폴링을 자동 중지하므로, 대기·촬영 중 DB 요청이 발생하지 않습니다.
+- **네트워크 주의**: 기본 공개 STUN이 포함되어 있으나 학교 Wi-Fi AP 격리·엄격한 NAT에서는 TURN 중계가 필요할 수 있으며, 무료 무제한 TURN은 제공되지 않습니다.
 
-링크는 지정한 시간에 즉시 만료됩니다. Blob 파일에는 기본 1일의 자동 삭제 TTL도 설정합니다. Vercel의 물리 삭제는 UTC 기준 일별 처리로 지연될 수 있으며, 만료된 링크에 접근하면 앱이 해당 파일을 즉시 삭제합니다. Vercel에서는 상주 서버의 1분 간격 타이머를 사용하지 않습니다. 미완료 업로드에도 Blob TTL이 적용됩니다.
+#### 방법 B (대안): 개인 PC를 무료 서버로 직접 실행 (`fileStorage`)
+
+클라우드 저장소 한도 없이 사용하려면 개인 PC(Windows/macOS/Linux)에서 `npm start`로 로컬 디스크(`./data`)에 직접 저장하며 운영할 수 있습니다. 단, 행사 및 24시간 QR 수령 기간 동안 PC가 켜져 있어야 하며, 아이패드·휴대폰이 접속할 수 있는 HTTPS 주소(`PUBLIC_URL=https://...`, 위 Docker+Caddy 또는 HTTPS 터널)가 필요합니다.
+
+#### 레거시 Vercel Blob 구성 참고
+
+`SUPABASE_URL`/`SUPABASE_SECRET_KEY`를 설정하지 않고 `BLOB_READ_WRITE_TOKEN`만 유지하면 기존 Vercel 비공개 Blob 모드로 동작합니다. Blob Hobby 한도를 초과해 `[BLOB_STORE_SUSPENDED]`가 표시되면 위 **방법 A(Supabase 무료)** 또는 **방법 B(개인 PC 서버)**로 전환하세요.
+
+프레임워크는 **Express**, Node.js는 **24.x**, 프로젝트 루트는 저장소 루트로 설정합니다. Build Command와 Output Directory의 수동 덮어쓰기는 해제합니다. 운영 PIN과 서명키·저장소 비밀키는 Secret로 저장하고 코드나 `NEXT_PUBLIC_` 변수에 넣지 않습니다.
+
+사진·타임랩스 파일은 브라우저에서 짧은 유효 시간의 서명 URL로 비공개 저장소에 직접 전송하므로 Vercel 함수 요청 크기 제한(4.5MB)을 넘지 않습니다. 서버는 업로드 완료 시 PNG 형식·규격 및 MP4/WebM 시그니처를 검증한 뒤 QR 링크를 발급하며, CSP `connect-src`는 설정된 저장소 출처에만 최소 범위로 허용됩니다.
+
+링크는 지정한 시간(기본 24시간)에 즉시 만료되며, 만료된 링크에 접근하거나 주기적 백그라운드 정리(`waitUntil`)가 실행될 때 저장소 파일과 메타데이터를 함께 삭제합니다.
 
 **‘접속 주소가 일치하지 않아요’가 나올 때:** `PUBLIC_URL`이 실제 HTTPS 주소인지 확인하고 재배포합니다. Vercel 진입점은 프록시 HTTPS 정보를 신뢰하도록 설정되어 있습니다. 로컬/Docker 진입점에서는 HTTPS 프록시 환경에 맞춰 `TRUST_PROXY=1`도 필요합니다.
 
-**아이폰 연결 QR 생성 시 `[BLOB_*]` 오류가 나올 때:** 운영 설정에 표시되는 참조 코드로 원인을 바로 확인할 수 있습니다. `[BLOB_STORE_SUSPENDED]`는 Vercel Blob 무료(Hobby) 월간 한도 초과 또는 저장소 일시 정지 상태이므로 Vercel 대시보드 → **Storage → Blob**에서 사용량·상태를 확인하세요. `[BLOB_ACCESS_DENIED]`/`[BLOB_STORE_NOT_FOUND]`는 프로젝트의 `BLOB_READ_WRITE_TOKEN` 연결을, `[BLOB_ACCESS_MODE_MISMATCH]`는 저장소가 **Private** 모드인지 확인하세요.
+**아이폰 연결 QR 생성 또는 전송 시 `[SUPABASE_*]` / `[BLOB_*]` 오류가 나올 때:** 운영 설정에 표시되는 참조 코드로 원인을 바로 확인할 수 있습니다. `[SUPABASE_SETUP_REQUIRED]`는 `supabase/migrations/001_photobooth.sql`을 Supabase SQL Editor에서 실행해야 함을 의미합니다. `[SUPABASE_ACCESS_DENIED]`는 `SUPABASE_SECRET_KEY`에 `sb_secret_...`(또는 `service_role`) 서버 키가 들어 있는지 확인하세요. `[SUPABASE_UNAVAILABLE]`은 Supabase 무료 프로젝트의 7일 미사용 일시 정지 여부를 확인하세요. `[BLOB_STORE_SUSPENDED]`는 Vercel Blob 무료 한도 초과 상태이므로 위 Supabase 무료 구성으로 전환하세요.
 
 Blob 브라우저 SDK 번들은 저장소에 포함되어 있습니다. SDK를 갱신했다면 `npm run build:client`로 다시 생성합니다.
 

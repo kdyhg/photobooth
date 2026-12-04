@@ -249,6 +249,24 @@ test('remote source switching, mid-capture disconnect abort without silent fallb
   await expect(page.locator('#capture-start')).toBeVisible({ timeout: 20000 });
   await expect(page.locator('#camera-source-badge')).toBeVisible();
 
+  // Verify WebRTC DataChannel handshake stops idle HTTP signaling polling on both peers.
+  await openSettings(page);
+  await page.getByRole('tab', { name: '아이폰 카메라', exact: true }).click();
+  await expect(page.locator('#remote-detail')).toContainText('제어 채널 직접 연결(대기 폴링 중지)', { timeout: 10000 });
+  await page.locator('#settings-close').click();
+  // Allow any in-flight poll before pause to settle, then verify ZERO signaling GETs over 4s idle.
+  await page.waitForTimeout(800);
+  let idleSignalPolls = 0;
+  const countPoll = req => {
+    if (req.method() === 'GET' && /\/api\/camera\/rooms\/[a-f0-9]+\/signals/.test(req.url())) idleSignalPolls += 1;
+  };
+  page.on('request', countPoll);
+  phone.on('request', countPoll);
+  await page.waitForTimeout(4200);
+  page.off('request', countPoll);
+  phone.off('request', countPoll);
+  expect(idleSignalPolls).toBe(0);
+
   // Frozen/stalled frames mid-capture (peer stays open but stops sending video frames) must abort instead of taking duplicate stills.
   await page.locator('#capture-start').click();
   await expect(page.locator('#countdown')).toHaveText('5', { timeout: 10000 });
@@ -357,21 +375,60 @@ test('blocked ICE separates source metadata from received video, bounds timeouts
   await expect(page.locator('#remote-badge')).toHaveText('세션 만료', { timeout: 10000 });
   await expect(page.locator('#remote-status')).toContainText('운영 PIN');
 
-  // Room-creation 503 Blob diagnostic error must display operator guidance + safe reference code without leaking internals.
+  // Room-creation 503 Supabase setup diagnostic error must display operator guidance + safe reference code without leaking internals.
   await page.route('**/api/camera/rooms', route => route.fulfill({
     status: 503,
     contentType: 'application/json',
     body: JSON.stringify({
-      error: 'Vercel Blob 저장소가 일시 정지되었어요(무료 한도 초과 등). Vercel 대시보드 → Storage → Blob 상태를 확인해 주세요.',
-      code: 'BLOB_STORE_SUSPENDED'
+      error: 'Supabase 초기 설정(테이블 또는 비공개 버킷)이 완료되지 않았어요. supabase/migrations/001_photobooth.sql을 SQL Editor에서 실행해 주세요.',
+      code: 'SUPABASE_SETUP_REQUIRED'
     })
   }));
   await page.locator('#remote-create').click();
   await expect(page.locator('#remote-error')).toBeVisible();
-  await expect(page.locator('#remote-error')).toContainText('Vercel Blob');
-  await expect(page.locator('#remote-error')).toContainText('[BLOB_STORE_SUSPENDED]');
+  await expect(page.locator('#remote-error')).toContainText('001_photobooth.sql');
+  await expect(page.locator('#remote-error')).toContainText('[SUPABASE_SETUP_REQUIRED]');
   await page.unroute('**/api/camera/rooms');
 
   expect(phoneErrors).toEqual([]);
+  expect(errors).toEqual([]);
+});
+
+test('direct-upload.js performs signed PUT with progress, x-upsert, and structured error reporting', async ({ page }) => {
+  const errors = errorsOn(page);
+  await pair(page);
+
+  const putRequests = [];
+  await page.route('**/api/photos/prepare', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ pathname: 'photos/mock.png', uploadUrl: new URL('/mock-signed-put/photos/mock.png?token=ok', page.url()).toString(), existing: null })
+  }));
+  await page.route('**/mock-signed-put/**', route => {
+    putRequests.push({
+      method: route.request().method(),
+      contentType: route.request().headers()['content-type'],
+      upsert: route.request().headers()['x-upsert'],
+      size: route.request().postDataBuffer()?.length || 0
+    });
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ Key: 'photobooth/photos/mock.png' }) });
+  });
+  await page.route('**/api/photos/complete', route => route.fulfill({
+    status: 201,
+    contentType: 'application/json',
+    body: JSON.stringify({ url: `${new URL(page.url()).origin}/p/${'a'.repeat(64)}`, qr: 'data:image/png;base64,iVBORw0KGgo=', expiresAt: Date.now() + 86400000, videoStatus: 'none' })
+  }));
+
+  const result = await page.evaluate(async () => {
+    const { uploadPhoto } = await import('/js/direct-upload.js');
+    const progress = [];
+    const blob = new Blob([new Uint8Array(256)], { type: 'image/png' });
+    const res = await uploadPhoto(blob, 'direct-upload-browser-0001', new AbortController().signal, false, f => progress.push(f));
+    return { res, progress };
+  });
+
+  expect(result.res.url).toContain(`/p/${'a'.repeat(64)}`);
+  expect(result.progress.at(-1)).toBe(1);
+  expect(putRequests).toEqual([{ method: 'PUT', contentType: 'image/png', upsert: 'true', size: 256 }]);
   expect(errors).toEqual([]);
 });

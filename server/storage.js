@@ -3,6 +3,9 @@ import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { supabaseStorage } from './supabase-storage.js';
+
+export { supabaseStorage };
 
 const TOKEN = /^[a-f0-9]{64}$/;
 const SIGNAL_KEY = /^[a-f0-9]{32}-(meta|claim|box-host|box-sender)$/;
@@ -268,4 +271,28 @@ export async function blobStorage({ token = process.env.BLOB_READ_WRITE_TOKEN, t
     },
     async listSignalKeys() { return []; }
   };
+}
+
+export async function selectCloudStorage(env = process.env, { ttlMs = 86400000, fetchImpl } = {}) {
+  const mode = String(env?.STORAGE_MODE || '').trim().toLowerCase();
+  const supabaseUrl = env?.SUPABASE_URL;
+  const supabaseKey = env?.SUPABASE_SECRET_KEY || env?.SUPABASE_SERVICE_ROLE_KEY;
+  const hasSupabase = Boolean(supabaseUrl && supabaseKey);
+  const hasBlob = Boolean(env?.BLOB_READ_WRITE_TOKEN);
+
+  if (mode === 'supabase' || (!mode && hasSupabase)) {
+    return supabaseStorage({
+      url: supabaseUrl,
+      key: supabaseKey,
+      bucket: env?.SUPABASE_BUCKET || 'photobooth',
+      ...(fetchImpl ? { fetchImpl } : {})
+    });
+  }
+  if (mode === 'blob' || (!mode && hasBlob)) {
+    return blobStorage({ token: env?.BLOB_READ_WRITE_TOKEN, ttlMs });
+  }
+  if (mode) {
+    throw new Error(`Unsupported STORAGE_MODE "${mode}". Use "supabase" or "blob".`);
+  }
+  throw new Error('Configure SUPABASE_URL + SUPABASE_SECRET_KEY (recommended free tier) or BLOB_READ_WRITE_TOKEN.');
 }

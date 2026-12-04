@@ -103,6 +103,9 @@ function renderRemoteUI(rs = remoteCamera.getState()) {
   } else if (rs.sourceWidth && rs.sourceHeight && rs.status !== 'idle' && rs.status !== 'expired') {
     details.push(`아이폰 카메라 ${rs.sourceWidth}×${rs.sourceHeight}${rs.sourceFps ? ` · ${rs.sourceFps}fps` : ''} (영상 수신 대기 중)`);
   }
+  if (rs.status === 'connected' && rs.controlChannelOpen) {
+    details.push('제어 채널 직접 연결(대기 폴링 중지)');
+  }
   if (['connecting', 'reconnecting', 'disconnected'].includes(rs.status) && rs.roomId) {
     const diagParts = [`신호: ${sigLabels[rs.signalingStage] || rs.signalingStage}`, `ICE: ${iceLabels[rs.iceState] || rs.iceState}`];
     if (rs.localCandidateTypes?.length || rs.remoteCandidateTypes?.length) {
@@ -611,7 +614,10 @@ async function uploadResult() {
   const controller = new AbortController(), timeout = setTimeout(() => controller.abort(),30000), expectedUploadId = uploadId;
   try {
     let result;
-    if (session.uploadMode === 'blob') {
+    if (session.uploadMode === 'supabase') {
+      const { uploadPhoto } = await import('./direct-upload.js');
+      result = await uploadPhoto(resultBlob,expectedUploadId,controller.signal,videoExpected, fraction => { if (uploadId === expectedUploadId) processing.update('photo',fraction); });
+    } else if (session.uploadMode === 'blob') {
       const { uploadPhoto } = await import('./blob-upload.js');
       result = await uploadPhoto(resultBlob,expectedUploadId,controller.signal,videoExpected, fraction => { if (uploadId === expectedUploadId) processing.update('photo',fraction); });
     } else {
@@ -660,7 +666,10 @@ async function uploadMovie() {
   const timeout = setTimeout(() => controller.abort(),60000);
   videoUploading = true; videoError = ''; renderProcessingError();
   try {
-    if (session.uploadMode === 'blob') {
+    if (session.uploadMode === 'supabase') {
+      const { uploadVideo } = await import('./direct-upload.js');
+      await uploadVideo(videoBlob,expectedId,controller.signal, fraction => { if (uploadId === expectedId) processing.update('video',fraction); });
+    } else if (session.uploadMode === 'blob') {
       const { uploadVideo } = await import('./blob-upload.js');
       await uploadVideo(videoBlob,expectedId,controller.signal, fraction => { if (uploadId === expectedId) processing.update('video',fraction); });
     } else {

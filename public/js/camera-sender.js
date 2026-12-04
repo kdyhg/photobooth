@@ -2,11 +2,34 @@ const $ = selector => document.querySelector(selector);
 const ROOM_ID = /^[a-f0-9]{32}$/;
 const CAP_TOKEN = /^[a-f0-9]{64}$/;
 const FAST_POLL_MS = 650;
-const STEADY_POLL_MS = 3500;
+const STEADY_POLL_MS = 5000;
 const GATHER_WAIT_MS = 650;
 const CONNECT_TIMEOUT_MS = 16000;
 const RECONNECT_TIMEOUT_MS = 10000;
 const MAX_SIGNAL_ERRORS = 4;
+const MAX_BACKOFF_MS = 8000;
+const TERMINAL_ERROR_CODES = new Set([
+  'BLOB_STORE_SUSPENDED',
+  'BLOB_ACCESS_DENIED',
+  'BLOB_STORE_NOT_FOUND',
+  'BLOB_ACCESS_MODE_MISMATCH',
+  'SUPABASE_SETUP_REQUIRED',
+  'SUPABASE_ACCESS_DENIED',
+  'SUPABASE_QUOTA_EXCEEDED',
+  'SERVER_CONFIG_ERROR'
+]);
+
+function formatErrorWithCode(data, fallback) {
+  const base = data?.error || fallback;
+  const code = typeof data?.code === 'string' && /^[A-Z0-9_]{2,40}$/.test(data.code) ? data.code : '';
+  return code && !base.includes(code) ? `${base} [${code}]` : base;
+}
+
+function retryDelayMs(response, attempt) {
+  const retryAfter = Number(response?.headers?.get?.('retry-after'));
+  if (Number.isFinite(retryAfter) && retryAfter > 0) return Math.min(MAX_BACKOFF_MS, Math.ceil(retryAfter * 1000));
+  return Math.min(MAX_BACKOFF_MS, 1000 * (2 ** Math.max(0, attempt - 1)));
+}
 
 const preview = $('#sender-preview');
 const placeholder = $('#sender-placeholder');
@@ -29,6 +52,8 @@ let hasStun = false;
 let hasTurn = false;
 let stream = null;
 let pc = null;
+let controlChannel = null;
+let dcHandshaked = false;
 let wakeLock = null;
 let pollTimer = null;
 let pollController = null;
@@ -285,8 +310,42 @@ function nextClientId() {
   return `s-${Date.now().toString(36)}-${++msgCounter}`;
 }
 
+function isControlChannelReady() {
+  return !!controlChannel && controlChannel.readyState === 'open' && dcHandshaked;
+}
+
+function sendControl(type, payload = {}) {
+  if (!isControlChannelReady()) return false;
+  try {
+    controlChannel.send(JSON.stringify({ type, payload }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function pausePollingOnly() {
+  clearTimeout(pollTimer); pollTimer = null;
+  pollController?.abort(); pollController = null;
+}
+
+function maybePausePolling() {
+  if (active && isPeerConnected() && isControlChannelReady()) {
+    pausePollingOnly();
+  }
+}
+
+function ensurePolling() {
+  if (!active || !roomId || !senderSessionToken) return;
+  if (isPeerConnected() && isControlChannelReady()) return;
+  if (!pollTimer && !pollController) pollLoop();
+}
+
 function queueSignal(type, payload, gen = undefined) {
   if (!roomId || !senderSessionToken) return;
+  if ((type === 'status' || type === 'bye') && sendControl(type, payload)) {
+    return;
+  }
   const entry = { type, payload, clientId: nextClientId(), ...(gen !== undefined ? { gen } : {}) };
   pendingOut.push(entry);
   if (type === 'offer' || type === 'bye') {
@@ -323,6 +382,7 @@ function handleSignalingError(detail) {
 async function flushSignals() {
   if (flushing || !pendingOut.length || !roomId || !senderSessionToken) return;
   flushing = true;
+  let lastResponse = null;
   try {
     while (pendingOut.length && roomId && senderSessionToken) {
       const batch = pendingOut.slice(0, 20);
@@ -335,6 +395,7 @@ async function flushSignals() {
         },
         body: JSON.stringify({ messages: batch })
       });
+      lastResponse = response;
       if (response.status === 410) {
         const body = await response.json().catch(() => ({}));
         handleSessionGone(body);
@@ -343,6 +404,13 @@ async function flushSignals() {
       if (response.status === 401 || response.status === 403) {
         handleAuthFailure();
         return;
+      }
+      if (response.status === 503) {
+        const body = await response.json().catch(() => ({}));
+        if (TERMINAL_ERROR_CODES.has(body?.code)) {
+          handleSignalingError(formatErrorWithCode(body, '신호 저장소 설정을 확인해 주세요.'));
+          return;
+        }
       }
       if (!response.ok) throw new Error(`Signal HTTP ${response.status}`);
       consecutiveSignalErrors = 0;
@@ -356,7 +424,7 @@ async function flushSignals() {
     }
     if (active && pendingOut.length) {
       clearTimeout(flushTimer);
-      flushTimer = setTimeout(() => { flushTimer = null; flushSignals(); }, 800);
+      flushTimer = setTimeout(() => { flushTimer = null; flushSignals(); }, retryDelayMs(lastResponse, consecutiveSignalErrors));
     }
   } finally {
     flushing = false;
@@ -375,18 +443,34 @@ function handleSessionGone(body = {}) {
   );
 }
 
-function closePeer() {
+function closePeer({ deferCloseMs = 0 } = {}) {
   clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
   clearTimeout(reconnectTimer); reconnectTimer = null;
   pendingRemoteIce = [];
   encodingApplied = false;
+  dcHandshaked = false;
+  if (controlChannel) {
+    controlChannel.onopen = null;
+    controlChannel.onmessage = null;
+    controlChannel.onclose = null;
+    controlChannel.onerror = null;
+    if (!deferCloseMs) {
+      try { controlChannel.close(); } catch { /* Already closed. */ }
+    }
+    controlChannel = null;
+  }
   if (pc) {
-    pc.onicecandidate = null;
-    pc.oniceconnectionstatechange = null;
-    pc.onconnectionstatechange = null;
-    pc.onicegatheringstatechange = null;
-    try { pc.close(); } catch { /* Already closed. */ }
+    const closingPeer = pc;
+    closingPeer.onicecandidate = null;
+    closingPeer.oniceconnectionstatechange = null;
+    closingPeer.onconnectionstatechange = null;
+    closingPeer.onicegatheringstatechange = null;
     pc = null;
+    if (deferCloseMs > 0) {
+      setTimeout(() => { try { closingPeer.close(); } catch { /* Already closed. */ } }, deferCloseMs);
+    } else {
+      try { closingPeer.close(); } catch { /* Already closed. */ }
+    }
   }
 }
 
@@ -416,11 +500,18 @@ function teardown({ notifyBye = false, keepalive = false } = {}) {
   active = false;
   const byeRoom = roomId;
   const byeToken = senderSessionToken;
+  let sentDcBye = false;
+  if (notifyBye && !keepalive && controlChannel?.readyState === 'open') {
+    try {
+      controlChannel.send(JSON.stringify({ type: 'bye', payload: { reason: 'user-stop' } }));
+      sentDcBye = true;
+    } catch { /* Fall back to HTTP signaling. */ }
+  }
   stopPolling();
-  closePeer();
+  closePeer({ deferCloseMs: sentDcBye ? 80 : 0 });
   stopLocalStream();
   releaseWakeLock();
-  if (notifyBye && byeRoom && byeToken) {
+  if (notifyBye && !sentDcBye && byeRoom && byeToken) {
     fetch(`/api/camera/rooms/${byeRoom}/signals`, {
       method: 'POST',
       keepalive,
@@ -551,6 +642,40 @@ async function setupPeerConnection({ timeoutMs = CONNECT_TIMEOUT_MS } = {}) {
 
   pc = new RTCPeerConnection({ iceServers });
   pc.addTrack(videoTrack, stream);
+  try {
+    const dc = pc.createDataChannel('booth-control', { ordered: true });
+    controlChannel = dc;
+    dcHandshaked = false;
+    dc.onopen = () => {
+      if (controlChannel !== dc) return;
+      try { dc.send(JSON.stringify({ type: 'dc-ready', gen: currentGen })); } catch { /* Ignore. */ }
+    };
+    dc.onmessage = event => {
+      if (controlChannel !== dc || typeof event.data !== 'string') return;
+      let msg;
+      try { msg = JSON.parse(event.data); } catch { return; }
+      if (!msg || typeof msg.type !== 'string') return;
+      if (msg.type === 'dc-ack') {
+        dcHandshaked = dc.readyState === 'open';
+        maybePausePolling();
+        return;
+      }
+      if (msg.type === 'bye' || msg.type === 'restart') {
+        handleIncomingMessage(msg).catch(() => {});
+      }
+    };
+    dc.onclose = () => {
+      if (controlChannel !== dc) return;
+      controlChannel = null;
+      dcHandshaked = false;
+      ensurePolling();
+    };
+    dc.onerror = () => {
+      if (controlChannel !== dc) return;
+      dcHandshaked = false;
+      ensurePolling();
+    };
+  } catch { /* DataChannel optional; HTTP signaling fallback stays active. */ }
 
   const handleStateChange = () => {
     if (!pc || !active) return;
@@ -566,6 +691,7 @@ async function setupPeerConnection({ timeoutMs = CONNECT_TIMEOUT_MS } = {}) {
       autoRestarted = false;
       applyVideoEncodingHint();
       setState('streaming', '송출 중', '아이패드로 후면 카메라 영상을 실시간 전송하고 있어요.');
+      maybePausePolling();
       return;
     }
     if ((ice === 'connected' || ice === 'completed') && conn === 'connecting') {
@@ -573,6 +699,7 @@ async function setupPeerConnection({ timeoutMs = CONNECT_TIMEOUT_MS } = {}) {
       return;
     }
     if (ice === 'disconnected' || conn === 'disconnected') {
+      ensurePolling();
       setState('reconnecting', '재연결 중', '네트워크가 잠시 흔들렸어요. 자동으로 다시 연결하고 있어요.');
       scheduleConnectTimeout(RECONNECT_TIMEOUT_MS);
       if (!reconnectTimer) {
@@ -640,6 +767,7 @@ async function handleIncomingMessage(msg) {
     }
     try {
       await setupPeerConnection({ timeoutMs: RECONNECT_TIMEOUT_MS });
+      ensurePolling();
     } catch (error) {
       closePeer();
       stopPolling();
@@ -681,7 +809,9 @@ async function handleIncomingMessage(msg) {
 
 async function pollLoop() {
   if (!active || !roomId || !senderSessionToken) return;
+  if (isPeerConnected() && isControlChannelReady()) return;
   pollController = new AbortController();
+  let lastResponse = null;
   try {
     const response = await fetch(`/api/camera/rooms/${roomId}/signals?after=${after}`, {
       cache: 'no-store',
@@ -691,6 +821,7 @@ async function pollLoop() {
         'X-Camera-Token': senderSessionToken
       }
     });
+    lastResponse = response;
     if (response.status === 410) {
       const body = await response.json().catch(() => ({}));
       handleSessionGone(body);
@@ -699,6 +830,13 @@ async function pollLoop() {
     if (response.status === 401 || response.status === 403) {
       handleAuthFailure();
       return;
+    }
+    if (response.status === 503) {
+      const body = await response.json().catch(() => ({}));
+      if (TERMINAL_ERROR_CODES.has(body?.code)) {
+        handleSignalingError(formatErrorWithCode(body, '신호 저장소 설정을 확인해 주세요.'));
+        return;
+      }
     }
     if (!response.ok) throw new Error(`Poll HTTP ${response.status}`);
     consecutiveSignalErrors = 0;
@@ -731,8 +869,13 @@ async function pollLoop() {
     pollController = null;
   }
   if (!active) return;
-  const connected = isPeerConnected();
-  pollTimer = setTimeout(pollLoop, connected ? STEADY_POLL_MS : FAST_POLL_MS);
+  if (isPeerConnected() && isControlChannelReady()) return;
+  const nextDelay = consecutiveSignalErrors > 0
+    ? retryDelayMs(lastResponse, consecutiveSignalErrors)
+    : isPeerConnected()
+      ? STEADY_POLL_MS
+      : FAST_POLL_MS;
+  pollTimer = setTimeout(pollLoop, nextDelay);
 }
 
 async function startStreaming() {

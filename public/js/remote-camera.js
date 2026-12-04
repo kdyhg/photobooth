@@ -1,5 +1,6 @@
 const FAST_POLL_MS = 650;
-const STEADY_POLL_MS = 3500;
+const WAIT_POLL_MS = 1500;
+const STEADY_POLL_MS = 5000;
 const GATHER_WAIT_MS = 650;
 const CONNECT_TIMEOUT_MS = 16000;
 const RECONNECT_TIMEOUT_MS = 10000;
@@ -7,6 +8,29 @@ const STANDBY_GRACE_MS = 4500;
 const CAPTURE_STALL_MS = 2600;
 const MUTE_GRACE_MS = 2200;
 const MAX_SIGNAL_ERRORS = 4;
+const MAX_BACKOFF_MS = 8000;
+const TERMINAL_ERROR_CODES = new Set([
+  'BLOB_STORE_SUSPENDED',
+  'BLOB_ACCESS_DENIED',
+  'BLOB_STORE_NOT_FOUND',
+  'BLOB_ACCESS_MODE_MISMATCH',
+  'SUPABASE_SETUP_REQUIRED',
+  'SUPABASE_ACCESS_DENIED',
+  'SUPABASE_QUOTA_EXCEEDED',
+  'SERVER_CONFIG_ERROR'
+]);
+
+function formatErrorWithCode(data, fallback) {
+  const base = data?.error || fallback;
+  const code = typeof data?.code === 'string' && /^[A-Z0-9_]{2,40}$/.test(data.code) ? data.code : '';
+  return code && !base.includes(code) ? `${base} [${code}]` : base;
+}
+
+function retryDelayMs(response, attempt) {
+  const retryAfter = Number(response?.headers?.get?.('retry-after'));
+  if (Number.isFinite(retryAfter) && retryAfter > 0) return Math.min(MAX_BACKOFF_MS, Math.ceil(retryAfter * 1000));
+  return Math.min(MAX_BACKOFF_MS, 1000 * (2 ** Math.max(0, attempt - 1)));
+}
 
 function classifyCandidate(candidateStr) {
   if (typeof candidateStr !== 'string' || !candidateStr) return null;
@@ -42,6 +66,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     mediaState: 'none',
     localCandidateTypes: [],
     remoteCandidateTypes: [],
+    controlChannelOpen: false,
     // Source-reported metadata from sender signaling (never labeled as received video).
     sourceWidth: 0,
     sourceHeight: 0,
@@ -58,6 +83,8 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
   let hostToken = '';
   let iceServers = [];
   let pc = null;
+  let controlChannel = null;
+  let dcHandshaked = false;
   let remoteStream = null;
   let remoteTrack = null;
   let pollTimer = null;
@@ -107,8 +134,42 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     return `h-${Date.now().toString(36)}-${++msgCounter}`;
   }
 
+  function isControlChannelReady() {
+    return !!controlChannel && controlChannel.readyState === 'open' && dcHandshaked;
+  }
+
+  function sendControl(type, payload = {}) {
+    if (!isControlChannelReady()) return false;
+    try {
+      controlChannel.send(JSON.stringify({ type, payload }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function pausePollingOnly() {
+    clearTimeout(pollTimer); pollTimer = null;
+    pollController?.abort(); pollController = null;
+  }
+
+  function maybePausePolling() {
+    if (state.status === 'connected' && isControlChannelReady()) {
+      pausePollingOnly();
+    }
+  }
+
+  function ensurePolling() {
+    if (!state.roomId || !hostToken) return;
+    if (state.status === 'connected' && isControlChannelReady()) return;
+    if (!pollTimer && !pollController) pollLoop();
+  }
+
   function queueSignal(type, payload, gen = undefined) {
     if (!state.roomId || !hostToken) return;
+    if ((type === 'restart' || type === 'bye') && sendControl(type, payload)) {
+      return;
+    }
     pendingOut.push({ type, payload, clientId: nextClientId(), ...(gen !== undefined ? { gen } : {}) });
     if (type === 'answer' || type === 'restart' || type === 'bye') {
       clearTimeout(flushTimer); flushTimer = null;
@@ -155,6 +216,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
   async function flushSignals() {
     if (flushing || !pendingOut.length || !state.roomId || !hostToken) return;
     flushing = true;
+    let lastResponse = null;
     try {
       while (pendingOut.length && state.roomId && hostToken) {
         const batch = pendingOut.slice(0, 20);
@@ -167,6 +229,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
           },
           body: JSON.stringify({ messages: batch })
         });
+        lastResponse = response;
         if (response.status === 410) {
           const body = await response.json().catch(() => ({}));
           handleRoomExpired(body);
@@ -175,6 +238,14 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
         if (response.status === 401 || response.status === 403) {
           failStream('부스 연결 인증이 만료되었어요. ‘기기 연결’ 탭에서 운영 PIN을 다시 확인한 뒤 새 QR을 만들어 주세요.', { status: 'expired' });
           return;
+        }
+        if (response.status === 503) {
+          const body = await response.json().catch(() => ({}));
+          if (TERMINAL_ERROR_CODES.has(body?.code)) {
+            emit({ signalingStage: 'error' });
+            failStream(formatErrorWithCode(body, '신호 저장소 설정을 확인해 주세요.'), { status: 'expired' });
+            return;
+          }
         }
         if (!response.ok) throw new Error(`Signal HTTP ${response.status}`);
         consecutiveSignalErrors = 0;
@@ -189,7 +260,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
       }
       if (state.roomId && hostToken && pendingOut.length) {
         clearTimeout(flushTimer);
-        flushTimer = setTimeout(() => { flushTimer = null; flushSignals(); }, 800);
+        flushTimer = setTimeout(() => { flushTimer = null; flushSignals(); }, retryDelayMs(lastResponse, consecutiveSignalErrors));
       }
     } finally {
       flushing = false;
@@ -237,9 +308,20 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     pendingOut = [];
   }
 
-  function disposePeer({ clearStream = true } = {}) {
+  function disposePeer({ clearStream = true, deferCloseMs = 0 } = {}) {
     stopHealthTimers();
     pendingRemoteIce = [];
+    dcHandshaked = false;
+    if (controlChannel) {
+      controlChannel.onopen = null;
+      controlChannel.onmessage = null;
+      controlChannel.onclose = null;
+      controlChannel.onerror = null;
+      if (!deferCloseMs) {
+        try { controlChannel.close(); } catch { /* Ignore. */ }
+      }
+      controlChannel = null;
+    }
     if (remoteTrack) {
       remoteTrack.onended = null;
       remoteTrack.onmute = null;
@@ -254,13 +336,19 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
       remoteStream = null;
     }
     if (pc) {
-      pc.ontrack = null;
-      pc.onicecandidate = null;
-      pc.oniceconnectionstatechange = null;
-      pc.onconnectionstatechange = null;
-      pc.onicegatheringstatechange = null;
-      try { pc.close(); } catch { /* Ignore. */ }
+      const closingPeer = pc;
+      closingPeer.ondatachannel = null;
+      closingPeer.ontrack = null;
+      closingPeer.onicecandidate = null;
+      closingPeer.oniceconnectionstatechange = null;
+      closingPeer.onconnectionstatechange = null;
+      closingPeer.onicegatheringstatechange = null;
       pc = null;
+      if (deferCloseMs > 0) {
+        setTimeout(() => { try { closingPeer.close(); } catch { /* Ignore. */ } }, deferCloseMs);
+      } else {
+        try { closingPeer.close(); } catch { /* Ignore. */ }
+      }
     }
     lastFrameAt = 0;
     hasSeenFrame = false;
@@ -269,7 +357,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     mutedSince = 0;
   }
 
-  function failStream(message, { status = 'disconnected', hint = '' } = {}) {
+  function failStream(message, { status = 'disconnected', hint = '', stopPoll = false } = {}) {
     const wasActive = ['connected', 'connecting', 'reconnecting'].includes(state.status);
     disposePeer({ clearStream: true });
     if (status === 'expired') {
@@ -289,6 +377,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
         mediaState: 'none',
         localCandidateTypes: [],
         remoteCandidateTypes: [],
+        controlChannelOpen: false,
         sourceWidth: 0,
         sourceHeight: 0,
         sourceFps: 0,
@@ -300,9 +389,11 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
         hint
       });
     } else {
+      if (stopPoll) pausePollingOnly();
       emit({
         status,
         mediaState: 'none',
+        controlChannelOpen: false,
         receivedWidth: 0,
         receivedHeight: 0,
         receivedFps: 0,
@@ -311,6 +402,9 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
         hint,
         ...snapshotCandidateTypes()
       });
+      if (!stopPoll && state.roomId && hostToken && consecutiveSignalErrors < MAX_SIGNAL_ERRORS) {
+        ensurePolling();
+      }
     }
     if (wasActive || captureActive) onStreamInterrupt(new Error(message));
   }
@@ -409,6 +503,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
   function enterReconnecting(reason) {
     if (state.status !== 'connected') return;
     emit({ status: 'reconnecting', error: reason, hint: '' });
+    ensurePolling();
     clearTimeout(graceTimer);
     graceTimer = setTimeout(() => {
       graceTimer = null;
@@ -428,12 +523,53 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
       iceState: pc?.iceConnectionState || 'connected',
       connectionState: pc?.connectionState || 'connected',
       mediaState: hasSeenFrame ? 'frames-flowing' : 'track-received',
+      controlChannelOpen: isControlChannelReady(),
       error: '',
       hint: '',
       ...snapshotCandidateTypes()
     });
     if (healthVideo && healthVideo.srcObject === remoteStream) scheduleVideoFrameWatch();
     startStatsMonitor();
+    maybePausePolling();
+  }
+
+  function attachControlChannel(channel) {
+    if (!channel) return;
+    controlChannel = channel;
+    dcHandshaked = false;
+    channel.onmessage = event => {
+      if (controlChannel !== channel || typeof event.data !== 'string') return;
+      let msg;
+      try { msg = JSON.parse(event.data); } catch { return; }
+      if (!msg || typeof msg.type !== 'string') return;
+      if (msg.type === 'dc-ready') {
+        dcHandshaked = channel.readyState === 'open';
+        try { channel.send(JSON.stringify({ type: 'dc-ack', gen: msg.gen ?? currentGen })); } catch { /* Ignore. */ }
+        emit({ controlChannelOpen: isControlChannelReady() });
+        maybePausePolling();
+        return;
+      }
+      if (msg.type === 'ping') {
+        try { channel.send(JSON.stringify({ type: 'pong', at: Date.now() })); } catch { /* Ignore. */ }
+        return;
+      }
+      if (msg.type === 'status' || msg.type === 'bye') {
+        handleIncomingMessage(msg).catch(() => {});
+      }
+    };
+    channel.onclose = () => {
+      if (controlChannel !== channel) return;
+      controlChannel = null;
+      dcHandshaked = false;
+      emit({ controlChannelOpen: false });
+      ensurePolling();
+    };
+    channel.onerror = () => {
+      if (controlChannel !== channel) return;
+      dcHandshaked = false;
+      emit({ controlChannelOpen: false });
+      ensurePolling();
+    };
   }
 
   function waitInitialGathering(peer, maxMs = GATHER_WAIT_MS) {
@@ -463,6 +599,9 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     localTypes = new Set();
     remoteTypes = new Set();
     pc = new RTCPeerConnection({ iceServers });
+    pc.ondatachannel = event => {
+      if (event.channel?.label === 'booth-control') attachControlChannel(event.channel);
+    };
 
     pc.ontrack = event => {
       if (event.track.kind !== 'video') return;
@@ -646,7 +785,9 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
 
   async function pollLoop() {
     if (!state.roomId || !hostToken) return;
+    if (state.status === 'connected' && isControlChannelReady()) return;
     pollController = new AbortController();
+    let lastResponse = null;
     try {
       const response = await fetch(`/api/camera/rooms/${state.roomId}/signals?after=${after}`, {
         cache: 'no-store',
@@ -656,6 +797,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
           'X-Camera-Token': hostToken
         }
       });
+      lastResponse = response;
       if (response.status === 410) {
         const body = await response.json().catch(() => ({}));
         handleRoomExpired(body);
@@ -664,6 +806,14 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
       if (response.status === 401 || response.status === 403) {
         failStream('부스 연결 인증이 만료되었어요. ‘기기 연결’ 탭에서 운영 PIN을 다시 확인한 뒤 새 QR을 만들어 주세요.', { status: 'expired' });
         return;
+      }
+      if (response.status === 503) {
+        const body = await response.json().catch(() => ({}));
+        if (TERMINAL_ERROR_CODES.has(body?.code)) {
+          emit({ signalingStage: 'error' });
+          failStream(formatErrorWithCode(body, '신호 저장소 설정을 확인해 주세요.'), { status: 'expired' });
+          return;
+        }
       }
       if (!response.ok) throw new Error(`Poll HTTP ${response.status}`);
       consecutiveSignalErrors = 0;
@@ -693,17 +843,26 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     } catch (error) {
       if (error?.name === 'AbortError' || !state.roomId || !hostToken) return;
       consecutiveSignalErrors += 1;
-      if (consecutiveSignalErrors >= MAX_SIGNAL_ERRORS && ['connecting', 'reconnecting'].includes(state.status)) {
+      if (consecutiveSignalErrors >= MAX_SIGNAL_ERRORS) {
         emit({ signalingStage: 'error' });
-        failStream('신호 서버 응답이 반복 실패했어요. 인터넷 연결을 확인한 뒤 다시 연결해 주세요.');
+        if (['connecting', 'reconnecting', 'waiting'].includes(state.status)) {
+          failStream('신호 서버 응답이 반복 실패했어요. 인터넷 연결을 확인한 뒤 다시 연결해 주세요.', { stopPoll: true });
+        }
         return;
       }
     } finally {
       pollController = null;
     }
     if (!state.roomId || !hostToken) return;
-    const steady = state.status === 'connected';
-    pollTimer = setTimeout(pollLoop, steady ? STEADY_POLL_MS : FAST_POLL_MS);
+    if (state.status === 'connected' && isControlChannelReady()) return;
+    const nextDelay = consecutiveSignalErrors > 0
+      ? retryDelayMs(lastResponse, consecutiveSignalErrors)
+      : state.status === 'connected'
+        ? STEADY_POLL_MS
+        : state.status === 'waiting'
+          ? WAIT_POLL_MS
+          : FAST_POLL_MS;
+    pollTimer = setTimeout(pollLoop, nextDelay);
   }
 
   async function createPairingSession() {
@@ -759,6 +918,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     if (!state.roomId || !hostToken) throw new Error('활성화된 아이폰 연결 세션이 없어요. 운영 설정에서 새 QR을 만들어 주세요.');
     if (state.status === 'connected' && isStreamHealthy({ strict: false })) return remoteStream;
     if (!state.senderJoined) throw new Error('아직 아이폰이 연결되지 않았어요. 아이폰에서 연결 QR을 스캔하고 후면 카메라를 시작해 주세요.');
+    consecutiveSignalErrors = 0;
     emit({ status: 'reconnecting', error: '', hint: '' });
     queueSignal('restart', { reason: 'host-reconnect' });
     scheduleConnectTimeout(timeoutMs);
@@ -784,6 +944,13 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
   async function disconnect({ notifyServer = true, keepalive = false } = {}) {
     const prevRoom = state.roomId;
     const prevToken = hostToken;
+    let sentDcBye = false;
+    if (notifyServer && controlChannel?.readyState === 'open') {
+      try {
+        controlChannel.send(JSON.stringify({ type: 'bye', payload: { reason: 'host-closed' } }));
+        sentDcBye = true;
+      } catch { /* Ignore. */ }
+    }
     hostToken = '';
     iceServers = [];
     after = 0;
@@ -792,7 +959,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
     localTypes = new Set();
     remoteTypes = new Set();
     stopPolling();
-    disposePeer({ clearStream: true });
+    disposePeer({ clearStream: true, deferCloseMs: sentDcBye ? 80 : 0 });
     emit({
       status: 'idle',
       roomId: '',
@@ -809,6 +976,7 @@ export function createRemoteCamera({ onStateChange = () => {}, onStreamInterrupt
       mediaState: 'none',
       localCandidateTypes: [],
       remoteCandidateTypes: [],
+      controlChannelOpen: false,
       sourceWidth: 0,
       sourceHeight: 0,
       sourceFps: 0,
