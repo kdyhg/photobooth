@@ -99,6 +99,47 @@ export function releaseCameraEffects() {
 export function isCameraLive(video, { strict = false } = {}) {
   return streamIsLive({ strict }) && video.videoWidth > 0 && video.readyState >= 2 && !video.paused;
 }
+// Non-destructive read-only camera telemetry for operator preflight.
+// Never tears down, reconnects, or interrupts an active local or remote stream.
+export async function inspectCameraStatus(video) {
+  if (sourceMode === 'remote') {
+    const rs = remoteProvider?.getState?.() || {};
+    const live = Boolean(remoteProvider?.isStreamHealthy?.({ strict: false }));
+    const hasFrames = rs.receivedWidth > 0 && rs.receivedHeight > 0 && (rs.framesReceived > 0 || rs.mediaState === 'frames-flowing');
+    return {
+      source: 'remote',
+      live,
+      status: rs.status || 'idle',
+      mediaState: rs.mediaState || 'none',
+      hasFrames,
+      width: rs.receivedWidth || (video?.srcObject === remoteProvider?.getStream?.() ? video.videoWidth : 0) || 0,
+      height: rs.receivedHeight || (video?.srcObject === remoteProvider?.getStream?.() ? video.videoHeight : 0) || 0,
+      fps: rs.receivedFps || 0,
+      framesReceived: rs.framesReceived || 0
+    };
+  }
+  const track = localStreamIsLive() ? localStream.getVideoTracks().find(t => t.readyState === 'live') : null;
+  const trackSettings = track?.getSettings?.() || {};
+  const videoLive = Boolean(video && video.srcObject === localStream && video.videoWidth > 0 && video.readyState >= 2 && !video.paused);
+  let deviceCount = null;
+  if (!track && navigator.mediaDevices?.enumerateDevices) {
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      deviceCount = devices.filter(d => d.kind === 'videoinput').length;
+    } catch { /* Ignore enumerateDevices denial. */ }
+  }
+  return {
+    source: 'local',
+    live: Boolean(track),
+    videoLive,
+    width: (videoLive ? video.videoWidth : 0) || Number(trackSettings.width) || 0,
+    height: (videoLive ? video.videoHeight : 0) || Number(trackSettings.height) || 0,
+    fps: Math.round(Number(trackSettings.frameRate) || 0),
+    deviceCount,
+    hasMediaDevices: Boolean(navigator.mediaDevices?.getUserMedia),
+    secureContext: Boolean(window.isSecureContext)
+  };
+}
 export async function keepAwake() {
   if (navigator.wakeLock && !wakeLock) {
     try {

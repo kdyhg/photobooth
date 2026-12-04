@@ -1,9 +1,14 @@
 import { readSettings, writeSettings, readFrames, writeFrames, frameSource } from './storage.js';
-import { warmCamera, startCamera, detachCamera, keepAwake, capture, prepareCameraEffects, setCameraFilter, configureRemoteCamera, setCameraSource, getCameraSource } from './camera.js';
+import { warmCamera, startCamera, detachCamera, keepAwake, capture, prepareCameraEffects, setCameraFilter, configureRemoteCamera, setCameraSource, getCameraSource, inspectCameraStatus } from './camera.js';
 import { createRemoteCamera } from './remote-camera.js';
 import { FILTERS } from './camera-effects.js';
 import { THEMES, BUILTIN_OVERLAYS, LAYOUTS, geometry, compose, toBlob, loadImage, characterCount, truncate } from './compositor.js';
 import { createHero } from './hero3d.js';
+import { createPrintStage, computeCaptionCloseup } from './print-stage.js';
+import { createStepTimer, fillSelectionIndices } from './step-timer.js';
+import { createSlotSwapper } from './slot-swap.js';
+import { createUploadQueue } from './upload-queue.js';
+import { createPreflightRunner } from './preflight.js';
 import { startTimelapse } from './timelapse.js';
 import { createProcessing } from './processing.js';
 import { createResultSession } from './result-session.js';
@@ -19,7 +24,16 @@ let sessionVersion=0;
 let screen = 'welcome', designStep = 1, capturing = false, run = 0, previewVersion = 0;
 let preparing = false, readyForCapture = false;
 let previewTimer, idleTimer, idleDeadline = 0, shutterBuffer;
-let resultBlob, resultObjectUrl, uploadId, uploaded = false, uploading = false, toastTimer, audioContext, hero;
+let resultBlob, resultObjectUrl, uploadId, uploaded = false, uploading = false, toastTimer, audioContext, hero, printStage, slotSwapper;
+let resultUrl = '', resultQrDataUrl = '', resultExpiresAt = 0, queuedCurrentUpload = false, queueSaveError = '', offlineQueuedResult = false;
+const queuedUploadIds = new Set();
+const pendingDeleteConfirm = new Set();
+let stepTransitionToken = 0, selectionPreviewVersion = 0, selectionPreviewScratch = null, completingSelection = false;
+const DESIGN_STEP_MS = 30000, SELECT_STEP_MS = 60000;
+const stepTimer = createStepTimer({
+  onTick: renderStepTimer,
+  onExpire: handleStepTimerExpire
+});
 let timelapse, videoBlob, videoExpected = false, videoProcessing = false, videoUploading = false, videoUploaded = false, videoFailed = false;
 let videoSkipped = false, revealing = false, photoError = '', videoError = '';
 const processing = createProcessing();
@@ -172,9 +186,94 @@ function toast(message) {
   clearTimeout(toastTimer); $('#toast').textContent = message; $('#toast').hidden = false;
   toastTimer = setTimeout(() => { $('#toast').hidden = true; }, 4500);
 }
+function renderStepTimer(info) {
+  document.body.dataset.stepTimerState = info.state;
+  document.body.dataset.stepTimerKey = info.key || '';
+  const hud = $('#step-timer-hud');
+  if (!hud) return;
+  const active = (info.state === 'running' || info.state === 'paused') && (screen === 'design' || screen === 'select');
+  hud.hidden = !active;
+  hud.dataset.stepTimer = active ? (info.key || '') : '';
+  hud.dataset.timerState = info.state;
+  hud.dataset.remainingMs = String(Math.round(info.remainingMs));
+  hud.dataset.timerWarning = String(Boolean(info.warning));
+  const label = hud.querySelector('.step-timer-value');
+  if (label && active) {
+    label.textContent = String(info.secondsLeft);
+    hud.setAttribute('aria-label', `남은 시간 ${info.secondsLeft}초`);
+  }
+}
+function handleStepTimerExpire(key) {
+  if (document.querySelector('dialog[open]')) return;
+  if (screen === 'design') {
+    if (key === 'design-1' && designStep === 1) { setDesignStep(2); return; }
+    if (key === 'design-2' && designStep === 2) { setDesignStep(3); return; }
+    if (key === 'design-3' && designStep === 3) { prepareCapture(); return; }
+  } else if (screen === 'select' && key === 'select' && !completingSelection) {
+    slotSwapper?.cancelPending();
+    const finalIndices = fillSelectionIndices(selectedIndices, state.shots.length, 4);
+    if (!finalIndices.length) return;
+    completingSelection = true;
+    selectedIndices = finalIndices;
+    renderSelection({ skipPreview: true });
+    completeSelection([...finalIndices]);
+  }
+}
+function syncCaptionCloseupCSS() {
+  const paper = document.querySelector('[data-caption-paper]');
+  const viewport = $('#caption-viewport');
+  if (!paper) return null;
+  const omitted = config().customFrame?.showCaption === false;
+  const viewportRect = viewport?.getBoundingClientRect() || null;
+  // Measure un-transformed layout dimensions so repeated calls never double-scale.
+  const unW = paper.offsetWidth;
+  const unH = paper.offsetHeight;
+  const paperRect = (viewportRect && unW > 0 && unH > 0)
+    ? {
+        left: viewportRect.left + (viewportRect.width - unW) / 2,
+        top: viewportRect.top + (viewportRect.height - unH) / 2,
+        width: unW,
+        height: unH
+      }
+    : paper.getBoundingClientRect();
+  const spec = computeCaptionCloseup(state.layout, !omitted, paperRect, viewportRect);
+  paper.dataset.closeup = String(spec.active);
+  paper.style.setProperty('--closeup-ty', `${spec.tyPx.toFixed(2)}px`);
+  paper.style.setProperty('--closeup-scale', spec.zoom.toFixed(4));
+  // CSS +Y points down while Three.js +Y points up, so rotateX has opposite sign.
+  paper.style.setProperty('--closeup-rx', `${(-spec.rotX * 180 / Math.PI).toFixed(2)}deg`);
+  paper.style.setProperty('--closeup-ry', `${(spec.rotY * 180 / Math.PI).toFixed(2)}deg`);
+  return { omitted, paperRect, viewportRect, spec };
+}
+function runCssCardFlip(fromRect) {
+  if (!fromRect || !fromRect.width || !fromRect.height) return;
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const paper = document.querySelector('.frame-stage [data-paper]');
+  if (!paper || typeof paper.animate !== 'function') return;
+  const toRect = paper.getBoundingClientRect();
+  if (!toRect.width || !toRect.height) return;
+  const dx = (fromRect.left + fromRect.width / 2) - (toRect.left + toRect.width / 2);
+  const dy = (fromRect.top + fromRect.height / 2) - (toRect.top + toRect.height / 2);
+  const sx = fromRect.width / toRect.width;
+  const sy = fromRect.height / toRect.height;
+  paper.animate([
+    { offset: 0, transform: `perspective(1200px) translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy}) rotateY(0deg) rotateZ(0deg)` },
+    { offset: 0.34, transform: `perspective(1200px) translate3d(${dx * 0.45}px, ${dy * 0.45}px, 90px) scale(${(sx + 1) / 2}, ${(sy + 1) / 2}) rotateY(-22deg) rotateZ(-3.5deg)` },
+    { offset: 0.78, transform: 'perspective(1200px) translate3d(0, 0, 8px) scale(1, 1) rotateY(4deg) rotateZ(0.8deg)' },
+    { offset: 1, transform: 'perspective(1200px) translate3d(0, 0, 0) scale(1, 1) rotateY(0deg) rotateZ(0deg)' }
+  ], { duration: 960, easing: 'ease-out' });
+}
 function showScreen(next) {
   if (screen !== next) run++;
   if (next !== 'camera') detachCamera(video);
+  if (next !== 'design') {
+    stepTransitionToken++;
+    printStage?.setActive(false);
+    if ($('#design-3d-stage')) $('#design-3d-stage').dataset.flying = 'false';
+    delete document.body.dataset.printStageVisible;
+  }
+  if (next !== 'design' && next !== 'select') stepTimer.stop();
+  if (next !== 'select') slotSwapper?.cancelPending();
   screen = next; document.body.dataset.screen = next;
   if (next !== 'camera') delete document.body.dataset.captureState;
   if (next === 'result') resultSession.start(); else resultSession.stop();
@@ -204,7 +303,10 @@ const cameraResize = new ResizeObserver(fitCameraPreview);
 for (const element of [document.querySelector('.camera-main'),$('#capture-controls'),$('#camera-error')]) cameraResize.observe(element);
 function applyBranding() {
   const g=geometry(state.layout),aspect=LAYOUTS.find(l=>l.id===state.layout).aspect;
-  for (const id of ['preview-ratio','message-preview-ratio']) $(`#${id}`).textContent = aspect;
+  for (const id of ['preview-ratio','message-preview-ratio','select-preview-ratio']) {
+    const badge = $(`#${id}`);
+    if (badge) badge.textContent = aspect;
+  }
   document.querySelectorAll('[data-paper]').forEach(paper => {paper.style.setProperty('--paper-aspect',`${g.width} / ${g.height}`);paper.style.setProperty('--caption-top',`${g.footer.messageY/g.height*100-1.8}%`);});
   document.body.dataset.paperLayout=state.layout;
   const omitted=config().customFrame?.showCaption===false;
@@ -212,17 +314,21 @@ function applyBranding() {
   $('.caption-highlight').hidden=omitted;$('.caption-callout').hidden=omitted;
   document.querySelectorAll('[data-date-position]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.datePosition===state.datePosition)));
   document.querySelectorAll('[data-caption-font]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.captionFont===state.captionFont)));
+  if (screen === 'design' && designStep === 3) syncCaptionCloseupCSS();
 }
-async function updatePreview() {
+async function updatePreview({ pulse = false } = {}) {
   const version = ++previewVersion;
   try {
     const canvas = await compose(config(), document.createElement('canvas'));
-    if (version !== previewVersion) return;
+    if (version !== previewVersion) return null;
     for (const id of ['design-preview','message-preview']) {
       const target = $(`#${id}`); target.width = canvas.width; target.height = canvas.height;
       target.getContext('2d').drawImage(canvas, 0, 0);
     }
-  } catch (error) { toast(error.message); }
+    printStage?.setTexture(canvas, { layout: state.layout, themeId: state.themeId, pulse });
+    canvas.width = 0;
+    return true;
+  } catch (error) { toast(error.message); return null; }
 }
 function renderFrames() {
   const container = $('#frame-options'); container.replaceChildren();
@@ -235,7 +341,7 @@ function renderFrames() {
     compose({...config(),themeId:theme.id,overlayId:'none',customFrame:null,message:'',school:'',logo:null,includeDate:false},swatch,48).catch(()=>{});
     const label = document.createElement('span'); label.textContent = theme.name;
     button.append(swatch, label);
-    button.addEventListener('click', () => { state.themeId = theme.id; renderFrames(); updatePreview(); });
+    button.addEventListener('click', () => { state.themeId = theme.id; renderFrames(); updatePreview({ pulse: true }); });
     container.append(button);
   }
   const designs=$('#overlay-options');designs.replaceChildren();
@@ -244,16 +350,16 @@ function renderFrames() {
     const mini=document.createElement('canvas');mini.className='overlay-mini';
     compose({...config(),customFrame:null,overlayId:overlay.id,message:'',school:'',logo:null,includeDate:false},mini,96).catch(()=>{});
     const label=document.createElement('span');label.textContent=overlay.name;button.append(mini,label);
-    button.addEventListener('click',()=>{state.overlayId=overlay.id;applyBranding();renderFrames();updatePreview();});designs.append(button);
+    button.addEventListener('click',()=>{state.overlayId=overlay.id;applyBranding();renderFrames();updatePreview({ pulse: true });});designs.append(button);
   }
-  if(custom.length){const clear=document.createElement('button');clear.type='button';clear.className='frame-option';clear.textContent='우리 반 프레임 없음';clear.setAttribute('aria-pressed',String(!state.customId));clear.addEventListener('click',()=>{state.customId=null;applyBranding();renderFrames();updatePreview();});designs.append(clear);}
+  if(custom.length){const clear=document.createElement('button');clear.type='button';clear.className='frame-option';clear.textContent='우리 반 프레임 없음';clear.setAttribute('aria-pressed',String(!state.customId));clear.addEventListener('click',()=>{state.customId=null;applyBranding();renderFrames();updatePreview({ pulse: true });});designs.append(clear);}
   for (const frame of custom) {
     const button = document.createElement('button'); button.type = 'button'; button.className = 'frame-option custom';
     button.classList.toggle('selected', state.customId === frame.id); button.setAttribute('aria-pressed', String(state.customId === frame.id));
     const image = document.createElement('img');frameSource(frame.id).then(src=>image.src=src).catch(()=>{}); image.alt = ''; image.className = 'frame-swatch';
     const label = document.createElement('span'); label.textContent = frame.name;
     button.append(image, label);
-    button.addEventListener('click', () => { state.customId = frame.id; applyBranding();renderFrames(); updatePreview(); });
+    button.addEventListener('click', () => { state.customId = frame.id; applyBranding();renderFrames(); updatePreview({ pulse: true }); });
     designs.append(button);
   }
 }
@@ -263,12 +369,104 @@ function updateLayoutButtons() {
     button.classList.toggle('selected', selected); button.setAttribute('aria-pressed', String(selected));
   });
 }
-function setDesignStep(step) {
+function syncDesignStageForStep(step, { prevStep, fromRect, instant = false } = {}) {
+  const stageEl = $('#design-3d-stage');
+  const omitted = config().customFrame?.showCaption === false;
+  const webgl = Boolean(printStage?.isWebGL());
+  document.body.dataset.printStageWebgl = String(webgl);
+  if (step === 1) {
+    if (stageEl) stageEl.dataset.flying = 'false';
+    delete document.body.dataset.printStageVisible;
+    printStage?.setActive(false);
+    return;
+  }
+  if (step === 2) {
+    const toRect = document.querySelector('.frame-stage [data-paper]')?.getBoundingClientRect();
+    if (webgl && toRect?.width && toRect?.height) {
+      document.body.dataset.printStageVisible = 'true';
+      if (!instant && prevStep === 1 && fromRect) {
+        if (stageEl) stageEl.dataset.flying = 'true';
+        const token = stepTransitionToken;
+        printStage.flyFromCardToFrame({
+          fromRect,
+          toRect,
+          layout: state.layout,
+          themeId: state.themeId,
+          onDone: () => {
+            if (token === stepTransitionToken && stageEl) stageEl.dataset.flying = 'false';
+          }
+        });
+      } else {
+        if (stageEl) stageEl.dataset.flying = 'false';
+        printStage.showFrameInstant({ toRect, layout: state.layout, themeId: state.themeId });
+      }
+    } else {
+      delete document.body.dataset.printStageVisible;
+      if (!instant && prevStep === 1 && fromRect) runCssCardFlip(fromRect);
+    }
+    return;
+  }
+  if (step === 3) {
+    const info = syncCaptionCloseupCSS();
+    const paperRect = info?.paperRect;
+    const viewportRect = info?.viewportRect;
+    if (webgl && paperRect?.width && paperRect?.height) {
+      document.body.dataset.printStageVisible = 'true';
+      if (stageEl) stageEl.dataset.flying = 'false';
+      if (!instant && prevStep === 2) {
+        printStage.focusFooter({
+          fromRect,
+          paperRect,
+          viewportRect,
+          layout: state.layout,
+          themeId: state.themeId,
+          showCaption: !omitted
+        });
+      } else {
+        printStage.showCaptionInstant({
+          paperRect,
+          viewportRect,
+          layout: state.layout,
+          themeId: state.themeId,
+          showCaption: !omitted
+        });
+      }
+    } else {
+      delete document.body.dataset.printStageVisible;
+    }
+  }
+}
+function setDesignStep(step, { instant = false } = {}) {
+  const prevStep = designStep;
+  const myToken = ++stepTransitionToken;
+  let fromRect = null;
+  if (!instant && screen === 'design') {
+    if (prevStep === 1 && step === 2) {
+      fromRect = document.querySelector(`[data-layout="${state.layout}"] .format-art svg`)?.getBoundingClientRect() || null;
+    } else if (prevStep === 2 && step === 3) {
+      fromRect = document.querySelector('.frame-stage [data-paper]')?.getBoundingClientRect() || null;
+    }
+  }
+  stepTimer.stop();
   designStep = step; document.body.dataset.wizardStep = String(step);
   document.querySelectorAll('[data-design-step]').forEach(panel => { panel.hidden = Number(panel.dataset.designStep) !== step; });
-  applyBranding(); renderFrames(); updateLayoutButtons(); updatePreview();
+  applyBranding(); renderFrames(); updateLayoutButtons();
+  if (screen === 'design') {
+    stepTimer.start(DESIGN_STEP_MS, { key: `design-${step}`, warnAtMs: 10000 });
+    if (document.querySelector('dialog[open]')) stepTimer.pause();
+  }
+  const stageArgs = { prevStep, fromRect, instant };
+  if (step === 1) {
+    syncDesignStageForStep(1, stageArgs);
+    updatePreview();
+  } else {
+    updatePreview().then(ok => {
+      if (!ok || myToken !== stepTransitionToken || screen !== 'design' || designStep !== step) return;
+      syncDesignStageForStep(step, stageArgs);
+    });
+  }
 }
-function enterDesign(step = 1) { showScreen('design'); setDesignStep(step); }
+function enterDesign(step = 1) { showScreen('design'); setDesignStep(step, { instant: true }); }
 function unlockAudio() {
   try {
     const Context = window.AudioContext || window.webkitAudioContext;
@@ -303,7 +501,9 @@ function playShutterSound() {
   } catch { /* Optional local shutter sound. */ }
 }
 function idleEligible() {
-  return !preparing && !capturing && !document.querySelector('dialog[open]') && (screen === 'design' || screen==='select' || (screen === 'camera' && readyForCapture));
+  // Design substeps (30s each) and 6-shot selection (60s) have dedicated step timers;
+  // keep the 120s idle reset for camera standby without conflicting with them.
+  return !preparing && !capturing && !document.querySelector('dialog[open]') && (screen === 'camera' && readyForCapture);
 }
 function syncIdle(reset = true) {
   clearTimeout(idleTimer);
@@ -355,18 +555,16 @@ $('#message').addEventListener('compositionend', updateMessage);
 $('#message').addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); event.target.blur(); }
 });
-$('#design-home').addEventListener('click', resetSession);
-$('#shape-next').addEventListener('click', () => setDesignStep(2));
-$('#frame-back').addEventListener('click', () => setDesignStep(1));
-$('#frame-next').addEventListener('click', () => setDesignStep(3));
-$('#message-back').addEventListener('click', () => setDesignStep(2));
+$('#design-home').addEventListener('click', () => { if (!preparing && !capturing) resetSession(); });
+$('#shape-next').addEventListener('click', () => { if (!preparing && !capturing && screen === 'design' && designStep === 1) setDesignStep(2); });
+$('#frame-next').addEventListener('click', () => { if (!preparing && !capturing && screen === 'design' && designStep === 2) setDesignStep(3); });
 const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
 function ensureRun(id) {
-  if (id !== run || document.hidden || screen !== 'camera') throw new Error('촬영이 중단됐어요. 다시 촬영하기를 눌러 네 장을 다시 찍어주세요.');
+  if (id !== run || document.hidden || screen !== 'camera') throw new Error('촬영이 중단됐어요. 카메라를 다시 확인한 뒤 촬영해 주세요.');
 }
 function resetCaptureUI() {
   document.body.dataset.captureState = 'preparing';
-  $('#camera-error').hidden = true; $('#camera-retry').hidden = true; $('#camera-back').hidden = true;
+  $('#camera-error').hidden = true; $('#camera-retry').hidden = true;
   $('#countdown').textContent = ''; $('#camera-intro').hidden = true; $('#camera-window').classList.remove('is-intro');
   $('#camera-placeholder').hidden = false;
   $('#filter-controls').hidden = true; $('#capture-start').hidden = true; $('#capture-controls').hidden = true;
@@ -402,13 +600,14 @@ function cameraFailure(error) {
   $('#capture-controls').hidden = false; $('#capture-label').hidden = true; $('#countdown').textContent = '';
   $('#camera-placeholder').hidden = true; $('#camera-error').textContent = error.message; $('#camera-error').hidden = false;
   $('#camera-intro').hidden = true; $('#camera-window').classList.remove('is-intro');
-  $('#camera-retry').hidden = false; $('#camera-back').hidden = false;
+  $('#camera-retry').hidden = false;
   $('#capture-abort').hidden = true; $('#capture-freeze').hidden = true; $('#capture-freeze').width = 0;
   syncIdle();
   fitCameraPreview();
 }
 async function prepareCapture() {
   if (capturing || preparing) return;
+  stepTimer.stop();
   preparing = true; readyForCapture = false; $('#message').blur();
   try {
     if (screen === 'design' || screen==='select') {
@@ -432,7 +631,7 @@ async function prepareCapture() {
     renderFilters(available); $('#filter-note').hidden = available;
     $('#camera-placeholder').hidden = true; $('#filter-controls').hidden = false;
     $('#capture-controls').hidden = false; document.body.dataset.captureState = 'ready';
-    $('#capture-start').hidden = false; $('#camera-back').hidden = false;
+    $('#capture-start').hidden = false;
     readyForCapture = true;
     syncCameraSourceUI();
     fitCameraPreview();
@@ -455,7 +654,7 @@ async function beginCapture() {
     $('#scene-transition').style.transitionDuration = '180ms'; $('#scene-transition').classList.add('active');
     await delay(180); ensureRun(id);
     document.body.dataset.captureState = 'intro'; $('#capture-controls').hidden = true;
-    $('#filter-controls').hidden = true; $('#capture-start').hidden = true; $('#camera-back').hidden = true;
+    $('#filter-controls').hidden = true; $('#capture-start').hidden = true;
     $('#capture-abort').hidden = false; fitCameraPreview();
     const frame = $('#camera-window');
     ensureRun(id); frame.classList.add('is-intro');
@@ -513,45 +712,144 @@ async function beginCapture() {
     }
   }
 }
-function clearSelection(){$('#shot-selection').querySelectorAll('canvas').forEach(c=>c.width=0);$('#shot-selection').replaceChildren();selectedIndices=[];}
-function renderSelection(){
+function clearSelection(){
+  selectionPreviewVersion++;
+  slotSwapper?.cancelPending();
+  if ($('#selection-swap-status')) $('#selection-swap-status').textContent = '';
+  $('#shot-selection').querySelectorAll('canvas').forEach(c=>c.width=0);
+  $('#shot-selection').replaceChildren();
+  const preview = $('#selection-preview');
+  if (preview) { preview.width = 0; preview.height = 0; delete preview.dataset.selectedOrder; }
+  if (selectionPreviewScratch) { selectionPreviewScratch.width = 0; selectionPreviewScratch.height = 0; }
+  selectedIndices=[];
+}
+async function updateSelectionPreview() {
+  if (screen !== 'select') return;
+  const version = ++selectionPreviewVersion;
+  const partialShots = Array.from({ length: 4 }, (_, slot) => selectedIndices[slot] !== undefined ? state.shots[selectedIndices[slot]] : null);
+  const previewWidth = state.layout === 'strip' ? 360 : state.layout === 'postcard' ? 720 : 540;
+  try {
+    selectionPreviewScratch ||= document.createElement('canvas');
+    const canvas = await compose(config(partialShots), selectionPreviewScratch, previewWidth);
+    if (version !== selectionPreviewVersion || screen !== 'select') return;
+    const target = $('#selection-preview');
+    if (!target) return;
+    target.width = canvas.width;
+    target.height = canvas.height;
+    target.getContext('2d').drawImage(canvas, 0, 0);
+    target.dataset.selectedOrder = selectedIndices.join(',');
+    target.dataset.renderVersion = String(version);
+    slotSwapper?.sync();
+  } catch (error) {
+    if (version === selectionPreviewVersion) toast(error.message);
+  }
+}
+function renderSelection({ skipPreview = false } = {}){
   $('#selection-count').textContent=`${selectedIndices.length} / 4 선택됨`;$('#selection-confirm').disabled=selectedIndices.length!==4;
   $('#shot-selection').querySelectorAll('button').forEach((button,i)=>{const order=selectedIndices.indexOf(i);button.setAttribute('aria-pressed',String(order>=0));button.querySelector('.selection-order').textContent=order>=0?String(order+1):'';});
+  slotSwapper?.sync();
+  if (!skipPreview) updateSelectionPreview();
 }
 function showSelection(){
-  clearSelection();showScreen('select');
+  completingSelection = false;
+  clearSelection();showScreen('select');applyBranding();
   state.shots.forEach((shot,i)=>{const button=document.createElement('button');button.type='button';button.className='shot-choice';button.setAttribute('aria-label',`${i+1}번째 사진`);
     const preview=document.createElement('canvas');preview.width=Math.min(640,shot.width);preview.height=Math.round(preview.width*shot.height/shot.width);preview.getContext('2d').drawImage(shot,0,0,preview.width,preview.height);
     const badge=document.createElement('span');badge.className='selection-order';button.append(preview,badge);
-    button.addEventListener('click',()=>{const at=selectedIndices.indexOf(i);if(at>=0)selectedIndices.splice(at,1);else if(selectedIndices.length<4)selectedIndices.push(i);renderSelection();});$('#shot-selection').append(button);
+    button.addEventListener('click',()=>{if(completingSelection)return;slotSwapper?.cancelPending();const at=selectedIndices.indexOf(i);if(at>=0)selectedIndices.splice(at,1);else if(selectedIndices.length<4)selectedIndices.push(i);renderSelection();});$('#shot-selection').append(button);
   });renderSelection();
+  stepTimer.start(SELECT_STEP_MS, { key: 'select', warnAtMs: 10000 });
+  if (document.querySelector('dialog[open]')) stepTimer.pause();
 }
-$('#selection-reset').addEventListener('click',()=>{selectedIndices=[];renderSelection();});
-$('#selection-confirm').addEventListener('click',()=>{if(selectedIndices.length===4)completeSelection([...selectedIndices]);});
-$('#selection-retake').addEventListener('click',()=>{timelapse?.cancel();timelapse=null;state.shots.forEach(s=>s.width=0);state.shots=[];clearSelection();prepareCapture();});
+$('#selection-reset').addEventListener('click',()=>{if(completingSelection)return;slotSwapper?.cancelPending();if($('#selection-swap-status'))$('#selection-swap-status').textContent='';selectedIndices=[];renderSelection();});
+$('#selection-confirm').addEventListener('click',()=>{if(completingSelection||selectedIndices.length!==4)return;slotSwapper?.cancelPending();completingSelection=true;stepTimer.stop();completeSelection([...selectedIndices]);});
 function processingFailure(error){
-  photoError=error.message;renderProcessingError();$('#upload-retry').hidden=true;$('#photo-only').hidden=true;$('#processing-back').hidden=false;
+  photoError=error.message;renderProcessingError();$('#upload-retry').hidden=true;$('#photo-only').hidden=true;$('#offline-save-next').hidden=true;$('#local-download-photo').hidden=true;$('#processing-back').hidden=false;
 }
 async function completeSelection(indices){
   // Release rejected stills now; finish() synchronously prunes the matching clip buffers.
   const chosen=indices.map(i=>state.shots[i]);state.shots.forEach((s,i)=>{if(!indices.includes(i))s.width=0;});state.shots=chosen;clearSelection();
   try{
     uploadId = crypto.randomUUID(); const movieId = uploadId;
+    resultUrl = ''; resultQrDataUrl = ''; resultExpiresAt = 0;
+    queuedCurrentUpload = false; queueSaveError = ''; offlineQueuedResult = false;
     const finalConfig = config(state.shots);
+    const expectedVideoForTeam = videoExpected;
     capturing = false; showScreen('processing'); processing.start(videoExpected);
     const processingRun = run;
     const photoJob = compose(finalConfig,document.createElement('canvas')).then(toBlob);
     let movieJob = Promise.resolve();
     if (timelapse) {
       videoProcessing = true;
-      movieJob = timelapse.finish(finalConfig, fraction => { if (uploadId === movieId) processing.update('encoding',fraction); },indices).then(blob => {
-        if (uploadId !== movieId) return;
-        videoBlob = blob; videoProcessing = false; processing.update('encoding',1);
-        if(settings.testMode){videoUploaded=true;processing.update('video',1);revealResultWhenReady();}else uploadMovie();
-      }).catch(() => {
-        if (uploadId !== movieId) return;
-        videoProcessing = false; videoFailed = true; videoError = '영상을 만들지 못했어요. 사진은 받아갈 수 있어요.';
-        if(settings.testMode){videoSkipped=true;toast(videoError);revealResultWhenReady();}else renderProcessingError();
+      movieJob = timelapse.finish(finalConfig, fraction => { if (uploadId === movieId) processing.update('encoding',fraction); },indices).then(async blob => {
+        if (uploadId === movieId) {
+          videoBlob = blob; videoProcessing = false; processing.update('encoding',1);
+          if(settings.testMode){videoUploaded=true;processing.update('video',1);revealResultWhenReady();return;}
+          if (queuedCurrentUpload) {
+            const existing = await uploadQueue.readRecord(movieId).catch(() => null);
+            if (existing) {
+              const nextStatus = existing.status === 'needs_auth'
+                ? 'needs_auth'
+                : (existing.photoUploaded ? 'pending_video' : 'pending_photo');
+              await uploadQueue.saveRecord({
+                ...existing,
+                videoBlob: blob,
+                videoMime: blob.type || 'video/webm',
+                videoExpected: true,
+                status: nextStatus
+              });
+              if (session.paired && navigator.onLine !== false) uploadQueue.drain({ manual: false });
+            }
+          }
+          if (uploaded && screen === 'processing') uploadMovie();
+          return;
+        }
+        // Previous team already moved on while video was still encoding: attach videoBlob to its queued record safely.
+        if (queuedUploadIds.has(movieId) && !settings.testMode) {
+          const existing = await uploadQueue.readRecord(movieId).catch(() => null);
+          if (existing) {
+            const nextStatus = existing.status === 'needs_auth'
+              ? 'needs_auth'
+              : (existing.photoUploaded ? 'pending_video' : 'pending_photo');
+            await uploadQueue.saveRecord({
+              ...existing,
+              videoBlob: blob,
+              videoMime: blob.type || 'video/webm',
+              videoExpected: true,
+              status: nextStatus
+            });
+            if (session.paired && navigator.onLine !== false) uploadQueue.drain({ manual: false });
+          }
+          queuedUploadIds.delete(movieId);
+        }
+      }).catch(async () => {
+        if (uploadId === movieId) {
+          videoProcessing = false; videoFailed = true; videoError = '영상을 만들지 못했어요. 사진은 받아갈 수 있어요.';
+          if (queuedCurrentUpload) {
+            const existing = await uploadQueue.readRecord(movieId).catch(() => null);
+            if (existing) {
+              await uploadQueue.saveRecord({
+                ...existing,
+                videoUnavailable: true,
+                status: existing.status === 'needs_auth' ? 'needs_auth' : (existing.photoUploaded ? 'pending_video' : 'pending_photo')
+              });
+            }
+          }
+          if(settings.testMode){videoSkipped=true;toast(videoError);revealResultWhenReady();}else renderProcessingError();
+          return;
+        }
+        if (queuedUploadIds.has(movieId) && !settings.testMode) {
+          const existing = await uploadQueue.readRecord(movieId).catch(() => null);
+          if (existing) {
+            await uploadQueue.saveRecord({
+              ...existing,
+              videoUnavailable: true,
+              status: existing.status === 'needs_auth' ? 'needs_auth' : (existing.photoUploaded ? 'pending_video' : 'pending_photo')
+            });
+            if (session.paired && navigator.onLine !== false) uploadQueue.drain({ manual: false });
+          }
+          queuedUploadIds.delete(movieId);
+        }
       });
     }
     Promise.allSettled([photoJob,movieJob]).then(() => finalConfig.shots.forEach(shot => { shot.width = 0; }));
@@ -562,10 +860,26 @@ async function completeSelection(indices){
     if (resultObjectUrl) URL.revokeObjectURL(resultObjectUrl);
     resultObjectUrl = URL.createObjectURL(blob); $('#result-image').src = resultObjectUrl;
     $('#qr-image').hidden = true; $('#qr-placeholder').hidden = false;
+    $('#offline-result-box').hidden = true;
     $('#upload-retry').hidden = true;
     state.shots = [];
     $('#qr-area').hidden=settings.testMode;
-    if(settings.testMode){uploaded=true;processing.update('photo',1);$('#expiry-label').textContent='';await revealResultWhenReady();}else await uploadResult();
+    if(settings.testMode){uploaded=true;processing.update('photo',1);$('#expiry-label').textContent='';await revealResultWhenReady();}
+    else if (navigator.onLine === false) {
+      await persistCurrentTeamToQueue({
+        reason: 'offline',
+        statusOverride: videoProcessing ? 'encoding_video' : 'pending_photo',
+        errorMessage: '인터넷 연결이 끊겨 기기에 임시 보관하고 있어요.'
+      });
+      if (queuedCurrentUpload) {
+        revealOfflineQueuedResult();
+      } else {
+        photoError = queueSaveError || '인터넷이 끊겼고 기기 임시 보관에 실패했어요. 이 기기에 사진을 직접 저장해 주세요.';
+        renderProcessingError();
+      }
+    } else {
+      await uploadResult();
+    }
   } catch (error) {
     timelapse?.cancel(); timelapse = null; videoProcessing = false;
     state.shots.forEach(s=>s.width=0);state.shots=[];processingFailure(error);
@@ -606,11 +920,118 @@ $('#camera-retry').addEventListener('click', async () => {
   await prepareCapture();
 });
 $('#capture-start').addEventListener('click',beginCapture);
-$('#camera-back').addEventListener('click', () => { if (!capturing && !preparing) { readyForCapture = false; enterDesign(3); } });
+
+const uploadQueue = createUploadQueue({
+  getSession: () => session,
+  isTestMode: () => Boolean(settings.testMode),
+  onAuthExpired: () => {
+    session.paired = false;
+    refreshPairUI();
+    renderQueueOps();
+  },
+  onChange: () => {
+    renderQueueOps();
+  },
+  onItemCompleted: () => {
+    // Background completion NEVER touches active student UI / QR / current screen!
+    if ($('#settings-dialog')?.open) renderQueueOps();
+  }
+});
+
+const preflight = createPreflightRunner({
+  button: $('#ops-preflight-run'),
+  listEl: $('#ops-preflight-list'),
+  summaryEl: $('#ops-preflight-summary'),
+  getSession: () => session,
+  refreshSession,
+  inspectCamera: () => inspectCameraStatus(video),
+  getQueueSummary: () => uploadQueue.getSummary(),
+  isTestMode: () => Boolean(settings.testMode)
+});
+
+async function persistCurrentTeamToQueue({ reason = 'failed', statusOverride = null, errorMessage = '', errorCode = '', isPermanent = false } = {}) {
+  if (settings.testMode || !uploadId || (!resultBlob && !uploaded)) return { saved: false, code: 'SKIPPED' };
+  const status = statusOverride || (
+    reason === 'needs_auth'
+      ? 'needs_auth'
+      : isPermanent
+        ? 'failed_permanent'
+        : videoProcessing
+          ? 'encoding_video'
+          : uploaded
+            ? 'pending_video'
+            : 'pending_photo'
+  );
+  const res = await uploadQueue.saveRecord({
+    uploadId,
+    createdAt: state.capturedAt || Date.now(),
+    status,
+    layout: state.layout,
+    photoBlob: uploaded ? null : resultBlob,
+    videoBlob: videoUploaded ? null : videoBlob,
+    videoMime: videoBlob?.type || '',
+    photoBytes: resultBlob?.size || 0,
+    videoBytes: videoBlob?.size || 0,
+    videoExpected,
+    photoUploaded: uploaded,
+    videoUploaded,
+    videoUnavailable: videoSkipped || videoFailed,
+    resultUrl,
+    qrDataUrl: resultQrDataUrl,
+    expiresAt: resultExpiresAt,
+    lastError: errorMessage,
+    lastErrorCode: errorCode
+  });
+  if (res.saved) {
+    queuedCurrentUpload = true;
+    queueSaveError = '';
+    queuedUploadIds.add(uploadId);
+  } else {
+    queuedCurrentUpload = false;
+    queueSaveError = res.message || '기기 임시 보관에 실패했어요.';
+  }
+  return res;
+}
+
+function revealOfflineQueuedResult() {
+  if (!queuedCurrentUpload) return;
+  offlineQueuedResult = true;
+  $('#processing-error').hidden = true;
+  processing.complete();
+  if (uploaded && resultQrDataUrl) {
+    $('#qr-area').hidden = false;
+    $('#offline-result-box').hidden = true;
+    $('#result-ready-note').textContent = '사진 QR이 준비됐어요. 타임랩스 영상은 기기에 보관돼 자동으로 전송돼요.';
+  } else {
+    $('#qr-area').hidden = true;
+    $('#offline-result-box').hidden = false;
+    $('#offline-result-detail').textContent = session.paired
+      ? '인터넷이 연결되면 자동으로 전송돼요. 운영 선생님께 알려주세요.'
+      : '운영 PIN 연결이 필요해 기기에 보관했어요. 운영 선생님께 알려주세요.';
+    $('#result-ready-note').textContent = '임시 보관 완료 · 운영 설정에서 재전송 및 QR 복구가 가능해요.';
+  }
+  showScreen('result');
+}
+
+function downloadInMemoryPhoto() {
+  if (!resultBlob) return;
+  const url = URL.createObjectURL(resultBlob);
+  try {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `our-four-moments-${(uploadId || 'local').slice(0, 8)}.png`;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    toast('이 기기에 사진을 저장했어요.');
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}
 
 async function uploadResult() {
   if (uploading || !resultBlob || screen !== 'processing') return;
-  uploading = true; photoError = ''; renderProcessingError();
+  uploading = true; photoError = ''; queueSaveError = ''; renderProcessingError();
   const controller = new AbortController(), timeout = setTimeout(() => controller.abort(),30000), expectedUploadId = uploadId;
   try {
     let result;
@@ -622,25 +1043,62 @@ async function uploadResult() {
       result = await uploadPhoto(resultBlob,expectedUploadId,controller.signal,videoExpected, fraction => { if (uploadId === expectedUploadId) processing.update('photo',fraction); });
     } else {
       const response = await fetch('/api/photos',{method:'POST',headers:{'Content-Type':'image/png','X-Upload-Id':expectedUploadId,'X-Expect-Video':videoExpected ? '1' : '0'},body:resultBlob,signal:controller.signal});
-      result = await response.json();
-      if (!response.ok) { if (response.status === 401) session.paired = false; throw new Error(result.error || '사진을 전송하지 못했어요.'); }
+      result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        if (response.status === 401) { session.paired = false; refreshPairUI(); }
+        throw Object.assign(new Error(result.error || '사진을 전송하지 못했어요.'), { status: response.status, code: result.code || `HTTP_${response.status}` });
+      }
     }
     if (screen !== 'processing' || expectedUploadId !== uploadId) return;
+    resultUrl = result.url || '';
+    resultQrDataUrl = result.qr || '';
+    resultExpiresAt = Number(result.expiresAt) || 0;
     // Prepare the final QR offscreen; reveal it only after both files are ready.
     $('#qr-image').src = result.qr; await $('#qr-image').decode();
     if (screen !== 'processing' || expectedUploadId !== uploadId) return;
     $('#qr-image').hidden = false; $('#qr-placeholder').hidden = true; uploaded = true;
     $('#expiry-label').textContent = `${new Date(result.expiresAt).toLocaleString('ko-KR',{timeZone:'Asia/Seoul',year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true})}까지 저장 가능`;
+    if (queuedCurrentUpload) {
+      await uploadQueue.saveRecord({
+        uploadId: expectedUploadId,
+        photoUploaded: true,
+        photoBlob: null,
+        resultUrl,
+        qrDataUrl: resultQrDataUrl,
+        expiresAt: resultExpiresAt,
+        status: videoExpected && !videoUploaded && !videoSkipped ? (videoProcessing ? 'encoding_video' : 'pending_video') : 'uploading'
+      });
+    }
     processing.update('photo',1); uploadMovie(); revealResultWhenReady();
   } catch (error) {
     if (screen !== 'processing' || expectedUploadId !== uploadId) return;
-    photoError = error.name === 'AbortError' ? '전송이 오래 걸려요. 사진을 유지하고 있으니 다시 시도해 주세요.' : `${error.message} 사진은 유지돼요.`;
+    const isAuth = error?.status === 401 || /HTTP 401\b/.test(String(error?.message || ''));
+    const isPermanent = [400, 413, 415, 422].includes(error?.status);
+    if (isAuth) { session.paired = false; refreshPairUI(); }
+    const baseMsg = error.name === 'AbortError'
+      ? '전송이 오래 걸려요.'
+      : (error.message || '사진을 전송하지 못했어요.');
+    const saveRes = await persistCurrentTeamToQueue({
+      reason: isAuth ? 'needs_auth' : 'failed',
+      errorMessage: baseMsg,
+      errorCode: error?.code || '',
+      isPermanent
+    });
+    if (screen !== 'processing' || expectedUploadId !== uploadId) return;
+    photoError = saveRes.saved
+      ? `${baseMsg} 기기에 임시 보관했어요. 다시 시도하거나 다음으로 넘어갈 수 있어요.`
+      : `${baseMsg} ${saveRes.message || '자동 임시 보관에 실패했어요.'}`;
   } finally {
     clearTimeout(timeout);
     if (expectedUploadId === uploadId) { uploading = false; renderProcessingError(); }
   }
 }
 $('#upload-retry').addEventListener('click',uploadResult);
+$('#offline-save-next').addEventListener('click', () => {
+  if (!queuedCurrentUpload) return;
+  revealOfflineQueuedResult();
+});
+$('#local-download-photo').addEventListener('click', downloadInMemoryPhoto);
 function renderProcessingError() {
   if (screen !== 'processing') return;
   $('#processing-error').hidden = !photoError && !videoError;
@@ -648,13 +1106,32 @@ function renderProcessingError() {
   $('#upload-retry').hidden = !photoError || uploading;
   $('#video-retry').hidden = !!photoError || !videoError || !videoBlob || videoUploading;
   $('#photo-only').hidden = !!photoError || !videoError || !uploaded || videoUploading;
+  $('#offline-save-next').hidden = !queuedCurrentUpload || uploading || videoUploading;
+  $('#local-download-photo').hidden = !resultBlob || !queueSaveError;
 }
 async function revealResultWhenReady() {
   if (screen !== 'processing' || revealing || !uploaded || (videoExpected && !videoUploaded && !videoSkipped)) return;
   revealing = true; const expectedId = uploadId;
   $('#processing-error').hidden = true; processing.complete();
+  if (!settings.testMode && expectedId && resultQrDataUrl) {
+    uploadQueue.finalizeToRecovery({
+      uploadId: expectedId,
+      createdAt: state.capturedAt || Date.now(),
+      resultUrl,
+      qrDataUrl: resultQrDataUrl,
+      expiresAt: resultExpiresAt,
+      videoExpected,
+      videoUploaded,
+      videoUnavailable: videoSkipped,
+      photoBytes: resultBlob?.size || 0,
+      videoBytes: videoBlob?.size || 0
+    }).catch(() => {});
+    queuedUploadIds.delete(expectedId);
+  }
   await delay(400);
   if (uploadId === expectedId && screen === 'processing') {
+    $('#offline-result-box').hidden = true;
+    $('#qr-area').hidden = settings.testMode;
     $('#result-ready-note').textContent = settings.testMode ? '테스트 모드 (QR 미발급)' : videoExpected && !videoSkipped ? '사진과 타임랩스 영상이 함께 준비됐어요.' : '사진이 준비됐어요.';
     if(!settings.testMode){settings.totalTeams=(Number(settings.totalTeams)||0)+1;writeSettings(settings).catch(()=>toast('이용 팀 수를 저장하지 못했어요.'));}
     showScreen('result');
@@ -674,13 +1151,31 @@ async function uploadMovie() {
       await uploadVideo(videoBlob,expectedId,controller.signal, fraction => { if (uploadId === expectedId) processing.update('video',fraction); });
     } else {
       const response = await fetch('/api/videos',{method:'POST',headers:{'Content-Type':videoBlob.type,'X-Upload-Id':expectedId},body:videoBlob,signal:controller.signal});
-      if (!response.ok) throw new Error('영상을 전송하지 못했어요.');
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        if (response.status === 401) { session.paired = false; refreshPairUI(); }
+        throw Object.assign(new Error(data.error || '영상을 전송하지 못했어요.'), { status: response.status, code: data.code || `HTTP_${response.status}` });
+      }
     }
     if (uploadId !== expectedId) return;
     videoUploaded = true; processing.update('video',1); revealResultWhenReady();
-  } catch {
+  } catch (error) {
     if (uploadId !== expectedId) return;
-    videoError = '영상 전송이 끊겼어요. 다시 시도해 주세요.';
+    const isAuth = error?.status === 401 || /HTTP 401\b/.test(String(error?.message || ''));
+    const isPermanent = [400, 413, 415, 422].includes(error?.status);
+    if (isAuth) { session.paired = false; refreshPairUI(); }
+    const baseMsg = error?.name === 'AbortError' ? '영상 전송 시간이 초과되었어요.' : (error?.message || '영상 전송이 끊겼어요.');
+    const saveRes = await persistCurrentTeamToQueue({
+      reason: isAuth ? 'needs_auth' : 'failed',
+      statusOverride: isAuth ? 'needs_auth' : (isPermanent ? 'failed_permanent' : 'pending_video'),
+      errorMessage: baseMsg,
+      errorCode: error?.code || '',
+      isPermanent
+    });
+    if (uploadId !== expectedId) return;
+    videoError = saveRes.saved
+      ? `${baseMsg} 사진 QR은 이미 발급됐고, 영상은 기기에 임시 보관했어요.`
+      : `${baseMsg} ${saveRes.message || '영상 자동 보관에 실패했어요.'}`;
   } finally {
     clearTimeout(timeout);
     if (uploadId === expectedId) {
@@ -702,6 +1197,7 @@ $('#photo-only').addEventListener('click', async () => {
 });
 $('#processing-back').addEventListener('click', () => {
   timelapse?.cancel(); timelapse = null; uploadId = null; resultBlob = null;
+  queuedCurrentUpload = false; queueSaveError = ''; offlineQueuedResult = false;
   videoProcessing = false; enterDesign(3);
 });
 $('#next-team').addEventListener('click', () => {
@@ -709,18 +1205,33 @@ $('#next-team').addEventListener('click', () => {
 });
 function resetSession() {
   clearTimeout(previewTimer); clearTimeout(idleTimer); idleDeadline=0;
+  stepTimer.stop(); stepTransitionToken++; completingSelection = false;
+  slotSwapper?.cancelPending();
+  printStage?.setActive(false);
+  if ($('#design-3d-stage')) $('#design-3d-stage').dataset.flying = 'false';
+  delete document.body.dataset.printStageVisible;
   readyForCapture = false;
   remoteCamera.setCaptureActive(false);
   if ($('#frame-guide-dialog').open) $('#frame-guide-dialog').close();
+  if ($('#recovery-qr-dialog')?.open) $('#recovery-qr-dialog').close();
   if ($('#settings-dialog').open) $('#settings-dialog').close();
-  timelapse?.cancel(); timelapse = null;
+  // If a queued team is still encoding its timelapse in the background, detach without cancelling
+  // so its finished videoBlob attaches to its queued IndexedDB record independently of the next team.
+  if (queuedCurrentUpload && videoProcessing) {
+    timelapse = null;
+  } else {
+    timelapse?.cancel(); timelapse = null;
+  }
   videoBlob = null; videoExpected = videoProcessing = videoUploading = videoUploaded = videoFailed = false;
   videoSkipped = revealing = false; photoError = videoError = ''; uploading = false;
+  queuedCurrentUpload = false; queueSaveError = ''; offlineQueuedResult = false;
+  resultUrl = ''; resultQrDataUrl = ''; resultExpiresAt = 0;
   state.shots.forEach(s=>s.width=0);clearSelection();
   run++; state = freshState(); designStep = 1; previewVersion++;
   resultBlob = null; uploadId = null; uploaded = false;
   if (resultObjectUrl) URL.revokeObjectURL(resultObjectUrl); resultObjectUrl = null;
   $('#result-image').removeAttribute('src'); $('#qr-image').removeAttribute('src'); $('#next-team').disabled = false;
+  $('#offline-result-box').hidden = true; $('#qr-area').hidden = false;
   $('#capture-freeze').hidden=true; $('#capture-freeze').width=0; $('#capture-abort').hidden=true;
   $('#message').value = ''; $('#message-count').textContent = '0 / 20';$('#message-clear').hidden=true;
   showScreen('welcome');
@@ -733,8 +1244,31 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('offline', () => toast('인터넷 연결이 끊겼어요. 촬영 결과는 유지돼요.'));
 window.addEventListener('pageshow',async event=>{if(event.persisted){try{settings.customFrames=await readFrames();if(screen==='design'){renderFrames();updatePreview();}}catch{toast('기기 프레임을 불러오지 못했어요. 운영 설정을 확인해 주세요.');}}});
 window.addEventListener('pagehide', () => {
+  stepTimer.stop();
+  printStage?.dispose();
+  slotSwapper?.dispose();
+  uploadQueue?.dispose();
   clearInterval(remoteExpiryTimer);
   if (remoteCamera.getState().roomId) remoteCamera.disconnect({ notifyServer: true, keepalive: true });
+});
+window.addEventListener('resize', () => {
+  if (screen !== 'design') return;
+  if (designStep === 3) {
+    const info = syncCaptionCloseupCSS();
+    printStage?.realign({
+      step: 3,
+      captionPaperRect: info?.paperRect,
+      captionViewportRect: info?.viewportRect,
+      layout: state.layout,
+      showCaption: !info?.omitted
+    });
+  } else if (designStep === 2) {
+    printStage?.realign({
+      step: 2,
+      frameRect: document.querySelector('.frame-stage [data-paper]')?.getBoundingClientRect(),
+      layout: state.layout
+    });
+  }
 });
 window.addEventListener('beforeunload', event => { if (capturing || screen === 'processing') { event.preventDefault(); event.returnValue = ''; } });
 
@@ -856,7 +1390,195 @@ async function loadOpsStats({ force = false } = {}) {
   }
 }
 
-$('#ops-refresh').addEventListener('click', () => loadOpsStats({ force: true }));
+function formatKstTime(ms) {
+  if (!ms) return '-';
+  return new Date(ms).toLocaleTimeString('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function openRecoveryQrDialog(entry) {
+  if (!entry?.qrDataUrl) return;
+  const expired = Number(entry.expiresAt) > 0 && Number(entry.expiresAt) <= Date.now();
+  $('#recovery-qr-image').src = entry.qrDataUrl;
+  $('#recovery-qr-status').textContent = expired ? '만료된 QR코드 (다운로드 기간 종료)' : '유효한 QR코드';
+  $('#recovery-qr-status').dataset.expired = String(expired);
+  const expText = entry.expiresAt
+    ? new Date(entry.expiresAt).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true })
+    : '-';
+  $('#recovery-qr-meta').textContent = `촬영 ${formatKstTime(entry.createdAt)} · 만료 ${expText}${entry.hasVideo ? ' · 영상 포함' : ' · 사진만'}`;
+  stepTimer.pause();
+  $('#recovery-qr-dialog').showModal();
+  $('#recovery-qr-title').focus({ preventScroll: true });
+}
+
+async function renderQueueOps() {
+  const listEl = $('#ops-queue-list');
+  const recWrap = $('#ops-recovery-wrap');
+  const recList = $('#ops-recovery-list');
+  const summaryEl = $('#ops-queue-summary');
+  const retryAllBtn = $('#ops-queue-retry-all');
+  if (!listEl || !summaryEl) return;
+
+  const summary = await uploadQueue.getSummary();
+  const capMb = Math.round(summary.maxBytes / (1024 * 1024));
+  summaryEl.textContent = `전송 대기 ${summary.pendingCount}/${summary.maxTeams}팀 · ${formatBytes(summary.totalBytes)} / ${capMb} MB`;
+  if (retryAllBtn) {
+    retryAllBtn.hidden = summary.pendingCount === 0;
+    retryAllBtn.disabled = uploadQueue.isDraining() || !session.paired || settings.testMode;
+  }
+
+  const statusLabels = {
+    encoding_video: '영상 생성 중',
+    pending_photo: '전송 대기',
+    pending_video: '영상만 대기',
+    uploading: '전송 중',
+    needs_auth: '재연결 필요',
+    failed_permanent: '전송 불가(4xx)'
+  };
+
+  listEl.replaceChildren();
+  if (!summary.items.length) {
+    const empty = document.createElement('p');
+    empty.className = 'ops-queue-empty';
+    empty.textContent = '전송 대기 중인 항목이 없어요.';
+    listEl.append(empty);
+  } else {
+    for (const item of summary.items) {
+      const card = document.createElement('div');
+      card.className = 'ops-queue-item';
+      card.dataset.uploadId = item.uploadId;
+      card.dataset.status = item.status;
+
+      const row = document.createElement('div');
+      row.className = 'ops-queue-row';
+      const title = document.createElement('strong');
+      title.textContent = `${formatKstTime(item.createdAt)} · ${formatBytes(item.totalBytes)}`;
+      const badge = document.createElement('span');
+      badge.className = 'queue-badge';
+      badge.dataset.status = item.status;
+      badge.textContent = statusLabels[item.status] || item.status;
+      row.append(title, badge);
+
+      const meta = document.createElement('p');
+      meta.className = 'ops-queue-meta';
+      const parts = [
+        item.photoUploaded ? '사진 완료' : '사진 대기',
+        item.videoExpected ? (item.videoUploaded ? '영상 완료' : item.videoUnavailable ? '영상 생략' : '영상 대기') : '영상 없음'
+      ];
+      if (item.attempts > 0) parts.push(`시도 ${item.attempts}회`);
+      if (item.lastError) parts.push(item.lastError);
+      meta.textContent = parts.join(' · ');
+
+      const actions = document.createElement('div');
+      actions.className = 'ops-queue-actions';
+      const retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'button secondary';
+      retryBtn.textContent = '재전송';
+      retryBtn.disabled = uploadQueue.isDraining() || !session.paired || settings.testMode || item.status === 'encoding_video' || item.status === 'failed_permanent';
+      retryBtn.addEventListener('click', () => { uploadQueue.drain({ manual: true, targetUploadId: item.uploadId }); });
+      actions.append(retryBtn);
+
+      if (item.hasPhotoBlob) {
+        const dlBtn = document.createElement('button');
+        dlBtn.type = 'button';
+        dlBtn.className = 'button secondary';
+        dlBtn.textContent = '사진 저장';
+        dlBtn.addEventListener('click', () => { uploadQueue.downloadPendingPhoto(item.uploadId).catch(() => toast('사진을 저장하지 못했어요.')); });
+        actions.append(dlBtn);
+      }
+
+      if (item.qrDataUrl) {
+        const qrBtn = document.createElement('button');
+        qrBtn.type = 'button';
+        qrBtn.className = 'button secondary';
+        qrBtn.textContent = 'QR 보기';
+        qrBtn.addEventListener('click', () => openRecoveryQrDialog(item));
+        actions.append(qrBtn);
+      }
+
+      if (pendingDeleteConfirm.has(item.uploadId)) {
+        const confirmDel = document.createElement('button');
+        confirmDel.type = 'button';
+        confirmDel.className = 'button secondary danger-confirm';
+        confirmDel.textContent = '정말 삭제(복구 불가)';
+        confirmDel.addEventListener('click', async () => {
+          pendingDeleteConfirm.delete(item.uploadId);
+          await uploadQueue.removePending(item.uploadId);
+          toast('선택한 대기 항목을 삭제했어요.');
+        });
+        const cancelDel = document.createElement('button');
+        cancelDel.type = 'button';
+        cancelDel.className = 'button secondary';
+        cancelDel.textContent = '취소';
+        cancelDel.addEventListener('click', () => {
+          pendingDeleteConfirm.delete(item.uploadId);
+          renderQueueOps();
+        });
+        actions.append(confirmDel, cancelDel);
+      } else {
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'button secondary';
+        delBtn.textContent = '삭제';
+        delBtn.addEventListener('click', () => {
+          pendingDeleteConfirm.add(item.uploadId);
+          renderQueueOps();
+        });
+        actions.append(delBtn);
+      }
+
+      card.append(row, meta, actions);
+      listEl.append(card);
+    }
+  }
+
+  if (recWrap && recList) {
+    recList.replaceChildren();
+    recWrap.hidden = summary.recovery.length === 0;
+    for (const entry of summary.recovery.slice(0, 8)) {
+      const expired = Number(entry.expiresAt) > 0 && Number(entry.expiresAt) <= Date.now();
+      const item = document.createElement('div');
+      item.className = 'ops-recovery-item';
+      item.dataset.uploadId = entry.uploadId;
+      item.dataset.expired = String(expired);
+      const row = document.createElement('div');
+      row.className = 'ops-recovery-row';
+      const label = document.createElement('span');
+      label.className = 'ops-queue-meta';
+      label.textContent = `${formatKstTime(entry.createdAt)} · ${entry.hasVideo ? '사진+영상' : '사진'}`;
+      const badge = document.createElement('span');
+      badge.className = 'queue-badge';
+      badge.dataset.status = expired ? 'expired' : 'ready';
+      badge.textContent = expired ? '만료됨' : '유효 QR';
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'button secondary';
+      openBtn.textContent = 'QR 다시 열기';
+      openBtn.disabled = !entry.qrDataUrl;
+      openBtn.addEventListener('click', () => openRecoveryQrDialog(entry));
+      row.append(label, badge, openBtn);
+      item.append(row);
+      recList.append(item);
+    }
+  }
+}
+
+$('#ops-preflight-run').addEventListener('click', () => {
+  $('#ops-preflight-box').hidden = false;
+  preflight.run();
+});
+$('#ops-queue-retry-all').addEventListener('click', () => {
+  uploadQueue.drain({ manual: true });
+});
+for (const id of ['recovery-qr-close', 'recovery-qr-done']) {
+  $(`#${id}`).addEventListener('click', () => $('#recovery-qr-dialog').close());
+}
+$('#recovery-qr-dialog').addEventListener('close', () => {
+  if (!document.querySelector('dialog[open]')) stepTimer.resume();
+  syncIdle();
+});
+
+$('#ops-refresh').addEventListener('click', () => { loadOpsStats({ force: true }); renderQueueOps(); });
 $('#ops-retry-archives').addEventListener('click', async () => {
   const btn = $('#ops-retry-archives');
   btn.disabled = true;
@@ -877,12 +1599,19 @@ function settingsTab(tab) {
   document.querySelectorAll('[data-settings-tab]').forEach(button => button.setAttribute('aria-selected',String(button.dataset.settingsTab === tab)));
   document.querySelectorAll('[data-settings-panel]').forEach(panel => { panel.hidden = panel.dataset.settingsPanel !== tab; });
   if (tab === 'remote') renderRemoteUI(remoteCamera.getState());
-  if (tab === 'ops') loadOpsStats({ force: false });
+  if (tab === 'ops') { loadOpsStats({ force: false }); renderQueueOps(); }
 }
 document.querySelectorAll('[data-settings-tab]').forEach(button => button.addEventListener('click', () => settingsTab(button.dataset.settingsTab)));
 $('#settings-dialog').addEventListener('close', () => {
   clearInterval(remoteExpiryTimer);
+  pendingDeleteConfirm.clear();
   hero?.setActive(screen === 'welcome');
+  if (!document.querySelector('dialog[open]')) {
+    stepTimer.resume();
+    if (screen === 'design' && designStep >= 2) {
+      syncDesignStageForStep(designStep, { instant: true });
+    }
+  }
   syncIdle();
   if (cameraSourceChangedInDialog && screen === 'camera' && !capturing && !preparing) {
     cameraSourceChangedInDialog = false;
@@ -890,7 +1619,10 @@ $('#settings-dialog').addEventListener('close', () => {
   }
   cameraSourceChangedInDialog = false;
 });
-$('#frame-guide-dialog').addEventListener('close',()=>syncIdle());
+$('#frame-guide-dialog').addEventListener('close', () => {
+  if (!document.querySelector('dialog[open]')) stepTimer.resume();
+  syncIdle();
+});
 $('#result-extend').addEventListener('click',()=>resultSession.extend());
 
 // Operator settings are device-local. Pairing grants upload access with an HttpOnly cookie.
@@ -935,6 +1667,9 @@ function openSettings() {
   renderDraftAssets(); refreshPairUI(); renderRemoteUI(remoteCamera.getState());
   settingsTab('connection');
   hero?.setActive(false);
+  stepTimer.pause();
+  printStage?.setActive(false);
+  delete document.body.dataset.printStageVisible;
   $('#settings-dialog').showModal();
   syncIdle();
   $('#settings-title').focus({preventScroll:true});
@@ -955,6 +1690,7 @@ document.querySelectorAll('[data-guide-layout]').forEach(button => button.addEve
   const g=geometry(layout);$('#frame-guide-title').textContent = `${LAYOUTS.find(l=>l.id===layout).name} · ${g.width}×${g.height}`;
   $('#frame-guide-image').src = `/templates/${layout}-frame.svg`;
   $('#frame-guide-download').href=`/templates/${layout}-frame.svg`;$('#frame-guide-download').download=`${layout}-frame.svg`;
+  stepTimer.pause();
   $('#frame-guide-dialog').showModal();
   $('#frame-guide-title').focus({preventScroll:true});
 }));
@@ -968,6 +1704,7 @@ $('#pair-button').addEventListener('click', async () => {
     await refreshSession();
     if (!session.paired) throw new Error('기기 연결을 유지하지 못했어요. HTTPS와 쿠키 설정을 확인해 주세요.');
     $('#booth-pin').value = ''; toast('촬영 기기가 연결됐어요.');
+    uploadQueue.resetAuthPaused({ triggerDrain: !settings.testMode }).catch(() => {});
   } catch (error) { $('#pair-error').textContent = error.message; $('#pair-error').hidden = false; }
   finally { $('#pair-button').disabled = false; }
 });
@@ -1109,11 +1846,25 @@ $('#settings-form').addEventListener('submit', async event => {
 });
 
 $('#counter-reset').addEventListener('click',async()=>{settings.totalTeams=0;draft.totalTeams=0;await writeSettings(settings);$('#team-count').textContent='오늘/누적 이용 팀 수: 0팀';});
-function syncGuide(){ $('#camera-guide-grid').hidden=!settings.showGuideGrid;$('#guide-grid-toggle').setAttribute('aria-pressed',String(!!settings.showGuideGrid)); }
-$('#guide-grid-toggle').addEventListener('click',()=>{settings.showGuideGrid=!settings.showGuideGrid;syncGuide();writeSettings(settings).catch(()=>{});});
+function syncGuide() {
+  const show = Boolean(settings.showGuideGrid);
+  $('#camera-guide-grid').hidden = !show;
+  $('#guide-grid-toggle').setAttribute('aria-pressed', String(show));
+}
+$('#guide-grid-toggle').addEventListener('click', () => {
+  settings.showGuideGrid = !settings.showGuideGrid;
+  delete settings.guideMode;
+  syncGuide();
+  writeSettings(settings).catch(() => {});
+});
 $('#settings-dialog').addEventListener('close',()=>{draftUrls.forEach(url=>URL.revokeObjectURL(url));draftUrls=[];draft=null;});
 try { settings = { ...defaults, ...await readSettings() };settings.customFrames=await readFrames(); }
 catch { toast('기기 저장 공간을 사용할 수 없어 기본 설정으로 시작해요.'); }
+if ('guideMode' in settings) {
+  if (settings.guideMode === 'grid') settings.showGuideGrid = true;
+  else if (['solo', 'duo', 'group', 'off'].includes(settings.guideMode)) settings.showGuideGrid = false;
+  delete settings.guideMode;
+}
 syncGuide();
 settings.school = String(settings.school || '').replace(/^haegang high school$/i,'Haegang High School');
 document.body.dataset.fillLight = String(!!settings.fillLight);
@@ -1121,6 +1872,10 @@ applyBranding();
 syncCameraSourceUI();
 try { await refreshSession(); }
 catch { toast('사진 서버에 연결하지 못했어요. 운영 설정을 확인해 주세요.'); }
+await uploadQueue.recoverInterruptedOnStartup().catch(() => {});
+if (session.paired && !settings.testMode && navigator.onLine !== false) {
+  uploadQueue.drain({ manual: false }).catch(() => {});
+}
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 
 $('#app-update').addEventListener('click',async()=>{
@@ -1152,3 +1907,20 @@ $('#app-update').addEventListener('click',async()=>{
 
 hero = createHero(document.querySelector('#hero-stage'));
 hero.setActive(screen === 'welcome');
+printStage = createPrintStage(document.querySelector('#design-3d-stage'));
+document.body.dataset.printStageWebgl = String(printStage.isWebGL());
+slotSwapper = createSlotSwapper({
+  paper: document.querySelector('.select-print-stage [data-paper]'),
+  canvas: document.querySelector('#selection-preview'),
+  overlay: document.querySelector('#selection-slot-overlay'),
+  getLayout: () => state.layout,
+  getSelectedIndices: () => selectedIndices,
+  isLocked: () => completingSelection || screen !== 'select',
+  onSwap: (a, b) => {
+    [selectedIndices[a], selectedIndices[b]] = [selectedIndices[b], selectedIndices[a]];
+    renderSelection();
+  },
+  onStatus: msg => {
+    if ($('#selection-swap-status')) $('#selection-swap-status').textContent = msg;
+  }
+});

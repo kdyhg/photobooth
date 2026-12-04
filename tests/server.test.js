@@ -1750,3 +1750,99 @@ test('least-privilege gateway keeps legacy Supabase-staged downloads on /p/:id u
   assert.ok(metaOptIn.imageUrl.startsWith('https://gateway.example.workers.dev/media?cap='));
   assert.ok(metaOptIn.videoUrl.startsWith('https://gateway.example.workers.dev/media?cap='));
 });
+
+test('POST /api/ops/preflight enforces auth/origin, distinguishes local unconfigured vs real Drive/gateway probes, isolates timeouts, and never leaks secrets', async t => {
+  // 1) Local file mode: requires paired auth & sameOrigin; unconfigured Drive/gateway are NOT errors.
+  const local = await booth(t);
+  assert.equal((await fetch(`${local.origin}/api/ops/preflight`, { method: 'POST', headers: { Origin: local.origin } })).status, 401);
+  assert.equal((await fetch(`${local.origin}/api/ops/preflight`, { method: 'POST', headers: { Origin: 'https://evil.example', Cookie: local.cookie } })).status, 403);
+
+  const localRes = await fetch(`${local.origin}/api/ops/preflight`, {
+    method: 'POST',
+    headers: { Origin: local.origin, Cookie: local.cookie }
+  });
+  assert.equal(localRes.status, 200);
+  const localRaw = await localRes.text();
+  const localData = JSON.parse(localRaw);
+  assert.equal(localData.storageMode, 'file');
+  assert.equal(localData.checks.auth.status, 'ok');
+  assert.equal(localData.checks.storage.status, 'ok');
+  assert.match(localData.checks.storage.detail, /실제 쓰기 미검증/);
+  assert.equal(localData.checks.drive.status, 'unconfigured');
+  assert.match(localData.checks.drive.detail, /로컬 파일 모드/);
+  assert.equal(localData.checks.gateway.status, 'unconfigured');
+  assert.equal(localRaw.includes('123456'), false, 'must never leak booth PIN');
+
+  // 2) Mocked cloud Drive + Gateway: performs real quota & /health probes (not just enabled flags!), reports honest scope, and never leaks tokens/folder IDs.
+  let quotaCalls = 0;
+  let gwCalls = 0;
+  const mockDrive = {
+    enabled: true,
+    getQuota: async () => {
+      quotaCalls++;
+      return { limit: 15 * 1024 ** 3, usage: 3 * 1024 ** 3, remaining: 12 * 1024 ** 3 };
+    }
+  };
+  const mockGw = createMediaGatewayClient({
+    url: 'https://gw.example.workers.dev',
+    secret: 'preflight-gateway-secret-must-be-32-chars-long',
+    fetchImpl: async url => {
+      gwCalls++;
+      assert.equal(url, 'https://gw.example.workers.dev/health');
+      return new Response(JSON.stringify({ ok: true, driveConfigured: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+  });
+  const cloud = await booth(t, {
+    driveBackup: mockDrive,
+    mediaGateway: mockGw,
+    primaryMediaStorage: 'drive'
+  });
+  const cloudRes = await fetch(`${cloud.origin}/api/ops/preflight`, {
+    method: 'POST',
+    headers: { Origin: cloud.origin, Cookie: cloud.cookie }
+  });
+  assert.equal(cloudRes.status, 200);
+  const cloudRaw = await cloudRes.text();
+  const cloudData = JSON.parse(cloudRaw);
+  assert.equal(quotaCalls, 1);
+  assert.equal(gwCalls, 1);
+  assert.equal(cloudData.checks.drive.status, 'ok');
+  assert.equal(cloudData.checks.drive.scope, 'token-quota-read');
+  assert.match(cloudData.checks.drive.detail, /실제 파일 쓰기 미검증/);
+  assert.equal(cloudData.checks.gateway.status, 'ok');
+  assert.equal(cloudData.checks.gateway.scope, 'health-only');
+  assert.match(cloudData.checks.gateway.detail, /실제 업로드 미검증/);
+  assert.equal(cloudRaw.includes('preflight-gateway-secret'), false, 'must never leak gateway secret');
+
+  // 3) Timeout & failure isolation: hanging Drive + failing Gateway resolve cleanly within timeout without blocking /api/session!
+  const slowDrive = {
+    enabled: true,
+    getQuota: () => new Promise(() => {}) // intentionally never resolves
+  };
+  const failingGw = createMediaGatewayClient({
+    url: 'https://gw-fail.example.workers.dev',
+    secret: 'preflight-gateway-secret-must-be-32-chars-long',
+    fetchImpl: async () => new Response('down', { status: 503 })
+  });
+  const isolated = await booth(t, {
+    driveBackup: slowDrive,
+    mediaGateway: failingGw,
+    primaryMediaStorage: 'drive',
+    preflightTimeoutMs: 250
+  });
+  const started = Date.now();
+  const [pfRes, sessRes] = await Promise.all([
+    fetch(`${isolated.origin}/api/ops/preflight`, { method: 'POST', headers: { Origin: isolated.origin, Cookie: isolated.cookie } }),
+    fetch(`${isolated.origin}/api/session`)
+  ]);
+  const elapsed = Date.now() - started;
+  assert.equal(sessRes.status, 200);
+  assert.equal(pfRes.status, 200);
+  assert.ok(elapsed < 2000, `preflight should isolate timeouts promptly (took ${elapsed}ms)`);
+  const pfData = await pfRes.json();
+  assert.equal(pfData.checks.storage.status, 'ok');
+  assert.equal(pfData.checks.drive.status, 'fail');
+  assert.equal(pfData.checks.drive.code, 'DRIVE_TIMEOUT');
+  assert.equal(pfData.checks.gateway.status, 'fail');
+  assert.equal(pfData.checks.gateway.code, 'GATEWAY_HTTP_503');
+});

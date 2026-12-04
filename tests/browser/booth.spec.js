@@ -36,12 +36,15 @@ test('operator test mode completes locally without issuing a QR or counting a re
 });
 
 test('five format cards and independent background-design controls fit the compact kiosk',async({page},info)=>{
-  await syntheticCamera(page);await pair(page);await welcome(page);await page.setViewportSize({width:932,height:600});await expect(page.locator('.layout-option')).toHaveCount(5);await noOverflow(page);await page.screenshot({path:info.outputPath('five-layouts.png')});
+  test.setTimeout(120000);
+  await syntheticCamera(page);await pair(page);await page.setViewportSize({width:932,height:600});
   for(const layout of ['strip','grid','zigzag','poster','postcard']){
+    await welcome(page);if(layout==='strip'){await expect(page.locator('.layout-option')).toHaveCount(5);await noOverflow(page);await page.screenshot({path:info.outputPath('five-layouts.png')});}
     await page.locator(`[data-layout=${layout}]`).click();await page.locator('#shape-next').click();await page.getByRole('button',{name:'스카이 블루',exact:true}).click();await page.locator('[data-overlay=comic]').click();await expect(page.getByRole('button',{name:'스카이 블루',exact:true})).toHaveAttribute('aria-pressed','true');await noOverflow(page);await expect(page.locator('#design-preview')).toBeInViewport({ratio:1});
     await page.locator('#frame-next').click();if(layout==='poster')await expect(page.locator('[data-date-position=top-center]')).toHaveAttribute('aria-pressed','true');
     await page.locator('[data-caption-font=serif]').click();await page.locator('.message-presets button').first().click();await expect(page.locator('#message-clear')).toBeVisible();await page.locator('#message-clear').click();await expect(page.locator('#message')).toHaveValue('');await noOverflow(page);
-    if(layout==='postcard')await page.screenshot({path:info.outputPath('postcard-caption.png')});await page.locator('#message-back').click();await page.locator('#frame-back').click();
+    if(layout==='postcard')await page.screenshot({path:info.outputPath('postcard-caption.png')});
+    await page.goto('/');await expect(page.locator('#welcome-screen')).toBeVisible();
   }
 });
 
@@ -50,16 +53,18 @@ storageTest('frame management stores Blobs and keeps the selected background for
   await syntheticCamera(page);await page.goto('/');await openSettings(page);await expect(page.locator('#setting-capture-mode')).toHaveValue('pick6');
   await page.getByRole('tab',{name:'우리 반 프레임'}).click();await page.locator('#setting-frame-caption').uncheck();await page.locator('#setting-frame').setInputFiles(path.resolve('public/templates/strip-overlay.png'));await expect(page.locator('.custom-frame-chip')).toHaveCount(1);
   await page.getByRole('button',{name:'설정 저장',exact:true}).click();await expect(page.locator('#settings-dialog')).toBeHidden();
-  await design(page,'strip','클래식 블랙');await page.locator('#message-back').click();await page.getByRole('button',{name:'strip-overlay',exact:true}).click();await expect(page.getByRole('button',{name:'클래식 블랙',exact:true})).toHaveAttribute('aria-pressed','true');await page.locator('#frame-next').click();await expect(page.locator('#caption-note')).toContainText('완성형 프레임');await expect(page.locator('.caption-highlight')).toBeHidden();
+  await welcome(page);await page.locator('[data-layout="strip"]').click();await page.locator('#shape-next').click();await page.getByRole('button',{name:'클래식 블랙',exact:true}).click();await page.getByRole('button',{name:'strip-overlay',exact:true}).click();await expect(page.getByRole('button',{name:'클래식 블랙',exact:true})).toHaveAttribute('aria-pressed','true');await page.locator('#frame-next').click();await expect(page.locator('#caption-note')).toContainText('완성형 프레임');await expect(page.locator('.caption-highlight')).toBeHidden();
   await page.reload();await openSettings(page);await page.getByRole('tab',{name:'우리 반 프레임'}).click();await expect(page.locator('.frame-caption-toggle input')).not.toBeChecked();await page.screenshot({path:info.outputPath('frame-blob-settings.png')});
-  const stored=await page.evaluate(async()=>{const db=await new Promise(resolve=>{const r=indexedDB.open('school-photobooth',2);r.onsuccess=()=>resolve(r.result);});const frames=await new Promise(resolve=>{const r=db.transaction('frames').objectStore('frames').getAll();r.onsuccess=()=>resolve(r.result);});db.close();return frames.map(f=>({blob:f.blob instanceof Blob,data:'data'in f,showCaption:f.showCaption}));});expect(stored).toEqual([{blob:true,data:false,showCaption:false}]);
+  const stored=await page.evaluate(async()=>{const db=await new Promise(resolve=>{const r=indexedDB.open('school-photobooth');r.onsuccess=()=>resolve(r.result);});const frames=await new Promise(resolve=>{const r=db.transaction('frames').objectStore('frames').getAll();r.onsuccess=()=>resolve(r.result);});db.close();return frames.map(f=>({blob:f.blob instanceof Blob,data:'data'in f,showCaption:f.showCaption}));});expect(stored).toEqual([{blob:true,data:false,showCaption:false}]);
 });
 
-test('six-shot selection expires after 120 idle seconds and discards all still canvases',async({page})=>{
-  test.setTimeout(90000);await page.clock.install();await syntheticCamera(page);await pair(page);await openSettings(page);await page.locator('#setting-capture-mode').selectOption('pick6');await page.getByRole('button',{name:'설정 저장',exact:true}).click();await expect(page.locator('#settings-dialog')).toBeHidden();
-  await design(page);await chooseCamera(page);await page.locator('#capture-start').click();await expect(page.locator('#select-screen')).toBeVisible({timeout:45000});
-  await page.evaluate(()=>window.__selectionCanvases=[...document.querySelectorAll('.shot-choice canvas')]);await page.clock.pauseAt(await page.evaluate(()=>Date.now()+5000));
-  const remaining=await page.locator('body').evaluate(el=>Number(el.dataset.idleExpiresAt)-Date.now());await page.clock.fastForward(remaining);await expect(page.locator('#welcome-screen')).toBeVisible();expect(await page.evaluate(()=>window.__selectionCanvases.every(c=>c.width===0))).toBe(true);expect(await page.evaluate(()=>window.__stoppedTracks)).toBe(0);await expect(page.locator('.shot-choice')).toHaveCount(0);
+test('camera standby expires after 120 idle seconds without releasing camera track',async({page})=>{
+  test.setTimeout(90000);await page.clock.install();await syntheticCamera(page);await pair(page);
+  await design(page);await chooseCamera(page);
+  await page.clock.pauseAt(await page.evaluate(()=>Date.now()+5000));
+  const remaining=await page.locator('body').evaluate(el=>Number(el.dataset.idleExpiresAt)-Date.now());
+  expect(remaining).toBeGreaterThan(100000);
+  await page.clock.fastForward(remaining);await expect(page.locator('#welcome-screen')).toBeVisible();expect(await page.evaluate(()=>window.__stoppedTracks)).toBe(0);
 });
 
 test('six local Three.js objects mount, stop immediately outside welcome and resume on return',async ({page,browserName},info) => {
@@ -125,8 +130,7 @@ test('three wizard pages fit iPad landscapes, preserve back navigation and suppo
     await page.setViewportSize(size); await noOverflow(page); await expect(page.locator('#design-next')).toBeInViewport({ratio:1});
   }
   await page.screenshot({path:info.outputPath('04-message-position.png')});
-  await page.locator('#message-back').click(); await expect(page.getByRole('button',{name:'그린 데이',exact:true})).toHaveAttribute('aria-pressed','true');
-  await page.locator('#frame-back').click(); await expect(page.locator('[data-layout="grid"]')).toHaveAttribute('aria-pressed','true');
+  await expect(page.locator('#frame-back, #message-back, #camera-back, #selection-retake')).toHaveCount(0);
   await page.reload(); await openSettings(page); await page.getByRole('tab',{name:'학교와 로고'}).click();
   await expect(page.locator('#setting-school')).toHaveValue('우리학교 학예회'); await page.locator('#settings-close').click();
   await page.setViewportSize({width:820,height:1180}); await expect(page.locator('.rotate-hint')).toBeVisible();
@@ -296,7 +300,7 @@ test('four fixed countdowns produce a framed four-pane movie and reveal QR only 
 test('live filter selection waits for start and fits landscape iPads without changing the camera crop',async ({page},info) => {
   await syntheticCamera(page); await pair(page); await design(page); await chooseCamera(page);
   await expect(page.locator('#filter-options button')).toHaveCount(6);
-  await expect(page.locator('#camera-back')).toHaveText('이전');
+  await expect(page.locator('#camera-back')).toHaveCount(0);
   const filters=await page.locator('#filter-options').boundingBox(),actions=await page.locator('.capture-actions').boundingBox();
   expect(filters.y+filters.height).toBeLessThan(actions.y);
   await expect(page.locator('.capture-sidebar,.shot-thumbnails')).toHaveCount(0);
@@ -306,7 +310,6 @@ test('live filter selection waits for start and fits landscape iPads without cha
     await page.setViewportSize(size);
     await expect(page.locator('#capture-start')).toBeInViewport({ratio:1});
     await expect(page.locator('#filter-options')).toBeInViewport({ratio:1}); await noOverflow(page);
-    await expect(page.locator('#camera-back')).toBeInViewport({ratio:1});
     const box = await page.locator('#camera-window').boundingBox();
     expect(box.x+box.width/2).toBeCloseTo(size.width/2,0);
     const controls = await page.locator('#capture-controls').boundingBox();
@@ -332,8 +335,6 @@ test('live filter selection waits for start and fits landscape iPads without cha
     expect(Math.abs(pixel[0]-pixel[1])).toBeLessThanOrEqual(1); expect(Math.abs(pixel[1]-pixel[2])).toBeLessThanOrEqual(1);
   }
   await page.screenshot({path:info.outputPath('live-filters.png')});
-  await page.locator('#camera-back').click(); await expect(page.locator('[data-design-step="3"]')).toBeVisible();
-  if (available) await expect(page.locator('#camera-filtered')).toHaveAttribute('data-render-state','disposed');
   expect(await page.evaluate(()=>window.__stoppedTracks)).toBe(0);
 });
 
@@ -417,16 +418,21 @@ test('invisible settings needs five consecutive taps and blank fields never prin
   expect(await page.evaluate(() => window.scrollY)).toBe(0);
 });
 
-test('denied camera permission shows recovery and only a dead track causes a new request',async ({page}) => {
+test('denied camera permission shows error-only reconnect recovery and preserves message',async ({page}) => {
   await syntheticCamera(page,{denied:true}); await pair(page); await design(page);
   await page.locator('#message').fill('메시지 유지'); await page.locator('#design-next').click();
-  await expect(page.locator('#camera-error')).toContainText('카메라 접근을 허용'); await expect(page.locator('#camera-retry')).toBeVisible();
+  await expect(page.locator('#camera-error')).toContainText('카메라 접근을 허용');
+  await expect(page.locator('#camera-retry')).toBeVisible();
+  await expect(page.locator('#camera-retry')).toHaveText('카메라 다시 연결');
+  await expect(page.locator('#camera-back')).toHaveCount(0);
   await page.setViewportSize({width:932,height:600});
   await expect(page.locator('#camera-retry')).toBeInViewport({ratio:1});
-  await expect(page.locator('#camera-back')).toBeInViewport({ratio:1});
-  await page.locator('#camera-back').click(); await expect(page.locator('#message')).toHaveValue('메시지 유지');
   await page.evaluate(() => { window.__denyCamera = false; });
-  await chooseCamera(page); await page.locator('#capture-start').click(); await expect(page.locator('#camera-intro')).toBeVisible();
+  await page.locator('#camera-retry').click();
+  await expect(page.locator('#capture-start')).toBeVisible();
+  await expect(page.locator('#camera-retry')).toBeHidden();
+  await expect(page.locator('#message')).toHaveValue('메시지 유지');
+  await page.locator('#capture-start').click(); await expect(page.locator('#camera-intro')).toBeVisible();
   expect(await page.evaluate(() => window.__cameraCalls)).toBe(3);
   expect(await page.evaluate(() => window.__stoppedTracks)).toBe(0);
 });
@@ -478,10 +484,10 @@ test('unpaired status stays subtle and operator app update activates a waiting w
   await page.goto('/');await expect(page.locator('#hero-stage')).not.toHaveAttribute('data-render-state','initializing');
   await expect(page.locator('.unpaired-dot')).toBeVisible();
   expect(await page.locator('.unpaired-dot').evaluate(el=>[el.clientWidth,el.clientHeight])).toEqual([6,6]);
-  await openSettings(page);await expect(page.locator('#app-version')).toHaveText('v2.5');
+  await openSettings(page);await expect(page.locator('#app-version')).toHaveText('v2.6');
   await Promise.all([page.waitForEvent('load'),page.locator('#app-update').click()]);
   expect(await page.evaluate(()=>localStorage.getItem('test-update-called'))).toBe('yes');
   expect(await page.evaluate(()=>localStorage.getItem('test-update-message'))).toBe('SKIP_WAITING');
   const worker=await (await page.request.get('/sw.js')).text();
-  expect(worker).toContain('four-shots-shell-v15');expect(worker).toContain('/js/direct-upload.js');expect(worker).toContain('/camera.html');expect(worker).toContain('/js/remote-camera.js');expect(worker).toContain('/templates/strip-frame.svg');expect(worker).toContain('/templates/grid-frame.svg');
+  expect(worker).toContain('four-shots-shell-v17');expect(worker).toContain('/js/direct-upload.js');expect(worker).toContain('/js/print-stage.js');expect(worker).toContain('/js/step-timer.js');expect(worker).toContain('/js/slot-swap.js');expect(worker).toContain('/js/upload-queue.js');expect(worker).toContain('/js/preflight.js');expect(worker).not.toContain('welcome-demo.js');expect(worker).not.toContain('pose-guide.js');expect(worker).toContain('/camera.html');expect(worker).toContain('/js/remote-camera.js');expect(worker).toContain('/templates/strip-frame.svg');expect(worker).toContain('/templates/grid-frame.svg');
 });

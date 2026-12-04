@@ -46,7 +46,7 @@ storageTest('v1 base64 frames migrate to Blob records and a complete PNG suppres
   await page.goto('/');await expect(page.locator('#hero-stage')).not.toHaveAttribute('data-render-state','initializing');
   const result=await page.evaluate(async()=>{
     const storage=await import('/js/storage.js'),settings=await storage.readSettings(),frames=await storage.readFrames();
-    const db=await new Promise(resolve=>{const r=indexedDB.open('school-photobooth',2);r.onsuccess=()=>resolve(r.result);});
+    const db=await new Promise(resolve=>{const r=indexedDB.open('school-photobooth');r.onsuccess=()=>resolve(r.result);});
     const record=await new Promise(resolve=>{const r=db.transaction('frames').objectStore('frames').get('legacy');r.onsuccess=()=>resolve(r.result);});db.close();
     const {compose}=await import('/js/compositor.js'),native=CanvasRenderingContext2D.prototype.fillText,texts=[];CanvasRenderingContext2D.prototype.fillText=function(t,...args){texts.push(t);return native.call(this,t,...args);};
     try{await compose({layout:'strip',message:'NO CAPTION',school:'NO SCHOOL',customFrame:frames[0],shots:Array.from({length:4},()=>document.createElement('canvas')),includeDate:false},document.createElement('canvas'));}finally{CanvasRenderingContext2D.prototype.fillText=native;}
@@ -315,10 +315,11 @@ test('120-second idle reset respects activity and operator modals and releases p
   if(effects==='active')await expect(page.locator('#camera-filtered')).toHaveAttribute('data-render-state','disposed');
   expect(await page.locator('#camera-video').evaluate(video=>video.srcObject)).toBe(null);
   expect(await page.evaluate(()=>window.__stoppedTracks)).toBe(0);
-  await design(page);await openSettings(page);await page.clock.fastForward(180000);
+  await page.clock.resume();
+  await design(page);await chooseCamera(page);await openSettings(page);await page.clock.pauseAt(await page.evaluate(()=>Date.now()+1000));await page.clock.fastForward(180000);
   await expect(page.locator('#settings-dialog')).toBeVisible();await page.locator('#settings-close').click();
   await expect(page.locator('body')).toHaveAttribute('data-idle-expires-at',/^\d+$/);
-  await page.clock.fastForward(119000);await expect(page.locator('#design-screen')).toBeVisible();
+  await page.clock.fastForward(119000);await expect(page.locator('#camera-screen')).toBeVisible();
   await page.clock.fastForward(1000);await expect(page.locator('#welcome-screen')).toBeVisible();
 });
 
