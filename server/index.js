@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { randomBytes, randomInt } from 'node:crypto';
 import path from 'node:path';
 import { createApp } from './app.js';
+import { selectCloudStorage } from './storage.js';
 
 const dataDir = path.resolve(process.env.DATA_DIR || './data');
 await mkdir(dataDir, { recursive: true, mode: 0o700 });
@@ -18,7 +19,11 @@ async function persisted(name, generate) {
 const pin = process.env.BOOTH_PIN || await persisted('booth-pin.txt', () => String(randomInt(100000, 1000000)));
 const secret = await persisted('session-secret.txt', () => randomBytes(32).toString('hex'));
 const ttlMs = Number(process.env.PHOTO_TTL_HOURS || 24) * 3600000;
-const { app, cleanup } = await createApp({ dataDir, pin, secret, ttlMs, publicUrl: process.env.PUBLIC_URL || '', trustProxy: process.env.TRUST_PROXY === '1' });
+const storageMode = String(process.env.STORAGE_MODE || '').trim().toLowerCase();
+const storage = storageMode === 'supabase' || storageMode === 'blob'
+  ? await selectCloudStorage(process.env, { ttlMs })
+  : undefined;
+const { app, cleanup } = await createApp({ dataDir, storage, pin, secret, ttlMs, publicUrl: process.env.PUBLIC_URL || '', trustProxy: process.env.TRUST_PROXY === '1' });
 await cleanup();
 const cleanupTimer = setInterval(() => cleanup().catch(error => console.error('Photo cleanup failed:', error.code || error.name)), 60000);
 cleanupTimer.unref();

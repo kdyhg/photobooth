@@ -50,6 +50,24 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     const job=Promise.resolve().then(()=>driveBackup.backup({id,bytes,type,createdAt:meta.createdAt,kind})).catch(error=>console.error('Drive backup failed:',error.message));
     try{scheduleBackground(job);}catch(error){console.error('Drive scheduling failed:',error.message);}
   }
+  let lastAutoCleanupAt = 0;
+  function scheduleOpportunisticCleanup() {
+    if (typeof storage.cleanupExpired !== 'function') return;
+    const nowMs = Date.now();
+    if (nowMs - lastAutoCleanupAt < 5 * 60000) return;
+    lastAutoCleanupAt = nowMs;
+    const job = Promise.resolve()
+      .then(() => storage.cleanupExpired({ now: nowMs, limit: 50 }))
+      .catch(error => console.error('Background cleanup failed:', error.code || error.name));
+    try { scheduleBackground(job); } catch { /* Ignore scheduler errors. */ }
+  }
+  const connectSources = ["'self'"];
+  if (storage.mode === 'supabase' && storage.connectOrigin) {
+    connectSources.push(storage.connectOrigin);
+  } else if (storage.mode === 'blob') {
+    connectSources.push('https://vercel.com', 'https://blob.vercel-storage.com', 'https://*.blob.vercel-storage.com');
+  }
+  const cspHeader = `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self'; connect-src ${connectSources.join(' ')}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`;
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', trustProxy ? 1 : false);
@@ -59,7 +77,7 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
       'Referrer-Policy': 'no-referrer',
       'X-Frame-Options': 'DENY',
       'Permissions-Policy': 'camera=(self), microphone=(), geolocation=()',
-      'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; font-src 'self'; connect-src 'self' https://vercel.com https://blob.vercel-storage.com https://*.blob.vercel-storage.com; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+      'Content-Security-Policy': cspHeader
     });
     if (req.path.startsWith('/api/') || req.path.startsWith('/p/')) res.set('Cache-Control', 'no-store, private');
     next();
@@ -148,27 +166,35 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     if (!meta) throw Object.assign(new Error('연결할 사진을 찾지 못했어요.'),{status:404});
     return {id,meta};
   }
-  if (storage.mode === 'blob') {
-    app.post('/api/photos/prepare', sameOrigin, requireBooth, express.json({ limit: '2kb' }), async (req, res) => {
+  if (storage.mode === 'blob' || storage.mode === 'supabase') {
+    app.post('/api/photos/prepare', sameOrigin, requireBooth, rateLimit('upload-prepare', 180, 3600000), express.json({ limit: '2kb' }), async (req, res) => {
       const id = uploadKey(req, req.body?.uploadId);
       const meta = await metadata(id);
-      res.json({ pathname: storage.imagePath(id), existing: meta ? await photoResponse(req, id, meta) : null });
+      const pathname = storage.imagePath(id);
+      if (meta) return res.json({ pathname, existing: await photoResponse(req, id, meta) });
+      if (storage.mode === 'supabase') {
+        const signed = await storage.createSignedUpload(pathname);
+        return res.json({ pathname, uploadUrl: signed.uploadUrl, existing: null });
+      }
+      res.json({ pathname, existing: null });
     });
-    app.post('/api/blob-upload', sameOrigin, requireBooth, rateLimit('upload-token', 180, 3600000), express.json({ limit: '8kb' }), async (req, res) => {
-      if (req.body?.type !== 'blob.generate-client-token') return res.status(400).json({ error: '지원하지 않는 전송 요청이에요.' });
-      const { handleUpload } = await import('@vercel/blob/client');
-      const result = await handleUpload({ request: req, body: req.body, token: storage.token,
-        onBeforeGenerateToken: async (pathname, payload) => {
-          const data = JSON.parse(payload || '{}');
-          const id = uploadKey(req,data.uploadId);
-          const isVideo = data.kind === 'video', type = isVideo ? videoType(data.contentType) : 'image/png';
-          if (isVideo && !await metadata(id)) throw new Error('연결할 사진을 찾지 못했어요.');
-          if (pathname !== (isVideo ? storage.videoPath(id,type) : storage.imagePath(id))) throw new Error('전송 경로가 올바르지 않아요.');
-          return { allowedContentTypes: [type], maximumSizeInBytes: 12 * 1024 * 1024, validUntil: Date.now() + 5 * 60000, addRandomSuffix: false, allowOverwrite: true, cacheControlMaxAge: 60, ttlDays: storage.ttlDays };
-        }
+    if (storage.mode === 'blob') {
+      app.post('/api/blob-upload', sameOrigin, requireBooth, rateLimit('upload-token', 180, 3600000), express.json({ limit: '8kb' }), async (req, res) => {
+        if (req.body?.type !== 'blob.generate-client-token') return res.status(400).json({ error: '지원하지 않는 전송 요청이에요.' });
+        const { handleUpload } = await import('@vercel/blob/client');
+        const result = await handleUpload({ request: req, body: req.body, token: storage.token,
+          onBeforeGenerateToken: async (pathname, payload) => {
+            const data = JSON.parse(payload || '{}');
+            const id = uploadKey(req,data.uploadId);
+            const isVideo = data.kind === 'video', type = isVideo ? videoType(data.contentType) : 'image/png';
+            if (isVideo && !await metadata(id)) throw new Error('연결할 사진을 찾지 못했어요.');
+            if (pathname !== (isVideo ? storage.videoPath(id,type) : storage.imagePath(id))) throw new Error('전송 경로가 올바르지 않아요.');
+            return { allowedContentTypes: [type], maximumSizeInBytes: 12 * 1024 * 1024, validUntil: Date.now() + 5 * 60000, addRandomSuffix: false, allowOverwrite: true, cacheControlMaxAge: 60, ttlDays: storage.ttlDays };
+          }
+        });
+        res.json(result);
       });
-      res.json(result);
-    });
+    }
     app.post('/api/photos/complete', sameOrigin, requireBooth, express.json({ limit: '2kb' }), async (req, res) => {
       const id = uploadKey(req, req.body?.uploadId);
       let meta = await metadata(id);
@@ -180,12 +206,19 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
         meta = { createdAt: Date.now(), expiresAt: Date.now() + ttlMs, ...dimensions, videoStatus: req.body?.expectVideo ? 'pending' : 'none' };
         await storage.saveMetadata(id, meta);
         backup(id,bytes,'image/png',meta,'photo');
+        scheduleOpportunisticCleanup();
       }
       res.status(201).json(await photoResponse(req, id, meta));
     });
-    app.post('/api/videos/prepare',sameOrigin,requireBooth,express.json({limit:'2kb'}),async (req,res) => {
+    app.post('/api/videos/prepare',sameOrigin,requireBooth,rateLimit('video-prepare', 180, 3600000),express.json({limit:'2kb'}),async (req,res) => {
       const {id,meta} = await ownedPhoto(req), type = videoType(req.body?.contentType);
-      res.json({pathname:storage.videoPath(id,type),existing:meta.videoStatus === 'ready'});
+      const pathname = storage.videoPath(id,type);
+      if (meta.videoStatus === 'ready') return res.json({pathname,existing:true});
+      if (storage.mode === 'supabase') {
+        const signed = await storage.createSignedUpload(pathname);
+        return res.json({ pathname, uploadUrl: signed.uploadUrl, existing: false });
+      }
+      res.json({pathname,existing:false});
     });
     app.post('/api/videos/complete',sameOrigin,requireBooth,express.json({limit:'2kb'}),async (req,res) => {
       const {id,meta} = await ownedPhoto(req), type = videoType(req.body?.contentType);
@@ -245,6 +278,7 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
   });
   app.post('/api/camera/rooms', sameOrigin, requireBooth, rateLimit('camera-room', 40, 15 * 60000), async (req, res) => {
     const room = await signaling.createRoom({ boothCookie: cookieValue(req), origin: originFor(req) });
+    scheduleOpportunisticCleanup();
     res.status(201).json(room);
   });
   app.post('/api/camera/rooms/:roomId/join', sameOrigin, rateLimit('camera-join', 40, 15 * 60000), async (req, res) => {
@@ -289,7 +323,13 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
   });
   app.get('/camera', (_req, res) => res.sendFile(path.join(PUBLIC_DIR, 'camera.html')));
   app.get('/p/:id', (req, res) => res.sendFile(path.join(PUBLIC_DIR, 'pickup.html')));
-  app.get('/healthz', (_req, res) => res.json({ ok: true }));
+  app.get('/healthz', async (req, res) => {
+    if (req.query.deep === '1' && typeof storage.healthCheck === 'function') {
+      const status = await storage.healthCheck();
+      return res.json(status);
+    }
+    res.json({ ok: true, mode: storage.mode });
+  });
   app.use(express.static(PUBLIC_DIR, { etag: true, maxAge: 0, setHeaders(res, filename) { if (filename.endsWith('sw.js')) res.set('Cache-Control', 'no-cache'); } }));
   app.use('/api', (_req, res) => res.status(404).json({ error: '요청한 기능을 찾지 못했어요.' }));
   app.use((_req, res) => res.status(404).type('text').send('페이지를 찾지 못했어요.'));
@@ -307,7 +347,8 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
         console.error('Photo booth request failed:', req.method, safePath, error.status, error.code || error.constructor?.name || error.name);
       }
       const isParticipantPickup = req.path.startsWith('/p/') || (req.method === 'GET' && req.path.startsWith('/api/photos/'));
-      if (isParticipantPickup && error.status === 503 && String(error.code || '').startsWith('BLOB_')) {
+      const isStorageCode = /^(BLOB_|SUPABASE_)/.test(String(error.code || ''));
+      if (isParticipantPickup && error.status === 503 && isStorageCode) {
         return res.status(503).json({ error: '사진을 불러오는 중 잠시 문제가 생겼어요. 잠시 후 다시 시도해 주세요.' });
       }
       return res.status(error.status).json({ error: error.message || '요청을 처리하지 못했어요.', ...(error.code ? { code: error.code } : {}) });
@@ -320,6 +361,7 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
   });
   async function cleanup() {
     for (const id of await storage.listIds()) await metadata(id);
+    if (typeof storage.cleanupExpired === 'function') await storage.cleanupExpired();
     await signaling.cleanup();
   }
   return { app, cleanup };
