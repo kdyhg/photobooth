@@ -74,6 +74,30 @@ export function createPreflightRunner({
     try {
       const cam = await inspectCamera();
       if (cam.source === 'remote') {
+        if (cam.status === 'connected' && cam.appliedPowerMode === 'suspended') {
+          return {
+            id: 'camera',
+            label: '카메라 · 실수신 영상',
+            status: 'warn',
+            detail: '아이폰 카메라 절전 대기 중(카메라 꺼짐 · 메인 2분 무입력 자동 절전). 참가자가 시작하거나 촬영 화면에 들어가면 자동으로 다시 켜져요.'
+          };
+        }
+        if (cam.status === 'connected' && cam.appliedPowerMode === 'failed') {
+          return {
+            id: 'camera',
+            label: '카메라 · 실수신 영상',
+            status: 'fail',
+            detail: cam.powerError || '아이폰 카메라 자동 재시작에 실패했어요. 아이폰 화면에서 ‘후면 카메라 다시 켜기’를 눌러 주세요.'
+          };
+        }
+        if (cam.status === 'connected' && cam.appliedPowerMode === 'standbyLow' && cam.live && cam.hasFrames) {
+          return {
+            id: 'camera',
+            label: '카메라 · 실수신 영상',
+            status: 'ok',
+            detail: `아이폰 카메라 저전력 대기 중 · 현재 실수신 ${cam.width}×${cam.height}${cam.fps ? ` · ${cam.fps}fps` : ''} (촬영 준비 시 원래 화질로 자동 복귀)`
+          };
+        }
         if (cam.live && cam.hasFrames) {
           return {
             id: 'camera',

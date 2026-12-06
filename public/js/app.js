@@ -16,7 +16,7 @@ import './viewport.js';
 
 const $ = selector => document.querySelector(selector);
 const CLOSE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
-const defaults = { school: '', logo: null, customFrames: [], countdown: 5, mirror: true, fillLight: false, captureMode:'pick6', showGuideGrid:false, totalTeams:0, testMode:false };
+const defaults = { school: '', logo: null, customFrames: [], countdown: 5, mirror: true, fillLight: false, captureMode:'pick6', showGuideGrid:false, totalTeams:0, testMode:false, remoteIdleAutoOff:true };
 let selectedIndices=[], draftUrls=[];
 let settings = { ...defaults }, draft;
 let session = { paired: false, ttlHours: 24, publicUrl: null };
@@ -30,7 +30,8 @@ const queuedUploadIds = new Set();
 const pendingDeleteConfirm = new Set();
 let stepTransitionToken = 0, selectionPreviewVersion = 0, selectionPreviewScratch = null, completingSelection = false;
 let framesRevision = 0, renderedFramesStructKey = '', renderedFramesThemeId = '', frameRenderVersion = 0, overlayThumbVersion = 0;
-const DESIGN_STEP_MS = 30000, SELECT_STEP_MS = 60000;
+const DESIGN_STEP_MS = 30000, SELECT_STEP_MS = 60000, WELCOME_REMOTE_IDLE_MS = 120000;
+let welcomeRemoteIdleTimer = 0, welcomeRemoteIdleDeadline = 0, welcomeRemoteSuspended = false, activeSettingsTab = 'connection';
 const stepTimer = createStepTimer({
   onTick: renderStepTimer,
   onExpire: handleStepTimerExpire
@@ -177,7 +178,19 @@ function renderRemoteUI(rs = remoteCamera.getState()) {
     details.push(`아이폰 카메라 ${rs.sourceWidth}×${rs.sourceHeight}${rs.sourceFps ? ` · ${rs.sourceFps}fps` : ''} (영상 수신 대기 중)`);
   }
   if (rs.status === 'connected' && rs.controlChannelOpen) {
-    details.push('제어 채널 직접 연결(대기 폴링 중지)');
+    if (rs.powerSupported) {
+      if (rs.appliedPowerMode === 'suspended') {
+        details.push('절전 대기 중(카메라 자동 꺼짐 · 다음 팀 시작 시 자동 켜짐)');
+      } else if (rs.appliedPowerMode === 'standbyLow') {
+        details.push('저전력 대기 중(촬영 준비 시 고화질 자동 복귀)');
+      } else if (rs.appliedPowerMode === 'failed') {
+        details.push(rs.powerError || '카메라 재시작 필요(아이폰에서 다시 켜기 눌러 주세요)');
+      } else {
+        details.push('제어 채널 직접 연결(대기 폴링 중지)');
+      }
+    } else {
+      details.push('제어 채널 직접 연결(대기 폴링 중지)');
+    }
   }
   if (['connecting', 'reconnecting', 'disconnected'].includes(rs.status) && rs.roomId) {
     const diagParts = [`신호: ${sigLabels[rs.signalingStage] || rs.signalingStage}`, `ICE: ${iceLabels[rs.iceState] || rs.iceState}`];
@@ -198,7 +211,7 @@ function renderRemoteUI(rs = remoteCamera.getState()) {
   $('#remote-detail').hidden = !details.length;
   $('#remote-create').disabled = !session.paired;
   $('#remote-create').textContent = rs.roomId ? '새 QR 만들기' : '연결 QR 만들기';
-  $('#remote-reconnect').hidden = !(rs.roomId && rs.senderJoined && ['disconnected', 'connecting', 'reconnecting'].includes(rs.status));
+  $('#remote-reconnect').hidden = !(rs.roomId && rs.senderJoined && (['disconnected', 'connecting', 'reconnecting'].includes(rs.status) || (rs.status === 'connected' && rs.appliedPowerMode === 'failed')));
   $('#remote-reconnect').disabled = rs.status === 'reconnecting';
   $('#remote-disconnect').hidden = !rs.roomId && rs.status === 'idle';
   const showQr = !!(rs.roomId && rs.qr && ['waiting', 'connecting', 'connected', 'reconnecting', 'disconnected'].includes(rs.status));
@@ -220,19 +233,122 @@ function renderRemoteUI(rs = remoteCamera.getState()) {
   syncCameraSourceUI();
 }
 
+function computeDesiredRemotePower(rs = remoteCamera.getState()) {
+  if (rs.status !== 'connected') return null;
+  if (getCameraSource() !== 'remote') {
+    return { mode: 'standbyLow', reason: 'local-source' };
+  }
+  const settingsOpen = Boolean($('#settings-dialog')?.open);
+  if (capturing) {
+    return { mode: 'live', reason: 'capturing' };
+  }
+  if (screen === 'camera') {
+    return { mode: 'live', reason: 'camera-ready' };
+  }
+  if (settingsOpen) {
+    if (activeSettingsTab === 'remote' && !welcomeRemoteSuspended) {
+      return { mode: 'live', reason: 'settings-inspect' };
+    }
+    if (welcomeRemoteSuspended && settings.remoteIdleAutoOff !== false) {
+      return { mode: 'suspended', reason: 'welcome-idle-120s' };
+    }
+    return { mode: 'standbyLow', reason: 'settings' };
+  }
+  if (screen === 'design') {
+    return designStep >= 3
+      ? { mode: 'live', reason: 'design-prewarm' }
+      : { mode: 'standbyLow', reason: 'design' };
+  }
+  if (screen === 'select') return { mode: 'standbyLow', reason: 'select' };
+  if (screen === 'processing') return { mode: 'standbyLow', reason: 'processing' };
+  if (screen === 'result') return { mode: 'standbyLow', reason: 'result' };
+  if (welcomeRemoteSuspended && settings.remoteIdleAutoOff !== false) {
+    return { mode: 'suspended', reason: 'welcome-idle-120s' };
+  }
+  return { mode: 'standbyLow', reason: 'welcome' };
+}
+
+function syncRemotePower(explicitReason = '') {
+  const rs = remoteCamera.getState();
+  document.body.dataset.remotePowerMode = rs.status === 'connected' ? (rs.appliedPowerMode || 'live') : 'idle';
+  if (rs.status !== 'connected') return;
+  const desired = computeDesiredRemotePower(rs);
+  if (!desired) return;
+  remoteCamera.setPowerProfile(desired.mode, {
+    reason: explicitReason || desired.reason,
+    teamRun: run
+  });
+}
+
+function welcomeRemoteIdleEligible(rs = remoteCamera.getState()) {
+  return (
+    screen === 'welcome' &&
+    !preparing &&
+    !capturing &&
+    !document.querySelector('dialog[open]') &&
+    getCameraSource() === 'remote' &&
+    settings.remoteIdleAutoOff !== false &&
+    rs.status === 'connected' &&
+    Boolean(rs.powerSupported) &&
+    !welcomeRemoteSuspended
+  );
+}
+
+function syncWelcomeRemoteIdle(reset = true) {
+  clearTimeout(welcomeRemoteIdleTimer);
+  welcomeRemoteIdleTimer = 0;
+  if (!welcomeRemoteIdleEligible()) {
+    welcomeRemoteIdleDeadline = 0;
+    delete document.body.dataset.welcomeRemoteIdleExpiresAt;
+    return;
+  }
+  if (reset || !welcomeRemoteIdleDeadline) {
+    welcomeRemoteIdleDeadline = Date.now() + WELCOME_REMOTE_IDLE_MS;
+  }
+  document.body.dataset.welcomeRemoteIdleExpiresAt = String(welcomeRemoteIdleDeadline);
+  const remaining = welcomeRemoteIdleDeadline - Date.now();
+  if (remaining <= 0) {
+    welcomeRemoteSuspended = true;
+    welcomeRemoteIdleDeadline = 0;
+    delete document.body.dataset.welcomeRemoteIdleExpiresAt;
+    syncRemotePower('welcome-idle-120s');
+    return;
+  }
+  welcomeRemoteIdleTimer = setTimeout(() => {
+    welcomeRemoteIdleTimer = 0;
+    if (!welcomeRemoteIdleEligible()) return;
+    welcomeRemoteSuspended = true;
+    welcomeRemoteIdleDeadline = 0;
+    delete document.body.dataset.welcomeRemoteIdleExpiresAt;
+    syncRemotePower('welcome-idle-120s');
+  }, remaining);
+}
+
 function handleRemoteState(rs) {
+  if (rs.status !== 'connected') {
+    welcomeRemoteSuspended = false;
+  }
   if (rs.status === 'connected' && rs.roomId && rs.roomId !== autoSelectedRoomId) {
     autoSelectedRoomId = rs.roomId;
+    welcomeRemoteSuspended = false;
     setCameraSource('remote');
     toast('아이폰 후면 카메라가 연결되었어요.');
     if (screen === 'camera' && !capturing && !preparing) prepareCapture();
-  } else if (rs.status === 'connected' && getCameraSource() === 'remote' && screen === 'camera' && !capturing && !preparing && !readyForCapture) {
+  } else if (rs.status === 'connected' && getCameraSource() === 'remote' && screen === 'camera' && !capturing && !preparing && !readyForCapture && rs.appliedPowerMode !== 'failed' && rs.powerTransition !== 'error') {
     prepareCapture();
   }
+  document.body.dataset.remotePowerMode = rs.status === 'connected' ? (rs.appliedPowerMode || 'live') : 'idle';
   renderRemoteUI(rs);
+  if (rs.status === 'connected' && rs.controlChannelOpen) {
+    syncRemotePower();
+    syncWelcomeRemoteIdle(false);
+  } else {
+    syncWelcomeRemoteIdle(false);
+  }
 }
 
 function handleRemoteInterrupt(error) {
+  remoteCamera.cancelPendingLiveGate('abort');
   remoteCamera.setCaptureActive(false);
   renderRemoteUI(remoteCamera.getState());
   if (getCameraSource() !== 'remote') return;
@@ -327,7 +443,13 @@ function runCssCardFlip(fromRect) {
 }
 function showScreen(next) {
   if (screen !== next) run++;
-  if (next !== 'camera') detachCamera(video);
+  if (next !== 'camera') {
+    remoteCamera.cancelPendingLiveGate('screen-change');
+    detachCamera(video);
+  }
+  if (next !== 'welcome') {
+    welcomeRemoteSuspended = false;
+  }
   if (next !== 'design') {
     stepTransitionToken++;
     printStage?.setActive(false);
@@ -348,6 +470,8 @@ function showScreen(next) {
   hero?.setActive(next === 'welcome' && !$('#settings-dialog').open);
   $('#settings-open').disabled = preparing || capturing || next === 'processing';
   syncIdle();
+  syncRemotePower(`screen-${next}`);
+  syncWelcomeRemoteIdle(true);
 }
 function config(shots = []) {
   return { layout: state.layout, themeId: state.themeId, overlayId:state.overlayId, datePosition:state.datePosition, captionFont:state.captionFont, message: state.message, school: settings.school, logo: settings.logo, customFrame: settings.customFrames.find(frame => frame.id === state.customId), capturedAt: state.capturedAt || Date.now(), shots };
@@ -594,6 +718,7 @@ function setDesignStep(step, { instant = false } = {}) {
   if (screen === 'design') {
     stepTimer.start(DESIGN_STEP_MS, { key: `design-${step}`, warnAtMs: 10000 });
     if (document.querySelector('dialog[open]')) stepTimer.pause();
+    syncRemotePower(step >= 3 ? 'design-prewarm' : 'design');
   }
   const stageArgs = { prevStep, fromRect, instant };
   if (step === 1) {
@@ -654,8 +779,9 @@ function syncIdle(reset = true) {
   if (remaining <= 0) { resetSession(); return; }
   idleTimer = setTimeout(() => { if (idleEligible()) resetSession(); },remaining);
 }
-for (const name of ['pointerdown','keydown','input']) document.addEventListener(name,()=>syncIdle(),{passive:true});
+for (const name of ['pointerdown','keydown','input']) document.addEventListener(name,()=>{syncIdle(); if (screen === 'welcome' && !welcomeRemoteSuspended) syncWelcomeRemoteIdle(true);},{passive:true});
 function beginWelcome() {
+  welcomeRemoteSuspended = false;
   unlockAudio();
   warmCamera().catch(() => {});
   enterDesign(1);
@@ -706,6 +832,7 @@ function resetCaptureUI() {
   document.body.dataset.captureState = 'preparing';
   $('#camera-error').hidden = true; $('#camera-retry').hidden = true;
   $('#countdown').textContent = ''; $('#camera-intro').hidden = true; $('#camera-window').classList.remove('is-intro');
+  $('#camera-placeholder p').textContent = getCameraSource() === 'remote' ? '아이폰 고화질 영상을 준비하고 있어요.' : '카메라를 준비하고 있어요.';
   $('#camera-placeholder').hidden = false;
   $('#filter-controls').hidden = true; $('#capture-start').hidden = true; $('#capture-controls').hidden = true;
   $('#capture-label').hidden = true;
@@ -748,8 +875,12 @@ function cameraFailure(error) {
 async function prepareCapture() {
   if (capturing || preparing) return;
   stepTimer.stop();
+  welcomeRemoteSuspended = false;
   preparing = true; readyForCapture = false; $('#message').blur();
   try {
+    if (getCameraSource() === 'remote') {
+      remoteCamera.setPowerProfile('live', { reason: 'camera-ready', teamRun: run + 1 });
+    }
     if (screen === 'design' || screen==='select') {
       const expected = run; $('#scene-transition').classList.add('active'); await delay(300);
       if (expected !== run || document.hidden) throw new Error('카메라 준비가 중단됐어요. 다시 시도해 주세요.');
@@ -762,7 +893,7 @@ async function prepareCapture() {
     frame.style.aspectRatio = String(geometry(state.layout).ratio);
     $('#scene-transition').style.transition = 'none'; $('#scene-transition').classList.remove('active');
     void $('#scene-transition').offsetWidth; $('#scene-transition').style.removeProperty('transition');
-    await startCamera(video); ensureRun(id);
+    await startCamera(video, { teamRun: id }); ensureRun(id);
     const canvas = document.createElement('canvas'); canvas.id = 'camera-filtered';
     $('#camera-filtered').replaceWith(canvas);
     const available = prepareCameraEffects(video,canvas,{ratio:geometry(state.layout).ratio,mirror:settings.mirror,filterId:state.filterId,onError:error => {
@@ -780,6 +911,10 @@ async function prepareCapture() {
 }
 async function beginCapture() {
   if (capturing || preparing || !readyForCapture) return;
+  if (getCameraSource() === 'remote' && !remoteCamera.isLiveReadyForCapture()) {
+    cameraFailure(new Error('아이폰 고화질 영상이 아직 준비되지 않았어요. 잠시 후 다시 시도해 주세요.'));
+    return;
+  }
   readyForCapture = false;
   syncCameraSourceUI();
   unlockAudio();
@@ -788,7 +923,7 @@ async function beginCapture() {
   videoBlob = null; videoExpected = videoProcessing = videoUploading = videoUploaded = videoFailed = false;
   videoSkipped = revealing = false; photoError = videoError = '';
   $('#processing-error').hidden = true; $('#processing-back').hidden = true;
-  capturing = true; remoteCamera.setCaptureActive(getCameraSource() === 'remote'); $('#settings-open').disabled = true; state.shots = []; state.capturedAt = null;
+  capturing = true; remoteCamera.setCaptureActive(getCameraSource() === 'remote'); syncRemotePower('capturing'); $('#settings-open').disabled = true; state.shots = []; state.capturedAt = null;
   syncIdle();
   try {
     $('#scene-transition').style.transitionDuration = '180ms'; $('#scene-transition').classList.add('active');
@@ -801,8 +936,8 @@ async function beginCapture() {
     $('#camera-intro').hidden = false; $('#camera-intro').dataset.startedAt = String(performance.now());
     $('#scene-transition').classList.remove('active');
     await delay(2000); ensureRun(id);
-    if (getCameraSource() === 'remote' && !remoteCamera.isStreamHealthy({ strict: true })) {
-      throw new Error('아이폰 카메라 연결이 끊겼거나 화면이 멈췄어요. 아이폰을 확인한 뒤 다시 촬영해 주세요.');
+    if (getCameraSource() === 'remote' && !remoteCamera.isLiveReadyForCapture()) {
+      throw new Error('아이폰 카메라 연결이 끊겼거나 고화질 화면이 멈췄어요. 아이폰을 확인한 뒤 다시 촬영해 주세요.');
     }
     $('#camera-intro').hidden = true; frame.classList.remove('is-intro');
     document.body.dataset.captureState = 'capturing'; $('#capture-label').hidden = false;
@@ -841,6 +976,7 @@ async function beginCapture() {
     await completeSelection([0,1,2,3]);
   } catch (error) {
     if (id !== run && !(screen === 'processing' && run === id+1)) return;
+    remoteCamera.cancelPendingLiveGate('capture-error');
     remoteCamera.setCaptureActive(false);
     timelapse?.cancel(); timelapse = null; videoProcessing = false;
     state.shots.forEach(shot => { shot.width = 0; });state.shots = [];
@@ -1036,6 +1172,7 @@ async function completeSelection(indices){
 async function abortCapture() {
   if (screen !== 'camera' || !capturing) return;
   ++run; capturing = false; readyForCapture = false;
+  remoteCamera.cancelPendingLiveGate('abort');
   remoteCamera.setCaptureActive(false);
   timelapse?.cancel(); timelapse = null;
   state.shots.forEach(shot=>shot.width=0); state.shots=[];
@@ -1395,6 +1532,8 @@ $('#next-team').addEventListener('click', () => {
 });
 function resetSession() {
   clearTimeout(previewTimer); clearTimeout(idleTimer); idleDeadline=0;
+  clearTimeout(welcomeRemoteIdleTimer); welcomeRemoteIdleTimer = 0; welcomeRemoteIdleDeadline = 0; welcomeRemoteSuspended = false;
+  remoteCamera.cancelPendingLiveGate('reset');
   stepTimer.stop(); stepTransitionToken++; completingSelection = false;
   slotSwapper?.cancelPending();
   printStage?.setActive(false);
@@ -1433,8 +1572,10 @@ document.addEventListener('visibilitychange', () => {
     clearTimeout(remoteExpiryHudTimer);
     remoteExpiryHudTimer = 0;
   } else {
+    remoteCamera.checkExpiryNow();
     if (screen === 'camera') keepAwake();
     syncIdle(false);
+    syncWelcomeRemoteIdle(false);
     syncRemoteExpiryHud();
     if ($('#settings-dialog')?.open) renderRemoteUI(remoteCamera.getState());
   }
@@ -1448,6 +1589,7 @@ window.addEventListener('pagehide', () => {
   uploadQueue?.dispose();
   clearInterval(remoteExpiryTimer);
   clearTimeout(remoteExpiryHudTimer);
+  clearTimeout(welcomeRemoteIdleTimer);
   if (remoteCamera.getState().roomId) remoteCamera.disconnect({ notifyServer: true, keepalive: true });
 });
 window.addEventListener('resize', () => {
@@ -1834,10 +1976,12 @@ $('#ops-retry-archives').addEventListener('click', async () => {
 });
 
 function settingsTab(tab) {
+  activeSettingsTab = tab;
   document.querySelectorAll('[data-settings-tab]').forEach(button => button.setAttribute('aria-selected',String(button.dataset.settingsTab === tab)));
   document.querySelectorAll('[data-settings-panel]').forEach(panel => { panel.hidden = panel.dataset.settingsPanel !== tab; });
   if (tab === 'remote') renderRemoteUI(remoteCamera.getState());
   if (tab === 'ops') { loadOpsStats({ force: false }); renderQueueOps(); }
+  syncRemotePower();
 }
 document.querySelectorAll('[data-settings-tab]').forEach(button => button.addEventListener('click', () => settingsTab(button.dataset.settingsTab)));
 $('#settings-dialog').addEventListener('close', () => {
@@ -1851,6 +1995,8 @@ $('#settings-dialog').addEventListener('close', () => {
     }
   }
   syncIdle();
+  syncRemotePower('settings-close');
+  syncWelcomeRemoteIdle(true);
   if (cameraSourceChangedInDialog && screen === 'camera' && !capturing && !preparing) {
     cameraSourceChangedInDialog = false;
     prepareCapture();
@@ -1898,6 +2044,7 @@ function openSettings() {
   $('#setting-mirror').value = String(draft.mirror);
   $('#setting-fill-light').value = String(!!draft.fillLight);
   $('#setting-capture-mode').value=draft.captureMode;$('#setting-test-mode').value=String(!!draft.testMode);
+  if ($('#setting-remote-idle-off')) $('#setting-remote-idle-off').value = String(draft.remoteIdleAutoOff !== false);
   $('#team-count').textContent=`오늘/누적 이용 팀 수: ${draft.totalTeams||0}팀`;
   $('#booth-pin').value = '';
   $('#settings-error').hidden = true; $('#pair-error').hidden = true; $('#remote-error').hidden = true;
@@ -1910,6 +2057,8 @@ function openSettings() {
   delete document.body.dataset.printStageVisible;
   $('#settings-dialog').showModal();
   syncIdle();
+  syncWelcomeRemoteIdle(false);
+  syncRemotePower('settings-open');
   $('#settings-title').focus({preventScroll:true});
   refreshSession().catch(error => { $('#pair-status').textContent = error.message; });
 }
@@ -1962,7 +2111,19 @@ $('#unpair-button').addEventListener('click', async () => {
 $('#setting-camera-source').addEventListener('change', event => {
   setCameraSource(event.target.value);
   cameraSourceChangedInDialog = true;
+  if (event.target.value === 'local') welcomeRemoteSuspended = false;
+  syncRemotePower('source-switch');
+  syncWelcomeRemoteIdle(true);
   renderRemoteUI(remoteCamera.getState());
+});
+$('#setting-remote-idle-off')?.addEventListener('change', event => {
+  if (draft) draft.remoteIdleAutoOff = event.target.value !== 'false';
+  settings.remoteIdleAutoOff = event.target.value !== 'false';
+  if (!settings.remoteIdleAutoOff && welcomeRemoteSuspended) {
+    welcomeRemoteSuspended = false;
+    syncRemotePower('idle-off-disabled');
+  }
+  syncWelcomeRemoteIdle(true);
 });
 $('#remote-create').addEventListener('click', async () => {
   $('#remote-error').hidden = true;
@@ -2070,7 +2231,7 @@ $('#settings-form').addEventListener('submit', async event => {
   event.preventDefault();
   // Enter in the PIN field pairs, rather than silently closing the form.
   if (document.activeElement === $('#booth-pin')) { $('#pair-button').click(); return; }
-  const next = { ...draft, school: $('#setting-school').value.trim().replace(/^haegang high school$/i,'Haegang High School'), countdown: 5, mirror: $('#setting-mirror').value === 'true', fillLight: $('#setting-fill-light').value === 'true',captureMode:$('#setting-capture-mode').value,testMode:$('#setting-test-mode').value==='true' };
+  const next = { ...draft, school: $('#setting-school').value.trim().replace(/^haegang high school$/i,'Haegang High School'), countdown: 5, mirror: $('#setting-mirror').value === 'true', fillLight: $('#setting-fill-light').value === 'true',captureMode:$('#setting-capture-mode').value,testMode:$('#setting-test-mode').value==='true', remoteIdleAutoOff: $('#setting-remote-idle-off') ? $('#setting-remote-idle-off').value !== 'false' : settings.remoteIdleAutoOff !== false };
   try {
     await writeFrames(next.customFrames);await writeSettings(next);next.customFrames=await readFrames();settings = next; framesRevision++;
     document.body.dataset.fillLight = String(!!settings.fillLight);

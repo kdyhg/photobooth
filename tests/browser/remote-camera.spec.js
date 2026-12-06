@@ -178,16 +178,19 @@ test('remote iPhone WebRTC stream feeds iPad filters, capture, timelapse, QR pic
     expect(meta.videoStatus).toBe('ready');
   }
 
-  // Next-team reset must preserve the remote WebRTC connection without requiring a new QR.
+  // Next-team reset must preserve the remote WebRTC connection (entering low-power standby) without requiring a new QR or re-calling getUserMedia.
   await page.locator('#next-team').click();
   await expect(page.locator('#welcome-screen')).toBeVisible();
-  await expect(phone.locator('#sender-badge')).toHaveText('송출 중');
+  await expect(phone.locator('#sender-badge')).toHaveText('저전력 대기', { timeout: 10000 });
+  expect(await phone.evaluate(() => window.__senderCameraCalls)).toBe(1);
   expect(await page.evaluate(() => window.__cameraCalls)).toBe(0);
 
-  // Team 2 immediately gets live remote camera preview without re-pairing.
+  // Team 2 immediately upgrades back to live remote camera preview without re-pairing or re-acquiring getUserMedia.
   await design(page, 'grid');
+  await expect(phone.locator('#sender-badge')).toHaveText('송출 중', { timeout: 10000 });
   await chooseCamera(page);
   await expect(page.locator('#camera-source-badge')).toBeVisible();
+  expect(await phone.evaluate(() => window.__senderCameraCalls)).toBe(1);
   expect(await page.evaluate(() => window.__cameraCalls)).toBe(0);
 
   await phone.close();
