@@ -8,6 +8,23 @@ const CONNECT_TIMEOUT_MS = 16000;
 const RECONNECT_TIMEOUT_MS = 10000;
 const MAX_SIGNAL_ERRORS = 4;
 const MAX_BACKOFF_MS = 8000;
+const MAX_TIMEOUT_MS = 2147483647;
+const POWER_PROTOCOL_VERSION = 1;
+
+const LIVE_PROFILE = Object.freeze({
+  maxFramerate: 30,
+  maxBitrate: 4500000,
+  scaleResolutionDownBy: 1,
+  previewMode: 'live'
+});
+
+const STANDBY_LOW_PROFILE = Object.freeze({
+  maxFramerate: 4,
+  maxBitrate: 450000,
+  scaleResolutionDownBy: 2,
+  previewMode: 'paused-dim'
+});
+
 const TERMINAL_ERROR_CODES = new Set([
   'BLOB_STORE_SUSPENDED',
   'BLOB_ACCESS_DENIED',
@@ -33,6 +50,10 @@ function retryDelayMs(response, attempt) {
 
 const preview = $('#sender-preview');
 const placeholder = $('#sender-placeholder');
+const standbyVeil = $('#sender-standby-veil');
+const standbyTitle = $('#sender-standby-title');
+const standbyDetail = $('#sender-standby-detail');
+const previewPlayBtn = $('#sender-preview-play');
 const badge = $('#sender-badge');
 const metrics = $('#sender-metrics');
 const statusEl = $('#sender-status');
@@ -40,6 +61,7 @@ const diagEl = $('#sender-diag');
 const errorEl = $('#sender-error');
 const hintEl = $('#sender-network-hint');
 const startBtn = $('#sender-start');
+const resumeBtn = $('#sender-resume');
 const retryBtn = $('#sender-retry');
 const stopBtn = $('#sender-stop');
 const wakeLockEl = $('#sender-wakelock');
@@ -47,11 +69,15 @@ const wakeLockEl = $('#sender-wakelock');
 let roomId = '';
 let senderToken = '';
 let senderSessionToken = '';
+let roomExpiresAt = 0;
+let roomExpiryTimer = null;
 let iceServers = [];
 let hasStun = false;
 let hasTurn = false;
 let stream = null;
+const ownedTracks = new Set();
 let pc = null;
+let videoRtpSender = null;
 let controlChannel = null;
 let dcHandshaked = false;
 let wakeLock = null;
@@ -66,11 +92,30 @@ let stoppedByRemote = false;
 let autoRestarted = false;
 let msgCounter = 0;
 let currentGen = 0;
+let connectionEpoch = 0;
 let pendingOut = [];
 let flushing = false;
 let pendingRemoteIce = [];
 let consecutiveSignalErrors = 0;
 let encodingApplied = false;
+
+// Power control state (separate from SDP negotiation currentGen).
+let powerMode = 'live'; // 'live' | 'standbyLow' | 'suspended' | 'resuming' | 'resume-required'
+let appliedEncodingLayer = 'noop'; // 'params+preview' | 'preview-only' | 'sensor-stopped' | 'noop' | 'failed'
+let lowEncodingApplied = false;
+let encodingParamsSupported = true;
+let intentionalTrackStop = false;
+let previewPlayError = '';
+let lastReceivedPowerSeq = 0;
+let lastCompletedPowerSeq = 0;
+let lastCompletedPowerAck = null;
+let latestPowerCmd = null;
+let powerApplying = false;
+let lastHostDesiredMode = 'live';
+let lastHostDesiredProfile = null;
+let manualResuming = false;
+let pendingRenegotiationResolve = null;
+let baselineCapture = { width: 0, height: 0, fps: 0, facingMode: 'environment' };
 
 let diag = {
   signalingStage: 'idle',
@@ -79,6 +124,100 @@ let diag = {
   localTypes: new Set(),
   remoteTypes: new Set()
 };
+
+function isRoomExpired(nowMs = Date.now()) {
+  return roomExpiresAt > 0 && nowMs >= roomExpiresAt;
+}
+
+function clearRoomExpiryTimer() {
+  clearTimeout(roomExpiryTimer);
+  roomExpiryTimer = null;
+}
+
+function scheduleRoomExpiryTimer() {
+  clearRoomExpiryTimer();
+  if (!active || !roomExpiresAt) return;
+  const remaining = roomExpiresAt - Date.now();
+  if (remaining <= 0) {
+    handleSessionGone({ code: 'EXPIRED' });
+    return;
+  }
+  const wait = Math.min(remaining + 100, MAX_TIMEOUT_MS);
+  roomExpiryTimer = setTimeout(() => {
+    roomExpiryTimer = null;
+    if (!active) return;
+    if (isRoomExpired()) handleSessionGone({ code: 'EXPIRED' });
+    else scheduleRoomExpiryTimer();
+  }, wait);
+}
+
+function detectSenderCapabilities() {
+  const senderProto = typeof window.RTCRtpSender === 'function' ? window.RTCRtpSender.prototype : null;
+  const canParams = Boolean(
+    senderProto &&
+    typeof senderProto.getParameters === 'function' &&
+    typeof senderProto.setParameters === 'function'
+  );
+  const canReplace = Boolean(senderProto && typeof senderProto.replaceTrack === 'function');
+  return {
+    powerControl: POWER_PROTOCOL_VERSION,
+    setParameters: canParams,
+    replaceTrack: canReplace,
+    previewPause: true,
+    autoSuspend: canReplace
+  };
+}
+
+function getLiveVideoTrack() {
+  const track = stream?.getVideoTracks?.()[0];
+  return track && track.readyState === 'live' ? track : null;
+}
+
+function getTrackState() {
+  const track = stream?.getVideoTracks?.()[0];
+  if (!track) return 'none';
+  return track.readyState || 'none';
+}
+
+function readEncodingSummary() {
+  try {
+    const params = videoRtpSender?.getParameters?.();
+    const enc = params?.encodings?.[0];
+    if (!enc) return { encodingActive: false, maxFramerate: null, maxBitrate: null, scaleResolutionDownBy: null };
+    return {
+      encodingActive: enc.active !== false,
+      maxFramerate: Number.isFinite(enc.maxFramerate) ? enc.maxFramerate : null,
+      maxBitrate: Number.isFinite(enc.maxBitrate) ? enc.maxBitrate : null,
+      scaleResolutionDownBy: Number.isFinite(enc.scaleResolutionDownBy) ? enc.scaleResolutionDownBy : null
+    };
+  } catch {
+    return { encodingActive: false, maxFramerate: null, maxBitrate: null, scaleResolutionDownBy: null };
+  }
+}
+
+function readActualSenderState() {
+  const track = getLiveVideoTrack();
+  const settings = track?.getSettings?.() || {};
+  const enc = readEncodingSummary();
+  const width = track ? (settings.width || preview.videoWidth || baselineCapture.width || 0) : 0;
+  const height = track ? (settings.height || preview.videoHeight || baselineCapture.height || 0) : 0;
+  const fps = track && Number.isFinite(settings.frameRate) ? Math.round(settings.frameRate) : 0;
+  return {
+    width,
+    height,
+    fps,
+    facingMode: settings.facingMode || baselineCapture.facingMode || 'environment',
+    baselineWidth: baselineCapture.width || width,
+    baselineHeight: baselineCapture.height || height,
+    baselineFps: baselineCapture.fps || fps || 30,
+    trackState: track ? track.readyState : (powerMode === 'suspended' ? 'ended' : getTrackState()),
+    trackEnabled: Boolean(track && track.enabled),
+    trackMuted: Boolean(track && track.muted),
+    previewPaused: Boolean(preview.paused || !preview.srcObject),
+    ...(previewPlayError ? { previewPlayError } : {}),
+    ...enc
+  };
+}
 
 function classifyCandidate(candidateStr) {
   if (typeof candidateStr !== 'string' || !candidateStr) return null;
@@ -207,6 +346,39 @@ function parseFragment() {
   return true;
 }
 
+function syncStandbyOverlay() {
+  const mode = active ? powerMode : 'idle';
+  document.body.dataset.powerMode = mode;
+  if (!standbyVeil) return;
+  if (!active || mode === 'live') {
+    standbyVeil.hidden = true;
+    standbyTitle.textContent = '';
+    standbyDetail.textContent = '';
+    if (previewPlayBtn) previewPlayBtn.hidden = !(active && mode === 'live' && previewPlayError && getLiveVideoTrack());
+    return;
+  }
+  if (previewPlayBtn) previewPlayBtn.hidden = true;
+  if (mode === 'standbyLow') {
+    standbyTitle.textContent = '저전력 대기 중';
+    standbyDetail.textContent = '미리보기 일시정지 · 전송 화질 절전 중 (카메라 센서는 켜져 있으며 촬영 시 원래 화질로 자동 복귀해요)';
+    standbyVeil.hidden = false;
+  } else if (mode === 'suspended') {
+    standbyTitle.textContent = '카메라 자동 꺼짐 (절전)';
+    standbyDetail.textContent = '메인 화면 2분 무입력으로 후면 카메라를 껐어요. 아이패드에서 시작하면 자동으로 다시 준비해요.';
+    standbyVeil.hidden = false;
+  } else if (mode === 'resuming') {
+    standbyTitle.textContent = '카메라 다시 켜는 중';
+    standbyDetail.textContent = '아이패드에서 촬영 준비를 요청해 후면 카메라를 다시 켜고 있어요.';
+    standbyVeil.hidden = false;
+  } else if (mode === 'resume-required') {
+    standbyTitle.textContent = '카메라 재시작 필요';
+    standbyDetail.textContent = '자동 재시작이 제한되었어요. 아래 ‘후면 카메라 다시 켜기’ 버튼을 눌러 주세요.';
+    standbyVeil.hidden = false;
+  } else {
+    standbyVeil.hidden = true;
+  }
+}
+
 function setState(state, label, statusText, { error = '', hint = '' } = {}) {
   badge.dataset.state = state;
   badge.textContent = label;
@@ -215,17 +387,26 @@ function setState(state, label, statusText, { error = '', hint = '' } = {}) {
   errorEl.hidden = !error;
   hintEl.textContent = hint;
   hintEl.hidden = !hint;
-  const streaming = ['starting', 'connecting', 'streaming', 'reconnecting'].includes(state);
-  startBtn.hidden = streaming || state === 'invalid' || state === 'expired' || state === 'error' || state === 'stopped';
-  retryBtn.hidden = !(['error', 'stopped'].includes(state) && !stoppedByRemote && !!roomId && !!senderToken);
-  stopBtn.hidden = !streaming;
-  placeholder.hidden = !!(stream && stream.active && preview.srcObject);
+  const connectedFlow = ['starting', 'connecting', 'streaming', 'reconnecting', 'standby-low', 'suspended', 'resuming'].includes(state);
+  const needsManualResume = active && powerMode === 'resume-required' && !stoppedByRemote && !isRoomExpired();
+  startBtn.hidden = connectedFlow || needsManualResume || state === 'invalid' || state === 'expired' || state === 'error' || state === 'stopped';
+  if (resumeBtn) resumeBtn.hidden = !needsManualResume;
+  retryBtn.hidden = !(!needsManualResume && ['error', 'stopped'].includes(state) && !stoppedByRemote && !!roomId && !!senderToken && !isRoomExpired());
+  stopBtn.hidden = !(connectedFlow || needsManualResume);
+  const hasLiveOrStandby = active && (powerMode === 'standbyLow' || powerMode === 'suspended' || powerMode === 'resuming' || powerMode === 'resume-required' || Boolean(stream && stream.active && preview.srcObject));
+  placeholder.hidden = hasLiveOrStandby;
+  syncStandbyOverlay();
   renderDiagnostics();
 }
 
 function updateMetrics() {
-  const track = stream?.getVideoTracks?.()[0];
-  if (!track || track.readyState !== 'live') {
+  if (active && powerMode === 'suspended') {
+    metrics.textContent = '센서 꺼짐 · 연결 유지';
+    metrics.hidden = false;
+    return;
+  }
+  const track = getLiveVideoTrack();
+  if (!track) {
     metrics.hidden = true;
     metrics.textContent = '';
     return;
@@ -234,10 +415,25 @@ function updateMetrics() {
   const width = settings.width || preview.videoWidth;
   const height = settings.height || preview.videoHeight;
   const fps = settings.frameRate ? Math.round(settings.frameRate) : null;
+  if (width && height && powerMode === 'live') {
+    baselineCapture = {
+      width,
+      height,
+      fps: fps || baselineCapture.fps || 30,
+      facingMode: settings.facingMode || baselineCapture.facingMode || 'environment'
+    };
+  }
   const parts = [];
-  if (width && height) parts.push(`${width}×${height}`);
-  if (fps) parts.push(`${fps}fps`);
-  parts.push('무음');
+  if (powerMode === 'standbyLow') {
+    const enc = readEncodingSummary();
+    parts.push('저전력 송출');
+    if (enc.maxFramerate) parts.push(`≤${Math.round(enc.maxFramerate)}fps`);
+    parts.push('미리보기 정지');
+  } else {
+    if (width && height) parts.push(`${width}×${height}`);
+    if (fps) parts.push(`${fps}fps`);
+    parts.push('무음');
+  }
   metrics.textContent = parts.join(' · ');
   metrics.hidden = false;
 }
@@ -280,9 +476,30 @@ function releaseWakeLock() {
   if ('wakeLock' in navigator) wakeLockEl.textContent = '화면 켜짐 유지: 중지됨.';
 }
 
+function stopStreamTracks(targetStream) {
+  if (!targetStream) return;
+  for (const track of targetStream.getTracks()) {
+    track.onended = null;
+    track.onmute = null;
+    track.onunmute = null;
+    try { track.stop(); } catch { /* Ignore. */ }
+    ownedTracks.delete(track);
+  }
+}
+
+function stopAllOwnedTracks() {
+  for (const track of [...ownedTracks]) {
+    track.onended = null;
+    track.onmute = null;
+    track.onunmute = null;
+    try { track.stop(); } catch { /* Ignore. */ }
+    ownedTracks.delete(track);
+  }
+}
+
 async function acquireRearCamera() {
-  if (!window.isSecureContext) throw new Error('카메라를 사용하려면 HTTPS 주소로 접속해야 해요.');
-  if (!navigator.mediaDevices?.getUserMedia) throw new Error('이 브라우저에서는 카메라 API를 사용할 수 없어요. iOS Safari에서 열어 주세요.');
+  if (!window.isSecureContext) throw Object.assign(new Error('카메라를 사용하려면 HTTPS 주소로 접속해야 해요.'), { code: 'INSECURE_CONTEXT' });
+  if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error('이 브라우저에서는 카메라 API를 사용할 수 없어요. iOS Safari에서 열어 주세요.'), { code: 'UNSUPPORTED' });
   const attempts = [
     { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30, max: 30 } }, audio: false },
     { video: { facingMode: 'environment' }, audio: false },
@@ -293,9 +510,12 @@ async function acquireRearCamera() {
     try {
       const acquired = await navigator.mediaDevices.getUserMedia(constraints);
       // Enforce video-only strictly: never transmit microphone audio.
-      acquired.getAudioTracks().forEach(track => track.stop());
+      acquired.getAudioTracks().forEach(track => { try { track.stop(); } catch { /* Ignore. */ } });
       const videoTrack = acquired.getVideoTracks()[0];
-      if (!videoTrack) throw new Error('후면 카메라 영상 트랙을 찾지 못했어요.');
+      if (!videoTrack) {
+        stopStreamTracks(acquired);
+        throw Object.assign(new Error('후면 카메라 영상 트랙을 찾지 못했어요.'), { code: 'NO_VIDEO_TRACK' });
+      }
       try { if ('contentHint' in videoTrack) videoTrack.contentHint = 'motion'; } catch { /* Optional hint. */ }
       return acquired;
     } catch (error) {
@@ -303,7 +523,32 @@ async function acquireRearCamera() {
       if (error?.name !== 'OverconstrainedError') break;
     }
   }
-  throw new Error(cameraErrorMessage(lastError));
+  const err = new Error(cameraErrorMessage(lastError));
+  err.name = lastError?.name || 'CameraError';
+  err.code = lastError?.name === 'NotAllowedError' ? 'NOT_ALLOWED' : 'GET_USER_MEDIA_FAILED';
+  throw err;
+}
+
+function bindLocalTrackHandlers(videoTrack) {
+  if (!videoTrack) return;
+  ownedTracks.add(videoTrack);
+  videoTrack.onended = () => {
+    ownedTracks.delete(videoTrack);
+    if (!active || intentionalTrackStop || powerMode === 'suspended') return;
+    teardown({ notifyBye: true });
+    setState('stopped', '카메라 중지됨', '기기에서 카메라 입력이 종료되었어요.', { error: '다시 연결 시도를 눌러 카메라를 켜 주세요.' });
+  };
+  videoTrack.onmute = () => {
+    if (active && !intentionalTrackStop && powerMode !== 'suspended') {
+      queueSignal('status', { state: 'muted' });
+    }
+  };
+  videoTrack.onunmute = () => {
+    if (active && powerMode !== 'suspended') {
+      updateMetrics();
+      queueSignal('status', { state: powerMode === 'standbyLow' ? 'standbyLow' : 'streaming' });
+    }
+  };
 }
 
 function nextClientId() {
@@ -324,20 +569,30 @@ function sendControl(type, payload = {}) {
   }
 }
 
+function sendRawControl(obj) {
+  if (!controlChannel || controlChannel.readyState !== 'open') return false;
+  try {
+    controlChannel.send(JSON.stringify(obj));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function pausePollingOnly() {
   clearTimeout(pollTimer); pollTimer = null;
   pollController?.abort(); pollController = null;
 }
 
 function maybePausePolling() {
-  if (active && isPeerConnected() && isControlChannelReady()) {
+  if (active && isPeerConnected() && isControlChannelReady() && !pendingRenegotiationResolve) {
     pausePollingOnly();
   }
 }
 
 function ensurePolling() {
   if (!active || !roomId || !senderSessionToken) return;
-  if (isPeerConnected() && isControlChannelReady()) return;
+  if (isPeerConnected() && isControlChannelReady() && !pendingRenegotiationResolve) return;
   if (!pollTimer && !pollController) pollLoop();
 }
 
@@ -371,9 +626,7 @@ function handleAuthFailure() {
 
 function handleSignalingError(detail) {
   diag.signalingStage = 'error';
-  closePeer();
-  stopPolling();
-  active = false;
+  teardown({ notifyBye: false });
   setState('error', '신호 오류', '아이패드와 연결 신호를 주고받지 못했어요.', {
     error: detail || '네트워크 상태를 확인한 뒤 다시 연결 시도를 눌러 주세요.'
   });
@@ -443,12 +696,37 @@ function handleSessionGone(body = {}) {
   );
 }
 
+function resetPowerStateForNewPeer() {
+  powerMode = getLiveVideoTrack() ? 'live' : 'suspended';
+  appliedEncodingLayer = 'noop';
+  lowEncodingApplied = false;
+  previewPlayError = '';
+  lastReceivedPowerSeq = 0;
+  lastCompletedPowerSeq = 0;
+  lastCompletedPowerAck = null;
+  latestPowerCmd = null;
+  powerApplying = false;
+  lastHostDesiredMode = 'live';
+  lastHostDesiredProfile = null;
+  if (pendingRenegotiationResolve) {
+    const reject = pendingRenegotiationResolve.reject;
+    pendingRenegotiationResolve = null;
+    reject?.(new Error('연결이 새로 시작되어 재협상이 취소되었어요.'));
+  }
+}
+
 function closePeer({ deferCloseMs = 0 } = {}) {
   clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
   clearTimeout(reconnectTimer); reconnectTimer = null;
   pendingRemoteIce = [];
   encodingApplied = false;
   dcHandshaked = false;
+  videoRtpSender = null;
+  if (pendingRenegotiationResolve) {
+    const reject = pendingRenegotiationResolve.reject;
+    pendingRenegotiationResolve = null;
+    reject?.(new Error('연결이 닫혔어요.'));
+  }
   if (controlChannel) {
     controlChannel.onopen = null;
     controlChannel.onmessage = null;
@@ -474,18 +752,21 @@ function closePeer({ deferCloseMs = 0 } = {}) {
   }
 }
 
-function stopLocalStream() {
-  if (stream) {
-    stream.getTracks().forEach(track => {
-      track.onended = null;
-      track.onmute = null;
-      track.onunmute = null;
-      try { track.stop(); } catch { /* Ignore. */ }
-    });
-    stream = null;
+function stopLocalStream({ intentional = false } = {}) {
+  const prevIntentional = intentionalTrackStop;
+  if (intentional) intentionalTrackStop = true;
+  try {
+    if (stream) {
+      stopStreamTracks(stream);
+      stream = null;
+    }
+    stopAllOwnedTracks();
+    preview.pause();
+    preview.srcObject = null;
+    previewPlayError = '';
+  } finally {
+    intentionalTrackStop = prevIntentional;
   }
-  preview.pause();
-  preview.srcObject = null;
   updateMetrics();
 }
 
@@ -498,6 +779,9 @@ function stopPolling() {
 
 function teardown({ notifyBye = false, keepalive = false } = {}) {
   active = false;
+  clearRoomExpiryTimer();
+  latestPowerCmd = null;
+  powerApplying = false;
   const byeRoom = roomId;
   const byeToken = senderSessionToken;
   let sentDcBye = false;
@@ -509,7 +793,10 @@ function teardown({ notifyBye = false, keepalive = false } = {}) {
   }
   stopPolling();
   closePeer({ deferCloseMs: sentDcBye ? 80 : 0 });
-  stopLocalStream();
+  stopLocalStream({ intentional: true });
+  powerMode = 'live';
+  appliedEncodingLayer = 'noop';
+  lowEncodingApplied = false;
   releaseWakeLock();
   if (notifyBye && !sentDcBye && byeRoom && byeToken) {
     fetch(`/api/camera/rooms/${byeRoom}/signals`, {
@@ -532,9 +819,7 @@ function scheduleConnectTimeout(timeoutMs = CONNECT_TIMEOUT_MS) {
     if (!active || !pc) return;
     if (isPeerConnected()) return;
     const diagnosis = diagnoseConnectionFailure();
-    closePeer();
-    stopPolling();
-    active = false;
+    teardown({ notifyBye: false });
     setState('error', '연결 시간 초과', '아이패드와 시간 내에 연결되지 않았어요.', diagnosis);
   }, timeoutMs);
 }
@@ -567,18 +852,505 @@ function waitInitialGathering(peer, maxMs = GATHER_WAIT_MS) {
   });
 }
 
+function normalizePositive(value, fallback, min = 1) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= min ? n : fallback;
+}
+
+async function applySenderEncodingProfile(mode, profile = {}) {
+  const sender = videoRtpSender || pc?.getSenders?.().find(s => s.track?.kind === 'video');
+  if (!sender || typeof sender.getParameters !== 'function' || typeof sender.setParameters !== 'function') {
+    encodingParamsSupported = false;
+    return { ok: false, unsupported: true, errorCode: 'PARAMS_UNSUPPORTED', error: '브라우저가 송출 파라미터 제어를 지원하지 않아요.' };
+  }
+  const target = mode === 'standbyLow'
+    ? {
+        maxFramerate: normalizePositive(profile.maxFramerate, STANDBY_LOW_PROFILE.maxFramerate, 1),
+        maxBitrate: normalizePositive(profile.maxBitrate, STANDBY_LOW_PROFILE.maxBitrate, 50000),
+        scaleResolutionDownBy: normalizePositive(profile.scaleResolutionDownBy, STANDBY_LOW_PROFILE.scaleResolutionDownBy, 1)
+      }
+    : {
+        maxFramerate: normalizePositive(profile.maxFramerate, LIVE_PROFILE.maxFramerate, 1),
+        maxBitrate: normalizePositive(profile.maxBitrate, LIVE_PROFILE.maxBitrate, 500000),
+        scaleResolutionDownBy: 1
+      };
+
+  const variants = mode === 'standbyLow'
+    ? [
+        { ...target, degradationPreference: 'balanced' },
+        target,
+        { maxFramerate: target.maxFramerate, maxBitrate: target.maxBitrate },
+        { maxBitrate: target.maxBitrate }
+      ]
+    : [
+        { ...target, degradationPreference: 'maintain-resolution' },
+        target
+      ];
+
+  let lastError = null;
+  for (const variant of variants) {
+    try {
+      const params = sender.getParameters();
+      if (!params || !Array.isArray(params.encodings) || !params.encodings.length) {
+        encodingParamsSupported = false;
+        return { ok: false, unsupported: true, errorCode: 'PARAMS_UNSUPPORTED', error: '송출 인코딩 슬롯을 찾지 못했어요.' };
+      }
+      if (variant.degradationPreference !== undefined) {
+        params.degradationPreference = variant.degradationPreference;
+      }
+      const enc = params.encodings[0];
+      enc.active = true;
+      if (variant.maxFramerate !== undefined) enc.maxFramerate = variant.maxFramerate;
+      else delete enc.maxFramerate;
+      if (variant.maxBitrate !== undefined) enc.maxBitrate = variant.maxBitrate;
+      else delete enc.maxBitrate;
+      if (variant.scaleResolutionDownBy !== undefined) enc.scaleResolutionDownBy = variant.scaleResolutionDownBy;
+      else enc.scaleResolutionDownBy = 1;
+
+      await sender.setParameters(params);
+      const readback = sender.getParameters()?.encodings?.[0] || {};
+      if (mode === 'live') {
+        const scaleOk = readback.scaleResolutionDownBy === undefined || readback.scaleResolutionDownBy <= 1.05;
+        const fpsOk = readback.maxFramerate === undefined || readback.maxFramerate >= Math.min(20, target.maxFramerate);
+        const bitrateOk = readback.maxBitrate === undefined || readback.maxBitrate >= Math.min(2000000, target.maxBitrate);
+        if (!scaleOk || !fpsOk || !bitrateOk || readback.active === false) {
+          throw new Error('고화질 송출 파라미터 복구 검증에 실패했어요.');
+        }
+        lowEncodingApplied = false;
+        encodingApplied = true;
+        return { ok: true, readback };
+      }
+      const lowApplied =
+        (readback.maxBitrate !== undefined && readback.maxBitrate <= target.maxBitrate + 50000) ||
+        (readback.maxFramerate !== undefined && readback.maxFramerate <= target.maxFramerate + 2) ||
+        (readback.scaleResolutionDownBy !== undefined && readback.scaleResolutionDownBy > 1.2);
+      if (lowApplied) {
+        lowEncodingApplied = true;
+        return { ok: true, readback };
+      }
+      lastError = new Error('저전력 송출 파라미터가 반영되지 않았어요.');
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  return {
+    ok: false,
+    unsupported: false,
+    errorCode: 'PARAMS_REJECTED',
+    error: lastError?.message || '송출 파라미터 적용에 실패했어요.'
+  };
+}
+
 async function applyVideoEncodingHint() {
-  if (encodingApplied || !pc) return;
-  encodingApplied = true;
+  if (encodingApplied || !pc || !getLiveVideoTrack()) return;
+  const result = await applySenderEncodingProfile('live', LIVE_PROFILE);
+  if (result.ok) encodingApplied = true;
+}
+
+async function syncLocalPreviewForMode(mode) {
+  previewPlayError = '';
+  if (mode === 'suspended' || mode === 'resuming' || mode === 'resume-required') {
+    preview.pause();
+    if (mode === 'suspended') preview.srcObject = null;
+    syncStandbyOverlay();
+    return;
+  }
+  if (mode === 'standbyLow') {
+    // Pause local DOM video decoding/compositing while keeping the MediaStreamTrack live on RTCRtpSender.
+    preview.pause();
+    syncStandbyOverlay();
+    return;
+  }
+  const track = getLiveVideoTrack();
+  if (!track || !stream) {
+    preview.pause();
+    syncStandbyOverlay();
+    return;
+  }
+  if (preview.srcObject !== stream) preview.srcObject = stream;
+  preview.muted = true;
+  preview.playsInline = true;
+  syncStandbyOverlay();
   try {
-    const rtpSender = pc.getSenders?.().find(s => s.track?.kind === 'video');
-    if (!rtpSender) return;
-    const params = rtpSender.getParameters();
-    if (!params.encodings?.length) return;
-    params.encodings[0].maxFramerate = 30;
-    params.encodings[0].maxBitrate = 4500000;
-    await rtpSender.setParameters(params);
-  } catch { /* Optional encoding hint; Safari may restrict parameters. */ }
+    await preview.play();
+  } catch (error) {
+    // Autoplay rejection on local preview must NOT fail actual WebRTC transmission.
+    previewPlayError = error?.name || 'PlayRejected';
+    syncStandbyOverlay();
+  }
+}
+
+async function renegotiateOnce(expectedEpoch, timeoutMs = RECONNECT_TIMEOUT_MS) {
+  if (!active || !pc || expectedEpoch !== connectionEpoch) {
+    throw Object.assign(new Error('연결 세대가 변경되었어요.'), { code: 'STALE_EPOCH' });
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (pendingRenegotiationResolve?.timer === timer) pendingRenegotiationResolve = null;
+      reject(Object.assign(new Error('카메라 재협상 응답 시간이 초과되었어요.'), { code: 'RENEGOTIATE_TIMEOUT' }));
+    }, timeoutMs);
+    pendingRenegotiationResolve = {
+      timer,
+      resolve: () => { clearTimeout(timer); resolve(); },
+      reject: err => { clearTimeout(timer); reject(err); }
+    };
+    sendRawControl({ type: 'renegotiate-start', epoch: expectedEpoch });
+    ensurePolling();
+    createAndSendOffer({ timeoutMs }).catch(err => {
+      if (pendingRenegotiationResolve?.timer === timer) {
+        pendingRenegotiationResolve = null;
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+  });
+}
+
+async function suspendCameraSensor(cmdEpoch) {
+  if (!active || cmdEpoch !== connectionEpoch || !pc) {
+    return { ok: false, appliedState: 'failed', appliedLayer: 'failed', errorCode: 'STALE_EPOCH', error: '연결이 종료되었어요.' };
+  }
+  if (powerMode === 'suspended' && !getLiveVideoTrack()) {
+    await syncLocalPreviewForMode('suspended');
+    setState('suspended', '카메라 꺼짐', '메인 화면 2분 무입력으로 카메라를 자동으로 껐어요. 다음 팀이 시작하면 자동으로 켜져요.');
+    updateMetrics();
+    return { ok: true, appliedState: 'suspended', appliedLayer: 'sensor-stopped' };
+  }
+  if (!videoRtpSender || typeof videoRtpSender.replaceTrack !== 'function') {
+    return { ok: false, appliedState: 'failed', appliedLayer: 'failed', errorCode: 'REPLACE_TRACK_UNSUPPORTED', error: '브라우저가 트랙 분리를 지원하지 않아요.' };
+  }
+  intentionalTrackStop = true;
+  try {
+    await videoRtpSender.replaceTrack(null);
+    stopLocalStream({ intentional: true });
+    lowEncodingApplied = false;
+    encodingApplied = false;
+    powerMode = 'suspended';
+    appliedEncodingLayer = 'sensor-stopped';
+    await syncLocalPreviewForMode('suspended');
+    setState('suspended', '카메라 꺼짐', '메인 화면 2분 무입력으로 카메라를 자동으로 껐어요. 다음 팀이 시작하면 자동으로 켜져요.');
+    updateMetrics();
+    return { ok: true, appliedState: 'suspended', appliedLayer: 'sensor-stopped' };
+  } catch (error) {
+    return {
+      ok: false,
+      appliedState: 'failed',
+      appliedLayer: 'failed',
+      errorCode: 'SUSPEND_FAILED',
+      error: error?.message || '카메라 절전 종료에 실패했어요.'
+    };
+  } finally {
+    intentionalTrackStop = false;
+  }
+}
+
+async function resumeCameraSensor(targetMode, profile, cmdEpoch) {
+  if (isRoomExpired()) {
+    handleSessionGone({ code: 'EXPIRED' });
+    return { ok: false, appliedState: 'failed', appliedLayer: 'failed', errorCode: 'EXPIRED', error: '연결 세션이 만료되었어요.' };
+  }
+  if (!active || cmdEpoch !== connectionEpoch || !pc) {
+    return { ok: false, appliedState: 'failed', appliedLayer: 'failed', errorCode: 'STALE_EPOCH', error: '연결이 변경되었어요.' };
+  }
+  powerMode = 'resuming';
+  setState('resuming', '카메라 준비 중', '후면 카메라를 다시 켜고 있어요.');
+  updateMetrics();
+
+  let acquired;
+  try {
+    acquired = await acquireRearCamera();
+  } catch (error) {
+    if (active && cmdEpoch === connectionEpoch) {
+      powerMode = 'resume-required';
+      appliedEncodingLayer = 'failed';
+      setState('error', '재시작 필요', '후면 카메라 자동 재시작이 제한되었어요.', {
+        error: error.message || '아래 ‘후면 카메라 다시 켜기’ 버튼을 눌러 카메라를 켜 주세요.'
+      });
+      updateMetrics();
+    }
+    return {
+      ok: false,
+      appliedState: 'failed',
+      appliedLayer: 'failed',
+      errorCode: error?.code || (error?.name === 'NotAllowedError' ? 'NOT_ALLOWED' : 'GET_USER_MEDIA_FAILED'),
+      error: error?.message || '후면 카메라를 자동으로 다시 켜지 못했어요.'
+    };
+  }
+
+  // Guard against race: session stopped, expired, peer replaced, or suspended requested again while getUserMedia was pending.
+  if (!active || cmdEpoch !== connectionEpoch || !pc || isRoomExpired() || latestPowerCmd?.mode === 'suspended') {
+    stopStreamTracks(acquired);
+    if (isRoomExpired()) {
+      handleSessionGone({ code: 'EXPIRED' });
+      return { ok: false, appliedState: 'failed', appliedLayer: 'failed', errorCode: 'EXPIRED', error: '연결 세션이 만료되었어요.' };
+    }
+    return { ok: false, superseded: true, appliedState: 'suspended', appliedLayer: 'sensor-stopped', errorCode: 'SUPERSEDED', error: '새 대기 명령으로 카메라 획득을 취소했어요.' };
+  }
+
+  const videoTrack = acquired.getVideoTracks()[0];
+  try {
+    if (!videoRtpSender || typeof videoRtpSender.replaceTrack !== 'function') {
+      throw Object.assign(new Error('송출 트랙 교체 기능을 사용할 수 없어요.'), { code: 'REPLACE_TRACK_FAILED' });
+    }
+    try {
+      await videoRtpSender.replaceTrack(videoTrack);
+    } catch (replaceErr) {
+      // Bounded single renegotiation when Safari/WebRTC rejects replaceTrack across codec/resolution envelope.
+      if (replaceErr?.name === 'InvalidModificationError' || /renegotiat|modification/i.test(String(replaceErr?.message || ''))) {
+        try { pc.removeTrack(videoRtpSender); } catch { /* Ignore. */ }
+        videoRtpSender = pc.addTrack(videoTrack, acquired);
+        await renegotiateOnce(cmdEpoch, RECONNECT_TIMEOUT_MS);
+      } else {
+        throw Object.assign(replaceErr, { code: 'REPLACE_TRACK_FAILED' });
+      }
+    }
+  } catch (error) {
+    stopStreamTracks(acquired);
+    if (active && cmdEpoch === connectionEpoch) {
+      powerMode = 'resume-required';
+      appliedEncodingLayer = 'failed';
+      setState('error', '재시작 필요', '카메라 영상을 다시 연결하지 못했어요.', {
+        error: '아래 ‘후면 카메라 다시 켜기’ 버튼을 눌러 주세요.'
+      });
+      updateMetrics();
+    }
+    return {
+      ok: false,
+      appliedState: 'failed',
+      appliedLayer: 'failed',
+      errorCode: error?.code || 'REPLACE_TRACK_FAILED',
+      error: error?.message || '카메라 송출 트랙을 다시 연결하지 못했어요.'
+    };
+  }
+
+  // Re-check race after replaceTrack / bounded renegotiation.
+  if (!active || cmdEpoch !== connectionEpoch || !pc || isRoomExpired() || latestPowerCmd?.mode === 'suspended') {
+    intentionalTrackStop = true;
+    try { await videoRtpSender?.replaceTrack?.(null); } catch { /* Ignore. */ }
+    stopStreamTracks(acquired);
+    intentionalTrackStop = false;
+    return { ok: false, superseded: true, appliedState: 'suspended', appliedLayer: 'sensor-stopped', errorCode: 'SUPERSEDED', error: '새 명령으로 취소되었어요.' };
+  }
+
+  stream = acquired;
+  bindLocalTrackHandlers(videoTrack);
+  const encRes = await applySenderEncodingProfile(targetMode, profile);
+  if (targetMode === 'live' && !encRes.ok && encodingParamsSupported) {
+    powerMode = 'resume-required';
+    appliedEncodingLayer = 'failed';
+    setState('error', '재시작 필요', '고화질 송출 설정을 복구하지 못했어요.', {
+      error: '아래 ‘후면 카메라 다시 켜기’ 버튼을 눌러 주세요.'
+    });
+    updateMetrics();
+    return {
+      ok: false,
+      appliedState: 'failed',
+      appliedLayer: 'failed',
+      errorCode: encRes.errorCode || 'PARAMS_REJECTED',
+      error: encRes.error || '고화질 송출 설정 적용에 실패했어요.'
+    };
+  }
+
+  powerMode = targetMode;
+  appliedEncodingLayer = encRes.ok ? 'params+preview' : 'preview-only';
+  await syncLocalPreviewForMode(targetMode);
+  if (targetMode === 'standbyLow') {
+    setState('standby-low', '저전력 대기', '촬영 대기 중이에요. 다음 팀 촬영 준비 시 원래 화질로 자동 복귀해요.');
+  } else {
+    setState('streaming', '송출 중', '아이패드로 후면 카메라 영상을 실시간 전송하고 있어요.');
+  }
+  updateMetrics();
+  return {
+    ok: true,
+    appliedState: targetMode,
+    appliedLayer: appliedEncodingLayer,
+    ...(encRes.ok ? {} : { warning: encRes.errorCode || 'PARAMS_UNSUPPORTED' })
+  };
+}
+
+async function applyPowerCommand(cmd) {
+  const cmdEpoch = cmd.epoch !== undefined ? cmd.epoch : connectionEpoch;
+  if (!active || !pc || cmdEpoch !== connectionEpoch) {
+    return null;
+  }
+  if (isRoomExpired()) {
+    handleSessionGone({ code: 'EXPIRED' });
+    return {
+      type: 'power-ack',
+      epoch: connectionEpoch,
+      gen: currentGen,
+      seq: cmd.seq,
+      teamRun: cmd.teamRun ?? 0,
+      requestedMode: cmd.mode,
+      appliedState: 'failed',
+      appliedLayer: 'failed',
+      ok: false,
+      actualSettings: readActualSenderState(),
+      errorCode: 'EXPIRED',
+      error: '연결 세션 유효 시간(4시간)이 만료되었어요.'
+    };
+  }
+
+  const mode = cmd.mode === 'suspended' ? 'suspended' : cmd.mode === 'standbyLow' ? 'standbyLow' : 'live';
+  const profile = cmd.profile || (mode === 'standbyLow' ? STANDBY_LOW_PROFILE : LIVE_PROFILE);
+  lastHostDesiredMode = mode;
+  lastHostDesiredProfile = profile;
+
+  let outcome;
+  if (mode === 'suspended') {
+    outcome = await suspendCameraSensor(cmdEpoch);
+  } else if (!getLiveVideoTrack()) {
+    outcome = await resumeCameraSensor(mode, profile, cmdEpoch);
+  } else if (mode === 'standbyLow') {
+    const encRes = await applySenderEncodingProfile('standbyLow', profile);
+    powerMode = 'standbyLow';
+    appliedEncodingLayer = encRes.ok ? 'params+preview' : 'preview-only';
+    await syncLocalPreviewForMode('standbyLow');
+    setState('standby-low', '저전력 대기', '촬영 대기 중이에요. 촬영 준비 시 원래 화질로 자동 복귀해요.');
+    updateMetrics();
+    outcome = {
+      ok: true,
+      appliedState: 'standbyLow',
+      appliedLayer: appliedEncodingLayer,
+      ...(encRes.ok ? {} : { warning: encRes.errorCode || 'PARAMS_UNSUPPORTED' })
+    };
+  } else {
+    // mode === 'live' with live track already active
+    if (lowEncodingApplied || !encodingApplied) {
+      const encRes = await applySenderEncodingProfile('live', profile);
+      if (!encRes.ok && lowEncodingApplied) {
+        // Low profile was active and restoring live failed -> MUST NOT pretend success!
+        appliedEncodingLayer = 'failed';
+        setState('error', '화질 복구 실패', '고화질 송출로 복귀하지 못했어요.', {
+          error: encRes.error || '아이패드에서 다시 연결하거나 송출을 재시작해 주세요.'
+        });
+        updateMetrics();
+        outcome = {
+          ok: false,
+          appliedState: 'failed',
+          appliedLayer: 'failed',
+          errorCode: encRes.errorCode || 'PARAMS_REJECTED',
+          error: encRes.error || '고화질 송출 복구에 실패했어요.'
+        };
+      } else {
+        powerMode = 'live';
+        appliedEncodingLayer = encRes.ok ? 'params+preview' : 'preview-only';
+        await syncLocalPreviewForMode('live');
+        setState('streaming', '송출 중', '아이패드로 후면 카메라 영상을 실시간 전송하고 있어요.');
+        updateMetrics();
+        outcome = {
+          ok: true,
+          appliedState: 'live',
+          appliedLayer: appliedEncodingLayer,
+          ...(encRes.ok ? {} : { warning: encRes.errorCode || 'PARAMS_UNSUPPORTED' })
+        };
+      }
+    } else {
+      powerMode = 'live';
+      appliedEncodingLayer = encodingParamsSupported ? 'params+preview' : 'preview-only';
+      await syncLocalPreviewForMode('live');
+      setState('streaming', '송출 중', '아이패드로 후면 카메라 영상을 실시간 전송하고 있어요.');
+      updateMetrics();
+      outcome = {
+        ok: true,
+        appliedState: 'live',
+        appliedLayer: appliedEncodingLayer
+      };
+    }
+  }
+
+  if (!active || cmdEpoch !== connectionEpoch) return null;
+  const ack = {
+    type: 'power-ack',
+    epoch: connectionEpoch,
+    gen: currentGen,
+    seq: cmd.seq,
+    teamRun: cmd.teamRun ?? 0,
+    requestedMode: mode,
+    appliedState: outcome.appliedState,
+    appliedLayer: outcome.appliedLayer,
+    ok: Boolean(outcome.ok),
+    actualSettings: readActualSenderState(),
+    ...(outcome.warning ? { warning: outcome.warning } : {}),
+    ...(outcome.errorCode ? { errorCode: outcome.errorCode } : {}),
+    ...(outcome.error ? { error: outcome.error } : {})
+  };
+  if (!outcome.superseded) {
+    lastCompletedPowerSeq = cmd.seq;
+    lastCompletedPowerAck = ack;
+    sendRawControl(ack);
+  }
+  return ack;
+}
+
+async function drainPowerQueue() {
+  if (powerApplying) return;
+  powerApplying = true;
+  try {
+    while (latestPowerCmd && active && pc) {
+      const next = latestPowerCmd;
+      latestPowerCmd = null;
+      await applyPowerCommand(next);
+    }
+  } finally {
+    powerApplying = false;
+    if (latestPowerCmd && active && pc) {
+      drainPowerQueue();
+    }
+  }
+}
+
+function handlePowerSet(msg) {
+  if (!active || !pc || !msg || typeof msg.seq !== 'number') return;
+  if (msg.epoch !== undefined && msg.epoch !== connectionEpoch) return;
+  if (msg.seq < lastReceivedPowerSeq) return;
+  if (msg.seq === lastCompletedPowerSeq && lastCompletedPowerAck) {
+    sendRawControl(lastCompletedPowerAck);
+    return;
+  }
+  lastReceivedPowerSeq = msg.seq;
+  latestPowerCmd = msg;
+  drainPowerQueue();
+}
+
+async function manualResumeFromUserGesture() {
+  if (manualResuming) return;
+  if (isRoomExpired()) {
+    handleSessionGone({ code: 'EXPIRED' });
+    return;
+  }
+  if (!active || !pc || !isPeerConnected()) {
+    await startStreaming();
+    return;
+  }
+  manualResuming = true;
+  try {
+    await acquireWakeLock();
+    const targetMode = lastHostDesiredMode === 'standbyLow' ? 'standbyLow' : 'live';
+    const profile = lastHostDesiredProfile || (targetMode === 'standbyLow' ? STANDBY_LOW_PROFILE : LIVE_PROFILE);
+    const outcome = await resumeCameraSensor(targetMode, profile, connectionEpoch);
+    if (outcome.ok) {
+      const ack = {
+        type: 'power-ack',
+        epoch: connectionEpoch,
+        gen: currentGen,
+        seq: lastReceivedPowerSeq,
+        teamRun: 0,
+        requestedMode: targetMode,
+        appliedState: outcome.appliedState,
+        appliedLayer: outcome.appliedLayer,
+        ok: true,
+        manualResume: true,
+        actualSettings: readActualSenderState()
+      };
+      lastCompletedPowerSeq = lastReceivedPowerSeq;
+      lastCompletedPowerAck = ack;
+      sendRawControl(ack);
+      queueSignal('status', { state: targetMode === 'standbyLow' ? 'standbyLow' : 'streaming', ...readActualSenderState() });
+    }
+  } finally {
+    manualResuming = false;
+  }
 }
 
 async function createAndSendOffer({ iceRestart = false, timeoutMs = CONNECT_TIMEOUT_MS } = {}) {
@@ -632,8 +1404,11 @@ async function setupPeerConnection({ timeoutMs = CONNECT_TIMEOUT_MS } = {}) {
   if (typeof window.RTCPeerConnection !== 'function') {
     throw new Error('이 브라우저에서는 WebRTC 실시간 카메라 연결을 지원하지 않아요. 최신 iOS Safari를 사용해 주세요.');
   }
-  const videoTrack = stream?.getVideoTracks?.()[0];
-  if (!videoTrack || videoTrack.readyState !== 'live') throw new Error('활성 카메라 영상이 없어요.');
+  const videoTrack = getLiveVideoTrack();
+  if (!videoTrack) throw new Error('활성 카메라 영상이 없어요.');
+
+  connectionEpoch += 1;
+  resetPowerStateForNewPeer();
 
   diag.iceState = 'new';
   diag.connectionState = 'new';
@@ -641,14 +1416,25 @@ async function setupPeerConnection({ timeoutMs = CONNECT_TIMEOUT_MS } = {}) {
   diag.remoteTypes = new Set();
 
   pc = new RTCPeerConnection({ iceServers });
-  pc.addTrack(videoTrack, stream);
+  videoRtpSender = pc.addTrack(videoTrack, stream);
   try {
     const dc = pc.createDataChannel('booth-control', { ordered: true });
     controlChannel = dc;
     dcHandshaked = false;
     dc.onopen = () => {
       if (controlChannel !== dc) return;
-      try { dc.send(JSON.stringify({ type: 'dc-ready', gen: currentGen })); } catch { /* Ignore. */ }
+      try {
+        dc.send(JSON.stringify({
+          type: 'dc-ready',
+          gen: currentGen,
+          epoch: connectionEpoch,
+          protocolVersion: POWER_PROTOCOL_VERSION,
+          capabilities: detectSenderCapabilities(),
+          powerState: powerMode,
+          actualSettings: readActualSenderState(),
+          expiresAt: roomExpiresAt || 0
+        }));
+      } catch { /* Ignore. */ }
     };
     dc.onmessage = event => {
       if (controlChannel !== dc || typeof event.data !== 'string') return;
@@ -657,7 +1443,29 @@ async function setupPeerConnection({ timeoutMs = CONNECT_TIMEOUT_MS } = {}) {
       if (!msg || typeof msg.type !== 'string') return;
       if (msg.type === 'dc-ack') {
         dcHandshaked = dc.readyState === 'open';
+        if (Number(msg.expiresAt) > 0 && (!roomExpiresAt || Number(msg.expiresAt) < roomExpiresAt)) {
+          roomExpiresAt = Number(msg.expiresAt);
+          scheduleRoomExpiryTimer();
+        }
         maybePausePolling();
+        if (msg.desired && typeof msg.desired === 'object' && typeof msg.desired.seq === 'number') {
+          handlePowerSet(msg.desired);
+        }
+        return;
+      }
+      if (msg.type === 'ping') {
+        sendRawControl({
+          type: 'pong',
+          at: msg.at ?? Date.now(),
+          epoch: connectionEpoch,
+          powerState: powerMode,
+          trackState: getTrackState(),
+          hidden: document.hidden
+        });
+        return;
+      }
+      if (msg.type === 'power-set') {
+        handlePowerSet(msg);
         return;
       }
       if (msg.type === 'bye' || msg.type === 'restart') {
@@ -689,8 +1497,14 @@ async function setupPeerConnection({ timeoutMs = CONNECT_TIMEOUT_MS } = {}) {
       clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
       clearTimeout(reconnectTimer); reconnectTimer = null;
       autoRestarted = false;
-      applyVideoEncodingHint();
-      setState('streaming', '송출 중', '아이패드로 후면 카메라 영상을 실시간 전송하고 있어요.');
+      if (powerMode === 'live') {
+        applyVideoEncodingHint();
+        setState('streaming', '송출 중', '아이패드로 후면 카메라 영상을 실시간 전송하고 있어요.');
+      } else if (powerMode === 'standbyLow') {
+        setState('standby-low', '저전력 대기', '촬영 대기 중이에요. 촬영 준비 시 원래 화질로 자동 복귀해요.');
+      } else if (powerMode === 'suspended') {
+        setState('suspended', '카메라 꺼짐', '메인 화면 2분 무입력으로 카메라를 자동으로 껐어요. 다음 팀이 시작하면 자동으로 켜져요.');
+      }
       maybePausePolling();
       return;
     }
@@ -717,9 +1531,7 @@ async function setupPeerConnection({ timeoutMs = CONNECT_TIMEOUT_MS } = {}) {
     if (ice === 'failed' || conn === 'failed') {
       clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
       const diagnosis = diagnoseConnectionFailure();
-      closePeer();
-      stopPolling();
-      active = false;
+      teardown({ notifyBye: false });
       setState('error', '연결 실패', '아이패드와의 영상 연결에 실패했어요.', diagnosis);
     }
   };
@@ -753,25 +1565,37 @@ async function applyRemoteIce(payload) {
 async function handleIncomingMessage(msg) {
   if (!active || !msg) return;
   if (msg.type === 'bye') {
-    handleSessionGone({ code: 'CLOSED' });
+    handleSessionGone({ code: msg.payload?.reason === 'expired' ? 'EXPIRED' : 'CLOSED' });
     return;
   }
   if (msg.type === 'restart') {
-    setState('reconnecting', '재연결 중', '아이패드 요청으로 연결을 다시 맞추고 있어요.');
-    if (!stream?.active || !stream.getVideoTracks().some(t => t.readyState === 'live')) {
-      active = false;
-      stopPolling();
-      closePeer();
-      setState('error', '카메라 재시작 필요', '카메라가 중지되어 있어요.', { error: '아래 ‘다시 연결 시도’ 버튼을 눌러 카메라를 다시 시작해 주세요.' });
+    if (isRoomExpired()) {
+      handleSessionGone({ code: 'EXPIRED' });
       return;
+    }
+    setState('reconnecting', '재연결 중', '아이패드 요청으로 연결을 다시 맞추고 있어요.');
+    if (!getLiveVideoTrack()) {
+      // If sensor was auto-suspended, try re-acquiring automatically before falling back to explicit button.
+      try {
+        stream = await acquireRearCamera();
+        const videoTrack = stream.getVideoTracks()[0];
+        bindLocalTrackHandlers(videoTrack);
+        preview.srcObject = stream;
+        preview.muted = true;
+        preview.playsInline = true;
+        await preview.play().catch(err => { previewPlayError = err?.name || 'PlayRejected'; });
+        updateMetrics();
+      } catch (error) {
+        teardown({ notifyBye: false });
+        setState('error', '카메라 재시작 필요', '카메라가 중지되어 있어요.', { error: error?.message || '아래 ‘다시 연결 시도’ 버튼을 눌러 카메라를 다시 시작해 주세요.' });
+        return;
+      }
     }
     try {
       await setupPeerConnection({ timeoutMs: RECONNECT_TIMEOUT_MS });
       ensurePolling();
     } catch (error) {
-      closePeer();
-      stopPolling();
-      active = false;
+      teardown({ notifyBye: false });
       setState('error', '연결 오류', '재연결에 실패했어요.', { error: error.message });
     }
     return;
@@ -789,10 +1613,18 @@ async function handleIncomingMessage(msg) {
       for (const item of matching) {
         await applyRemoteIce(item.payload);
       }
+      if (pendingRenegotiationResolve) {
+        const resolve = pendingRenegotiationResolve.resolve;
+        pendingRenegotiationResolve = null;
+        resolve();
+      }
       if (isPeerConnected()) {
         clearTimeout(connectTimeoutTimer); connectTimeoutTimer = null;
-        applyVideoEncodingHint();
-        setState('streaming', '송출 중', '아이패드로 후면 카메라 영상을 실시간 전송하고 있어요.');
+        if (powerMode === 'live') {
+          applyVideoEncodingHint();
+          setState('streaming', '송출 중', '아이패드로 후면 카메라 영상을 실시간 전송하고 있어요.');
+        }
+        maybePausePolling();
       }
     }
     return;
@@ -809,7 +1641,7 @@ async function handleIncomingMessage(msg) {
 
 async function pollLoop() {
   if (!active || !roomId || !senderSessionToken) return;
-  if (isPeerConnected() && isControlChannelReady()) return;
+  if (isPeerConnected() && isControlChannelReady() && !pendingRenegotiationResolve) return;
   pollController = new AbortController();
   let lastResponse = null;
   try {
@@ -841,11 +1673,15 @@ async function pollLoop() {
     if (!response.ok) throw new Error(`Poll HTTP ${response.status}`);
     consecutiveSignalErrors = 0;
     const data = await response.json();
+    if (Number(data.expiresAt) > 0 && (!roomExpiresAt || Number(data.expiresAt) < roomExpiresAt)) {
+      roomExpiresAt = Number(data.expiresAt);
+      scheduleRoomExpiryTimer();
+    }
     const messages = Array.isArray(data.messages) ? data.messages : [];
     for (const msg of messages) {
       try {
         await handleIncomingMessage(msg);
-      } catch (msgError) {
+      } catch {
         if (msg.type === 'answer') {
           after = Math.max(after, Number(msg.seq) || 0);
           handleSignalingError('아이패드 연결 응답(SDP)을 처리하지 못했어요. 다시 연결 시도를 눌러 주세요.');
@@ -869,7 +1705,7 @@ async function pollLoop() {
     pollController = null;
   }
   if (!active) return;
-  if (isPeerConnected() && isControlChannelReady()) return;
+  if (isPeerConnected() && isControlChannelReady() && !pendingRenegotiationResolve) return;
   const nextDelay = consecutiveSignalErrors > 0
     ? retryDelayMs(lastResponse, consecutiveSignalErrors)
     : isPeerConnected()
@@ -880,33 +1716,31 @@ async function pollLoop() {
 
 async function startStreaming() {
   if (!roomId || !senderToken || active) return;
+  if (isRoomExpired()) {
+    handleSessionGone({ code: 'EXPIRED' });
+    return;
+  }
   stoppedByRemote = false;
   active = true;
   autoRestarted = false;
   consecutiveSignalErrors = 0;
+  powerMode = 'live';
+  appliedEncodingLayer = 'noop';
+  lowEncodingApplied = false;
+  previewPlayError = '';
   resetDiagnostics('idle');
   setState('starting', '카메라 준비 중', '후면 카메라 권한을 확인하고 있어요.');
   try {
     await acquireWakeLock();
     stream = await acquireRearCamera();
-    if (!active) { stopLocalStream(); return; }
+    if (!active) { stopLocalStream({ intentional: true }); return; }
     preview.srcObject = stream;
     preview.muted = true;
     preview.playsInline = true;
-    await preview.play().catch(() => {});
-    updateMetrics();
+    await preview.play().catch(err => { previewPlayError = err?.name || 'PlayRejected'; });
     const videoTrack = stream.getVideoTracks()[0];
-    videoTrack.onended = () => {
-      if (!active) return;
-      teardown({ notifyBye: true });
-      setState('stopped', '카메라 중지됨', '기기에서 카메라 입력이 종료되었어요.', { error: '다시 연결 시도를 눌러 카메라를 켜 주세요.' });
-    };
-    videoTrack.onmute = () => {
-      if (active) queueSignal('status', { state: 'muted' });
-    };
-    videoTrack.onunmute = () => {
-      if (active) { updateMetrics(); queueSignal('status', { state: 'streaming' }); }
-    };
+    bindLocalTrackHandlers(videoTrack);
+    updateMetrics();
 
     if (!senderSessionToken) {
       setState('connecting', '세션 확인 중', '아이패드 부스 세션에 연결하고 있어요.');
@@ -920,11 +1754,14 @@ async function startStreaming() {
         throw new Error(data.error || '아이패드 연결 세션에 접속하지 못했어요.');
       }
       senderSessionToken = data.senderSessionToken;
+      roomExpiresAt = Number(data.expiresAt) || 0;
       iceServers = Array.isArray(data.iceServers) ? data.iceServers : [];
       hasStun = !!data.hasStun;
       hasTurn = !!data.hasTurn;
     }
 
+    if (!active) return;
+    scheduleRoomExpiryTimer();
     if (!active) return;
     diag.signalingStage = 'joined';
     setState('connecting', '아이패드 연결 중', '아이패드로 영상을 연결하고 있어요. 잠시만 기다려 주세요.');
@@ -944,6 +1781,18 @@ async function startStreaming() {
 
 startBtn.addEventListener('click', startStreaming);
 retryBtn.addEventListener('click', startStreaming);
+resumeBtn?.addEventListener('click', () => {
+  manualResumeFromUserGesture().catch(() => {});
+});
+previewPlayBtn?.addEventListener('click', async () => {
+  previewPlayError = '';
+  try {
+    await preview.play();
+  } catch (err) {
+    previewPlayError = err?.name || 'PlayRejected';
+  }
+  syncStandbyOverlay();
+});
 stopBtn.addEventListener('click', () => {
   teardown({ notifyBye: true });
   setState('stopped', '송출 중지됨', '카메라 송출을 멈췄어요. 같은 세션에서 다시 시작할 수 있어요.');
@@ -955,11 +1804,22 @@ document.addEventListener('visibilitychange', () => {
     queueSignal('status', { state: 'backgrounded' });
     flushSignals();
   } else {
+    if (isRoomExpired()) {
+      handleSessionGone({ code: 'EXPIRED' });
+      return;
+    }
+    scheduleRoomExpiryTimer();
     acquireWakeLock();
-    const live = stream?.active && stream.getVideoTracks().some(track => track.readyState === 'live');
+    if (powerMode === 'suspended' || powerMode === 'resume-required') {
+      queueSignal('status', { state: powerMode === 'suspended' ? 'suspended' : 'resume-required' });
+      return;
+    }
+    const live = Boolean(getLiveVideoTrack());
     if (live) {
-      preview.play().catch(() => {});
-      queueSignal('status', { state: 'streaming' });
+      if (powerMode === 'live') {
+        preview.play().catch(err => { previewPlayError = err?.name || 'PlayRejected'; syncStandbyOverlay(); });
+      }
+      queueSignal('status', { state: powerMode === 'standbyLow' ? 'standbyLow' : 'streaming' });
     } else {
       teardown({ notifyBye: true });
       setState('stopped', '카메라 중지됨', '화면 전환 또는 잠금으로 카메라가 멈췄어요.', { error: '아래 ‘다시 연결 시도’ 버튼을 눌러 주세요.' });

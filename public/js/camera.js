@@ -52,20 +52,35 @@ async function resolveActiveStream() {
   if (state?.status === 'reconnecting') {
     await remoteProvider.reconnect({ timeoutMs: 6000 });
   }
+  const latest = remoteProvider?.getState?.();
   const activeStream = remoteProvider?.getStream?.();
-  if (!remoteProvider?.isStreamHealthy({ strict: false }) || !activeStream) {
+  if (!activeStream || latest?.status !== 'connected') {
+    throw new Error('아이폰 카메라가 연결되어 있지 않아요. 아이폰 화면을 확인하거나 운영 설정에서 아이폰 카메라를 연결해 주세요.');
+  }
+  if (!latest.powerSupported && !remoteProvider?.isStreamHealthy({ strict: false })) {
     throw new Error('아이폰 카메라가 연결되어 있지 않아요. 아이폰 화면을 확인하거나 운영 설정에서 아이폰 카메라를 연결해 주세요.');
   }
   return activeStream;
 }
 
-export async function startCamera(video) {
+export async function startCamera(video, { teamRun = 0 } = {}) {
   const activeStream = await resolveActiveStream();
+  if (sourceMode === 'remote') {
+    remoteProvider?.setPowerProfile?.('live', { reason: 'camera-ready', teamRun });
+  }
   if (video.srcObject !== activeStream) video.srcObject = activeStream;
   video.muted = true;
   video.playsInline = true;
   try {
-    await video.play();
+    if (sourceMode === 'remote') {
+      remoteProvider?.attachHealthVideo?.(video);
+      const playPromise = video.play().catch(() => {});
+      await remoteProvider?.ensureLive?.({ timeoutMs: 8000, teamRun, reason: 'camera-ready', video });
+      await playPromise;
+      await video.play().catch(() => {});
+    } else {
+      await video.play();
+    }
     if (!video.videoWidth || video.readyState < 2) await new Promise((resolve, reject) => {
       const timeout = setTimeout(() => { cleanup(); reject(new Error('카메라 화면을 준비하지 못했어요. 다시 시도해 주세요.')); }, 12000);
       function cleanup() { clearTimeout(timeout); video.removeEventListener('loadeddata', ready); video.removeEventListener('playing', ready); }
@@ -112,6 +127,12 @@ export async function inspectCameraStatus(video) {
       status: rs.status || 'idle',
       mediaState: rs.mediaState || 'none',
       hasFrames,
+      powerSupported: Boolean(rs.powerSupported),
+      desiredPowerMode: rs.desiredPowerMode || 'live',
+      appliedPowerMode: rs.appliedPowerMode || 'live',
+      powerTransition: rs.powerTransition || 'idle',
+      powerError: rs.powerError || '',
+      liveVerified: Boolean(rs.liveVerified),
       width: rs.receivedWidth || (video?.srcObject === remoteProvider?.getStream?.() ? video.videoWidth : 0) || 0,
       height: rs.receivedHeight || (video?.srcObject === remoteProvider?.getStream?.() ? video.videoHeight : 0) || 0,
       fps: rs.receivedFps || 0,

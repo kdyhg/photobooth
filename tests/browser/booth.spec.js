@@ -484,10 +484,10 @@ test('unpaired status stays subtle and operator app update activates a waiting w
   await page.goto('/');await expect(page.locator('#hero-stage')).not.toHaveAttribute('data-render-state','initializing');
   await expect(page.locator('.unpaired-dot')).toBeVisible();
   expect(await page.locator('.unpaired-dot').evaluate(el=>[el.clientWidth,el.clientHeight])).toEqual([6,6]);
-  await openSettings(page);await expect(page.locator('#app-version')).toHaveText('v2.7');
+  await openSettings(page);await expect(page.locator('#app-version')).toHaveText('v2.8');
   await Promise.all([page.waitForEvent('load'),page.locator('#app-update').click()]);
   expect(await page.evaluate(()=>localStorage.getItem('test-update-called'))).toBe('yes');
   expect(await page.evaluate(()=>localStorage.getItem('test-update-message'))).toBe('SKIP_WAITING');
   const worker=await (await page.request.get('/sw.js')).text();
-  expect(worker).toContain('four-shots-shell-v18');expect(worker).toContain('/js/direct-upload.js');expect(worker).toContain('/js/print-stage.js');expect(worker).toContain('/js/step-timer.js');expect(worker).toContain('/js/slot-swap.js');expect(worker).toContain('/js/upload-queue.js');expect(worker).toContain('/js/preflight.js');expect(worker).not.toContain('welcome-demo.js');expect(worker).not.toContain('pose-guide.js');expect(worker).toContain('/camera.html');expect(worker).toContain('/js/remote-camera.js');expect(worker).toContain('/templates/strip-frame.svg');expect(worker).toContain('/templates/grid-frame.svg');
+  expect(worker).toContain('four-shots-shell-v19');expect(worker).toContain('/js/direct-upload.js');expect(worker).toContain('/js/print-stage.js');expect(worker).toContain('/js/step-timer.js');expect(worker).toContain('/js/slot-swap.js');expect(worker).toContain('/js/upload-queue.js');expect(worker).toContain('/js/preflight.js');expect(worker).not.toContain('welcome-demo.js');expect(worker).not.toContain('pose-guide.js');expect(worker).toContain('/camera.html');expect(worker).toContain('/js/remote-camera.js');expect(worker).toContain('/templates/strip-frame.svg');expect(worker).toContain('/templates/grid-frame.svg');
 });

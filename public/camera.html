@@ -24,6 +24,11 @@
   <section class="sender-preview-card" aria-label="후면 카메라 미리보기">
     <div class="sender-preview-box">
       <video id="sender-preview" autoplay muted playsinline></video>
+      <div id="sender-standby-veil" class="sender-standby-veil" hidden aria-live="polite">
+        <p id="sender-standby-title" class="sender-standby-title"></p>
+        <p id="sender-standby-detail" class="sender-standby-detail"></p>
+      </div>
+      <button type="button" id="sender-preview-play" class="sender-preview-play" hidden>미리보기 화면 켜기</button>
       <div id="sender-placeholder" class="sender-placeholder">
         <p>아래 버튼을 누르면 아이폰 후면 카메라 영상을<br>아이패드 부스로 실시간 전송해요.</p>
       </div>
@@ -37,14 +42,15 @@
 
   <div class="pickup-actions sender-actions">
     <button type="button" id="sender-start" class="button primary">후면 카메라 시작</button>
+    <button type="button" id="sender-resume" class="button primary" hidden>후면 카메라 다시 켜기</button>
     <button type="button" id="sender-retry" class="button primary" hidden>다시 연결 시도</button>
     <button type="button" id="sender-stop" class="button secondary" hidden>송출 중지</button>
   </div>
 
   <section class="sender-tips" aria-label="촬영 중 안내">
     <p id="sender-wakelock" class="small-note">화면 켜짐 유지: 시작 후 자동으로 요청해요.</p>
-    <p class="small-note">영상만 전송하며 마이크 권한은 요청하지 않아요. 필터·합성·QR 발급은 모두 아이패드에서 처리돼요.</p>
-    <p class="small-note">화면을 잠그거나 다른 앱으로 전환하면 iOS 정책상 카메라 송출이 중단돼요. 촬영 중에는 이 화면을 켜 두고 유지해 주세요.</p>
+    <p class="small-note">영상만 전송하며 마이크 권한은 요청하지 않아요. 촬영 대기 중에는 검정 절전 화면으로 바뀌며, 메인 화면 2분 무입력 시 카메라를 자동으로 껐다가 다음 팀이 시작하면 다시 켜요.</p>
+    <p class="small-note">화면을 잠그거나 다른 앱으로 전환하면 iOS 정책상 연결·자동 재시작이 중단돼요. 이 화면을 켜 둔 채 아이폰 제어 센터에서 화면 밝기를 낮춰 두면 발열·배터리 관리에 도움이 돼요.</p>
   </section>
 </main>
 <script type="module" src="/js/camera-sender.js"></script>

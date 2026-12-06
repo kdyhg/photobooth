@@ -409,3 +409,53 @@ Windows WebKit의 비공개 컨텍스트는 IndexedDB Blob 커밋을 지원하�
 
 - **알려진 Keep 오류(미수정)**: Step 2-3 `'지금 생각나는 말은?'`에서 빈 문구 상태의 점선 박스는 학교명 위치에 그려지지만 실제 문구 입력 시 그 위쪽에 텍스트가 배치되는 기존 위치 불일치 이슈는 사용자 명시 Keep 정책에 따라 이번 릴리스에서 의도적으로 수정하지 않았습니다(`compositor.js` `footer`/`messageY`/`emptySchoolY` 좌표 및 Step 2-3 확대 정책 무변경).
 - **실기기 및 프로덕션 쓰기 한계**: 테스트는 합성 카메라·로컬 `file` 모드·모의 서버로 수행되었으며, 실제 학생 사진이나 프로덕션 비밀값은 사용하지 않았습니다. 실제 iPadOS Safari/PWA, iPhone 13 Pro 4시간 연속 WebRTC 연결, 행사장 Wi-Fi 및 프로덕션 `BOOTH_PIN` 인증 쓰기 경로는 현장 실기기에서 1회 확인이 필요합니다.
+
+## v2.8 아이폰 원격 카메라 절전 · 검정 대기 화면 · 메인 2분 자동 종료 및 고화질 복귀 게이트
+
+2026-12-06 3모델(Sol·Opus·Neon) 독립 검토 종합 및 사용자 구현 승인에 따라, 아이폰 외부 카메라(WebRTC) 비촬영 구간 절전·검정 OLED 대기 화면·메인 화면 2분 무입력 자동 종료 및 고화질 복귀 게이트를 구현하고 전체 테스트를 완료했습니다. 앱 버전 `v2.8`, SW 캐시 `four-shots-shell-v19`.
+
+### 구현 내역
+
+1. **DataChannel(`booth-control`) 전력 제어 프로토콜 v1 (`public/js/camera-sender.js`, `public/js/remote-camera.js`)**:
+   - `dc-ready`/`dc-ack` 핸드셰이크에서 `protocolVersion: 1` 및 `capabilities`(`powerControl`, `setParameters`, `replaceTrack`, `previewPause`, `autoSuspend`)를 협상하며, 구버전 송신기(능력 미광고)와 연결 시 기존 고화질 스트림 재사용으로 안전하게 폴백합니다.
+   - `setCaptureActive()`(촬영 중 감시 민감도 스위치)와 분리된 전용 `setPowerProfile(mode)` / `ensureLive()` / `isLiveReadyForCapture()` API를 도입하고, `epoch`·`gen`·단조 증가 `seq`·`teamRun`·직렬 latest-wins 큐로 빠른 다음 팀 전환·취소·지연 ACK 경합을 차단합니다.
+   - `ping`/`pong` DataChannel 하트비트로 `suspended` 절전 중에도 실제 탭 종료·백그라운드 전환·연결 단절을 감지합니다.
+2. **B1 송출 인코딩 프로파일 전환 및 아이폰 `#000` 검정 대기 화면 (`public/camera.html`, `public/styles.css`, `public/js/camera-sender.js`)**:
+   - 비촬영 구간(`welcome`, `design` 1~2단계, `select`, `processing`, `result`, `settings` 일반, `local` 소스 전환 시)에 `RTCRtpSender.getParameters()` → `setParameters()`로 저전력 송출 프로파일(시작 실험값: `maxFramerate: 4`, `maxBitrate: 450000`, `scaleResolutionDownBy: 2`, `active: true` 유지 — `0` 미사용)을 적용하고 `#sender-preview`를 일시정지한 뒤 순수 검정(`#000`) 대기 오버레이를 표시합니다.
+   - `standbyLow`(송출·미리보기 절전, *"카메라 센서는 켜져 있으며..."*)와 `suspended`(센서 종료, *"카메라 자동 꺼짐 (절전)"*)를 화면 문구와 배지로 명확히 구분해 거짓 표시를 방지합니다.
+   - `standbyLow`의 `setParameters` 거절 시 기존 고화질 송출 + 프리뷰 일시정지(`preview-only`)로 폴백하되, 저전력 적용 후 `live` 복귀 `setParameters`가 거절되면 성공으로 오인하지 않고 촬영을 차단합니다. `live` 전환 시 `degradationPreference: 'maintain-resolution'`을 우선 요청해 BWE 잔류 저해상도 고착을 방지하며, 로컬 프리뷰 `play()` 자동재생 거절 시에도 실제 WebRTC 송출은 유지하고 수동 `#sender-preview-play` 버튼을 제공합니다.
+   - Wake Lock은 원격 자동 재시작을 위해 포그라운드 유지용으로 살려 두며, 가짜 JS 하드웨어 밝기 제어 없이 아이폰 제어 센터 밝기 조절 안내를 제공합니다.
+3. **메인 `welcome` 2분(120초) 무입력 아이폰 카메라 자동 종료 및 안전 폴백 (`public/js/app.js`, `public/js/camera-sender.js`, `public/js/remote-camera.js`, `public/index.html`)**:
+   - 메인 `welcome` 화면에서 120초 무입력 시(운영 설정 모달 열림·원격 점검·촬영·진행 단계 제외) `RTCPeerConnection`·DataChannel·4시간 방을 유지한 채 `replaceTrack(null)` 및 소유한 로컬 비디오 트랙 전체 `track.stop()`(`readyState === 'ended'`)으로 카메라를 자동 종료합니다.
+   - 다음 참가자가 화면을 터치해 `design`으로 진입하면 새 `getUserMedia()`(후면·무음)로 스트림을 자동 획득해 `replaceTrack`으로 복구하며, `InvalidModificationError` 등 협상 범위 초과 시 기존 시그널링으로 1회 제한 재협상(`renegotiate-start`)을 수행합니다. 획득 지연 중 세대 변경·만료·재절전 시 새 스트림을 즉시 `stop()`해 누수를 차단합니다.
+   - 권한/제스처 거절(`NotAllowedError`)이나 자동 재시작 실패 시 무한 재시도 없이 촬영을 차단하고 아이폰 화면에 명시적 **후면 카메라 다시 켜기**(`#sender-resume`) 버튼을 표시해 동일 4시간 세션 내 수동 복구를 지원합니다.
+   - 운영 설정 **아이폰 카메라** 탭에 **장기 대기 자동 끄기**(`켜기 · 메인 2분 후` 기본값 / `끄기 · 저전력 유지`) 선택기를 추가하고 기존 IndexedDB `settings` 레코드에 저장합니다(신규 DB 마이그레이션 없음). 기존 iPad 로컬 카메라 트랙 재사용 정책(`window.__stoppedTracks === 0`)은 그대로 유지합니다.
+4. **고화질 복귀 게이트 · Watchdog 정합성 · 4시간 TTL 수명 관리 (`public/js/remote-camera.js`, `public/js/camera.js`, `public/js/preflight.js`, `public/js/app.js`)**:
+   - `design` 3단계 진입 시 `live`를 선제 요청하고, `prepareCapture()`/`ensureLive()`는 `power-ack` 이후 실제로 새로 수신된 프레임(rVFC·`inbound-rtp` 진전 ≥2장, 초기 실수신 기준 해상도 충족, 실수신 FPS 또는 rVFC 간격 검증, 최근성 `<750ms`)을 확인한 뒤에만 `#capture-start`를 활성화합니다. `beginCapture()`도 `isLiveReadyForCapture()`를 재검증한 뒤 기존 `intro` 2초 → 컷당 5초 시퀀스를 시작합니다.
+   - `setCaptureActive(true)`가 `lastFrameAt = now`로 낡은 프레임을 덮어쓰지 않도록 `captureStartedAt`을 분리했습니다.
+   - Watchdog은 승인된 `suspended` + 비촬영 + 살아 있는 DC 하트비트에서만 미디어 mute/무진전을 유예하고, 실제 ICE/DC/pong 단절·백그라운드 이탈·촬영 중 정지는 계속 즉시 감지합니다. `preflight.js`는 `suspended`를 `'주의(카메라 꺼짐)'`으로 정직하게 진단합니다.
+   - 양단 모두 서버 `expiresAt`(4시간) 만료 타이머를 유지(더 긴 값으로 연장 금지)해 HTTP 폴링이 꺼진 DataChannel 상태에서도 만료 시 트랙 정지·피어 종료·재개 차단을 수행합니다.
+
+### 검증 수치 (로컬 격리 `file` 모드 · 클라우드 환경변수 비움)
+
+- **서버 단위·통합 테스트 (`npm test`)**: **30 / 30 통과** (10.2초).
+- **전체 브라우저 E2E 실행 (`npm run test:e2e`, Chromium + WebKit 총 114건, 33.9분)**: **114 / 114 통과 (실패 0건, 재시도 0건)** — Chromium **57 / 57 통과**, WebKit **57 / 57 통과**.
+  - 신규 [remote-camera-power.spec.js](../tests/browser/remote-camera-power.spec.js) **6 / 6 통과** (Chromium 실제 2페이지 WebRTC·DataChannel·RTP stats 3/3 + WebKit UI·설정 영속성 3/3):
+    - `standbyLow` 실제 `getParameters()` 하향(`≤4fps`, `≤450kbps`, `scale≥2`), 로컬 프리뷰 일시정지·검정 `#000` 대기 화면, RTP 프레임 지속 수신(>0) 및 watchdog 오탐 0건, `design` 3단계 선제 워밍업, `preview.play()` 자동재생 거절 시 송출 유지, 포스트-ACK 고화질 복귀 게이트, 촬영 중 절전 명령 0건, `VIDEO_TIMING = { fps: 30, shotSeconds: 5, speed: 1.5, repeats: 4 }` 및 1000px 스틸 불변 확인.
+    - `page.clock` 기반 `welcome` 119초 미종료 · 운영 설정 모달 3분 열림 중 미종료 · 120초 `track.stop()`(`readyState === 'ended'`) 및 피어/DC 유지 · 5.2초 watchdog 무오탐 · 사전점검 `warn(카메라 꺼짐)` 진단 · 다음 팀 터치 자동 `getUserMedia` 복귀 · `NotAllowedError` 시 촬영 차단 및 `#sender-resume` 동일 세션 수동 복구 · `replaceTrack` `InvalidModificationError` 1회 제한 재협상 복구 확인.
+    - `remoteIdleAutoOff` IndexedDB 저장·재로드 유지, `local` 소스 전환 시 저전력 유지 및 iPad 로컬 트랙 무종료(`window.__stoppedTracks === 0`), `setParameters` 저전력 거절 시 `preview-only` 폴백 vs 고화질 복귀 거절 시 촬영 차단, stale epoch/seq ACK 무시, 구버전 송신기(능력 미광고) 하위 호환, 4시간 `expiresAt` 경계 도달 시 양단 만료 및 트랙 정지(TTL 미연장) 확인.
+  - 기존 [remote-camera.spec.js](../tests/browser/remote-camera.spec.js)(8/8), [booth.spec.js](../tests/browser/booth.spec.js)(`v2.8`/`four-shots-shell-v19` 포함), [quality.spec.js](../tests/browser/quality.spec.js), [v27-reliability-perf.spec.js](../tests/browser/v27-reliability-perf.spec.js) 등 전체 회귀 통과.
+
+### 신규·갱신 화면 증거 (합성 테스트)
+
+- [아이폰 라이브 송출](evidence/iphone-sender-streaming.png)
+- [아이폰 저전력 검정 대기 화면](evidence/iphone-sender-standby-low.png)
+- [아이폰 메인 2분 자동 카메라 꺼짐 화면](evidence/iphone-sender-suspended.png)
+- [아이폰 자동 재시작 실패 시 수동 재시작 버튼](evidence/iphone-sender-resume-fallback.png)
+- [아이패드 아이폰 카메라 설정(장기 대기 자동 끄기 포함)](evidence/remote-camera-settings.png)
+- [운영자 사전 점검 — 절전 대기(카메라 꺼짐) 진단](evidence/ops-preflight-suspended.png)
+
+### 실기기 검증 한계 (사실 그대로 구분)
+
+- 본 검증은 Windows 환경의 Chromium 합성 `canvas.captureStream` 기반 실제 WebRTC 2페이지 통신과 WebKit UI/설정 검증으로 수행되었으며, Windows Playwright WebKit은 `RTCPeerConnection`을 제공하지 않아 WebRTC 계층은 Chromium에서만 검증되었습니다.
+- **실제 iPhone 13 Pro(iOS Safari) + iPad(iPadOS Safari/PWA) 실기기에서의 발열·배터리 소모 차이, iOS 카메라 권한 무팝업 자동 재시작 성공률, `RTCRtpSender.setParameters()` 실제 적용 효과, 4시간 연속 현장 운영 안정성은 미측정 상태이며 절감 %(배터리/온도 하락폭)나 무제스처 자동 재시작 100% 성공은 보장하지 않습니다.** 현장 투입 전 실제 iPhone 13 Pro와 iPad에서 30~60분 및 4시간 패턴을 1회 확인해야 합니다.
