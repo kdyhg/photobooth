@@ -459,3 +459,54 @@ Windows WebKit의 비공개 컨텍스트는 IndexedDB Blob 커밋을 지원하�
 
 - 본 검증은 Windows 환경의 Chromium 합성 `canvas.captureStream` 기반 실제 WebRTC 2페이지 통신과 WebKit UI/설정 검증으로 수행되었으며, Windows Playwright WebKit은 `RTCPeerConnection`을 제공하지 않아 WebRTC 계층은 Chromium에서만 검증되었습니다.
 - **실제 iPhone 13 Pro(iOS Safari) + iPad(iPadOS Safari/PWA) 실기기에서의 발열·배터리 소모 차이, iOS 카메라 권한 무팝업 자동 재시작 성공률, `RTCRtpSender.setParameters()` 실제 적용 효과, 4시간 연속 현장 운영 안정성은 미측정 상태이며 절감 %(배터리/온도 하락폭)나 무제스처 자동 재시작 100% 성공은 보장하지 않습니다.** 현장 투입 전 실제 iPhone 13 Pro와 iPad에서 30~60분 및 4시간 패턴을 1회 확인해야 합니다.
+
+## v2.9 실시간 얼굴 보정 (로컬 MediaPipe FaceLandmarker + 단일 WebGL 셰이더)
+
+2026-12-08 사용자 구현 승인에 따라, 아이패드 로컬 Classic Web Worker 저주기 얼굴 랜드마크 추적과 단일 WebGL 셰이더 기반 실시간 보정(피부결 정돈·얼굴 국소 밝기/음영 균형·눈밑 정돈·잡티 완화·강한 성형 윤곽/눈 크기 워프)을 구현하고 전체 서버·브라우저 테스트를 완료했습니다. 앱 버전 `v2.9`, SW 셸 캐시 `four-shots-shell-v20` + 지연 ML 캐시 `four-shots-ml-v1`. 아이폰 송신기(`camera-sender.js`)·원격 절전(`remote-camera.js`)·타임랩스 불변(`VIDEO_TIMING = { fps: 30, shotSeconds: 5, speed: 1.5, repeats: 4 }`)·5종 레이아웃·IDB 큐·Drive/CF 무료 구조는 그대로 보존했습니다.
+
+### 구현 내역 및 효과별 알고리즘·제약
+
+1. **로컬 self-host 모델·WASM·보안 (`package.json`, `scripts/build-client.mjs`, `server/app.js`, `public/sw.js`, `public/vendor/mediapipe/`)**:
+   - `@mediapipe/tasks-vision@1.3.0`(Apache-2.0) 고정 버전의 `vision_bundle.js`, SIMD WASM(`vision_wasm_internal.js` + `vision_wasm_internal.wasm`), 공식 float16 모델 `face_landmarker.task`(3,758,596 B, SHA-256 `64184E229B263107BC2B804C6625DB1341FF2BB731874B0BCC2FE6544E0BC9FF`), `LICENSE`, `NOTICE`, `MODEL-LICENSE.txt`를 same-origin `/vendor/mediapipe/`에서 직접 제공합니다(전체 `public/` 비압축 24.91 MB / gzip 11.80 MB, `vercel.json` `includeFiles` 한도 이내).
+   - 서버 CSP(`server/app.js:169`)는 `default-src 'self'`와 기존 `connect-src`를 유지하면서 WASM 실행에 필요한 최소 `'wasm-unsafe-eval'`과 `worker-src 'self'`만 추가했습니다(`'unsafe-eval'`, `blob:` 워커, 외부 CDN 및 Google 메트릭 도메인 `odml.pa.googleapis.com` 불허). 워커 내부에서도 same-origin 외 `fetch`/`XMLHttpRequest`/`sendBeacon`을 이중 차단합니다.
+   - `public/sw.js`는 필수 셸(`four-shots-shell-v20`)에 대용량 WASM/모델을 넣지 않고 `/vendor/mediapipe/` 요청 시 별도 `four-shots-ml-v1` 캐시에 지연 저장합니다.
+2. **아이패드 전용 Classic Web Worker + 다인원 안정화 (`public/js/face-worker.js`, `public/js/face-retouch.js`)**:
+   - 시작 시 Worker 내 `OffscreenCanvas` WebGL 가용성을 사전 프로브해 미지원 환경(예: iPadOS < 17 또는 Windows WinCairo WebKit)에서는 15MB WASM 다운로드 없이 즉시 `unsupported`로 우아하게 해제합니다.
+   - `runningMode: 'VIDEO'`, `delegate: 'CPU'`(WASM SIMD), `numFaces <= 4`, `outputFaceBlendshapes: false`, `outputFacialTransformationMatrixes: false`로 실행하며, 8fps 시작 주기(실험값)·최대 1 in-flight(바쁘면 드롭)·`ImageBitmap.close()` 즉시 해제·`generation`/`coordKey`/`age > 350ms` 지연 결과 폐기·앱 측 IoU+중심거리 매칭 및 속도 적응 평활화(`numFaces > 1` 대응)·손실 시 250ms fade-out을 적용합니다.
+   - 4채널 마스크(`256×256` RGBA, **`ctx.filter` 미사용**, 다인원 채널별 `max` 합성으로 이중 블러 차단)를 생성합니다. 얼굴 좌표는 Worker RAM/GPU에만 일시 존재하며 IDB·서버·로그에 일체 저장·전송하지 않습니다.
+3. **단일 WebGL 셰이더 5종 보정 (`public/js/camera-effects.js`)**:
+   - 보정 OFF 또는 얼굴 0명일 때는 기존 `FRAGMENT` 베이스 프로그램을 그대로 사용해 **기존 출력과 비트/픽셀 동일 및 추가 GPU 부하 0**을 보장합니다.
+   - 활성 시 필터 순서: **① 역방향 UV 제한 워프**(`strongAllowed === true`일 때만 허용, `false`면 런타임+셰이더 모두 0 강제; 눈 확대 `<=0.14`·턱선/볼 안쪽 당김 `<=0.038`·총 변위 `<=0.032` 상한, 화면 경계 pin, 옆얼굴/작은 얼굴/다인원 겹침 시 자동 감쇠) → **② 잡티 완화**(별도 내부 피부 코어 A채널 + 8-이웃 링 분산 가드 기반 국소 어두운/붉은 이상치 감쇠; ML 병변 분류나 완전 인페인팅이 아닌 bounded 국소 완화이며 머리카락·안경테·눈·입·큰 점 보존) → **③ 피부결 정돈**(눈·눈썹·입술·콧구멍 제외 R채널 + 9/5탭 에지 보존 bilateral + 미세 질감 보존) → **④ 눈밑 정돈**(하안검 하단 초승달 G채널 + 하단 볼 기준 음영 차 완만 보정, 속눈썹/안경 대비 보호 및 옆얼굴 fade-out) → **⑤ 얼굴 국소 밝기/음영 균형**(고정 피부색 RGB 임계값·일괄 미백 금지, 휘도/색조 보존형 shadow-lift + 하이라이트 롤오프) → **⑥ 기존 6종 색감 필터 → vignette → grain** (필름 그레인 보존).
+   - `preserveDrawingBuffer: false` 유지, `snapshot()` 동기 재그리기 시 동일 `frameKey`로 평활 이중 진행 방지 → 미리보기·1000px 스틸·30fps 타임랩스 샘플·0.7초 freeze·클립 마지막 프레임 100% 동일 파이프라인.
+4. **촬영 UI · 운영 설정 · 사전 점검 (`public/index.html`, `public/styles.css`, `public/js/app.js`, `public/js/preflight.js`)**:
+   - 촬영 대기 6종 필터 옆에 고정 위치 `보정 끄기 / 보정 켜기`(`aria-pressed`) 세그먼트 토글 배치(촬영 중 숨김·강도 고정, 준비 중에도 촬영 시작 버튼 미차단).
+   - 운영 설정 `기기 연결` 탭에 **실시간 얼굴 보정** 섹션 추가: `실시간 얼굴 보정`(기본 사용), `팀 시작 기본값`(기본 끄기), `강한 성형 효과 (윤곽·눈)`(기본 **끄기**), `보정 강도 프리셋`(약하게/보통). 강한 성형 허용 시 참가자 버튼에 **`보정 켜기 (강하게)`**로 투명하게 표기합니다.
+   - `preflight.js`에 `실시간 얼굴 보정` 비파괴 진단 항목을 추가했으며, 모델/워커/셰이더 오류 시 `cameraFailure`를 유발하지 않고 보정만 자동 해제(`보정 일시 해제`)해 촬영을 계속합니다.
+
+### 검증 수치 (로컬 격리 `file` 모드 · 클라우드 환경변수 비움)
+
+- **클라이언트 번들·자산 빌드 (`npm run build:client`)**: 성공 (`public/vendor/mediapipe/` 포함 `public/` 전체 24.91 MB raw / 11.80 MB gzip).
+- **서버 단위·통합 테스트 (`npm test`)**: **31 / 31 통과** (신규 1건: 최소 CSP `'wasm-unsafe-eval'` + `worker-src 'self'`, `'unsafe-eval'`/`blob:`/외부 도메인 미포함, 로컬 MediaPipe 9개 파일 200 응답 검증).
+- **전체 브라우저 E2E 실행 (`npm run test:e2e`, Chromium + WebKit 총 124건, 30.1분)**: **123 / 124 통과** — Chromium **62 / 62 통과**, WebKit **61 / 62 통과**.
+  - 신규 [face-retouch.spec.js](../tests/browser/face-retouch.spec.js) **10 / 10 통과**(Chromium 5/5, WebKit 5/5):
+    - 실제 MediaPipe `FaceLandmarker` Classic Worker strict CSP 기동·`detectForVideo` 실행·외부 요청 0건·CSP 위반 0건(Chromium; 데스크톱 Chromium CPU WASM SIMD 320×208 기준 warmup 257ms, 첫 프레임 89.3ms, 후속 빈 프레임 3.6–6.4ms 실측). Windows Playwright WebKit에서는 Worker `OffscreenCanvas WebGL` 미지원을 사전 프로브로 감지해 `OFFSCREEN_WEBGL_UNSUPPORTED`로 깔끔히 종료·외부 요청 0건 확인.
+    - 합성 랜드마크 실 WebGL 셰이더 픽셀 검증: OFF/무얼굴 비트 동일(`maxDiff === 0`), `ctx.filter` 호출 0건, 피부결 볼 분산 감소 + 눈 스트라이프 보존, 어두운 피부톤 색조 보존 shadow-lift, 눈밑 음영 완화 + 옆얼굴(`poseTrust=0`) fade-out, 잡티 완화 단독 국소 스팟 감쇠 + 인접 고대비 선 보존, `strongAllowed=false` 변위 0px vs `strongAllowed=true` 눈 링 반경 확대·턱선 안쪽 이동·경계 pin·겹침 시 워프 0 감쇠, `vintage` 그레인 보존.
+    - 5종 레이아웃(`strip`/`grid`/`zigzag`/`poster`/`postcard`) × `mirror: true/false` 비대칭 좌표 정합, 다인원 겹침 `max` 합성, `snapshot()` 반복 호출 안정성, `VIDEO_TIMING` 불변.
+    - 필터 옆 토글 UI·1180×820/1024×768/932×600 무넘침·OFF 시 워커 생성 0/ML 요청 0·운영 설정 `strong` 기본값 `false` 및 `true` 저장 시 `보정 켜기 (강하게)` 정직 표기·IDB v3 설정 영속(랜드마크 미저장)·사전 점검 `retouch` 항목·모델 500 장애 시 `보정 일시 해제` 후 4컷 촬영·업로드·QR 완료.
+    - `age > 350ms`/불일치 `coordKey`/이전 팀 `generation` 지연 워커 응답 폐기, `resetForNewTeam` 및 `dispose()` 워커 `close`+`terminate` 정리 검증.
+  - 전체 실행 중 유일한 1건 실패는 기존 [kiosk-upgrades.spec.js](../tests/browser/kiosk-upgrades.spec.js) WebKit 리로드 경합(`"/localhost:3211/api/session due to access control checks."`, line 103)이었으며, 해당 스펙 WebKit 단독 재실행(`npx playwright test tests/browser/kiosk-upgrades.spec.js --project=webkit`)에서 **6 / 6 통과**를 확인했습니다.
+
+### 신규 화면 증거 (합성 테스트 · 비개인 자료)
+
+- [촬영 대기 6종 필터 + 보정 끄기/켜기 토글](evidence/camera-filter-retouch-bar.png)
+- [강한 성형 허용 시 정직한 라벨(‘보정 켜기 (강하게)’)](evidence/camera-retouch-strong-label.png)
+- [운영 설정 — 실시간 얼굴 보정 (강한 성형 기본 꺼짐)](evidence/operator-retouch-settings.png)
+- [합성 얼굴 3단 비교 (원본 / 자연 보정 warp=0 / 강한 성형 워프 포함)](evidence/face-retouch-before-after.png)
+
+### 의도적 미수정(Keep) 항목 및 실기기 미측정 한계
+
+- **알려진 Keep 항목(미수정)**: Step 2-3 `'지금 생각나는 말은?'`의 문구 점선 Y 위치 불일치 Keep 항목은 이번 작업에서도 의도적으로 수정하지 않았습니다.
+- **실기기 미측정 한계 (사실 그대로 명시)**:
+  - 데스크톱 Windows Chromium/WebKit 자동화 검증은 **실제 iPadOS Safari(홈 화면 PWA) 및 iPhone 13 Pro 실기기 검증을 대체하지 않습니다.** 특히 Windows Playwright WebKit에는 Worker `OffscreenCanvas WebGL`이 없어 실제 MediaPipe Worker 추론은 Chromium에서만 확인했습니다.
+  - 실제 iPad 모델별(A12~M시리즈) 지속 30fps 여부, 다인원(2~4명) 실얼굴 추론 지연(`ms`), 30~60분 및 4시간 연속 행사 패턴에서의 iPad/iPhone 발열·배터리·메모리·단체 품질은 실기기 미측정 상태이므로 이를 보장하지 않습니다.
+  - 잡티 완화는 국소 고주파/이상치 감쇠이며 모든 피부·조명·안경·마스크·손가림에서의 완벽한 보정이나 ML 병변/흉터 완전 제거를 보장하지 않습니다.

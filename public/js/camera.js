@@ -108,6 +108,8 @@ export function prepareCameraEffects(video, canvas, options) {
   return !!effects;
 }
 export function setCameraFilter(id) { effects?.setFilter(id); }
+export function redrawCameraEffects() { effects?.redraw?.(); }
+export function hasCameraRetouchShader() { return Boolean(effects?.hasRetouchShader?.()); }
 export function releaseCameraEffects() {
   effects?.dispose(); effects = null; effectsVideo = null;
 }

@@ -1,0 +1,16 @@
+MediaPipe Face Landmarker Model Attribution & Notice
+====================================================
+
+Runtime package: @mediapipe/tasks-vision@1.3.0
+Package license: Apache License 2.0 (see ./LICENSE and ./NOTICE)
+
+Model file: models/face_landmarker.task (float16, v1)
+Official source: https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+SHA-256: 64184E229B263107BC2B804C6625DB1341FF2BB731874B0BCC2FE6544E0BC9FF
+Size: 3,758,596 bytes
+Model license: Apache License 2.0 (per Google AI Edge MediaPipe Face Landmarker Model Card)
+
+Runtime telemetry note:
+This application self-hosts all runtime WASM and model assets under same-origin /vendor/mediapipe/.
+External runtime fetches (including MediaPipe performance metric logging) are blocked both inside the
+face-retouch Web Worker and by server Content-Security-Policy (connect-src).

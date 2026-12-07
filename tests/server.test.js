@@ -2083,3 +2083,32 @@ test('iPhone remote camera room defaults to 4h TTL with matching signaling docum
   assert.equal(claimDoc?.expiresAt, room.expiresAt, 'claim doc must match 4h room expiresAt');
   assert.equal(boxDoc?.expiresAt, room.expiresAt, 'signal box doc must match 4h room expiresAt');
 });
+
+test('CSP allows only minimal wasm-unsafe-eval + same-origin worker-src and serves pinned local MediaPipe assets', async t => {
+  const b = await booth(t);
+  const home = await fetch(`${b.origin}/`);
+  assert.equal(home.status, 200);
+  const csp = home.headers.get('content-security-policy') || '';
+  assert.match(csp, /default-src 'self'/);
+  assert.match(csp, /script-src 'self' 'wasm-unsafe-eval'/);
+  assert.match(csp, /worker-src 'self'/);
+  assert.doesNotMatch(csp, /'unsafe-eval'/);
+  assert.doesNotMatch(csp, /worker-src[^;]*blob:/);
+  assert.doesNotMatch(csp, /googleapis\.com|jsdelivr\.net/);
+
+  for (const asset of [
+    '/js/face-retouch.js',
+    '/js/face-worker.js',
+    '/vendor/mediapipe/vision_bundle.js',
+    '/vendor/mediapipe/wasm/vision_wasm_internal.js',
+    '/vendor/mediapipe/wasm/vision_wasm_internal.wasm',
+    '/vendor/mediapipe/models/face_landmarker.task',
+    '/vendor/mediapipe/LICENSE',
+    '/vendor/mediapipe/NOTICE',
+    '/vendor/mediapipe/MODEL-LICENSE.txt'
+  ]) {
+    const res = await fetch(`${b.origin}${asset}`, { method: 'HEAD' });
+    assert.equal(res.status, 200, `${asset} must be served locally`);
+    assert.ok(Number(res.headers.get('content-length')) > 0, `${asset} must be non-empty`);
+  }
+});

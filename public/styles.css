@@ -254,3 +254,21 @@ body[data-paper-layout=postcard] .select-workspace{grid-template-columns:minmax(
 .recovery-qr-status{font-size:13px;font-weight:600;color:#86efac}
 .recovery-qr-status[data-expired=true]{color:#fca5a5}
 .recovery-qr-dialog>.button{width:100%;min-height:44px;font-size:14px}
+
+/* Real-time face retouch toggle beside filters and operator settings block */
+.filter-bar{display:flex;align-items:stretch;gap:8px;width:100%}
+.filter-bar>.filter-options{flex:1 1 auto;min-width:0}
+.retouch-controls{flex:0 0 auto;display:grid;grid-template-columns:1fr auto;gap:4px;background:rgba(255,255,255,.05);border:1px solid var(--line);border-radius:10px;padding:4px}
+.retouch-controls button{display:flex;align-items:center;justify-content:center;min-height:48px;padding:10px 12px;background:transparent;border:1px solid transparent;border-radius:7px;color:var(--muted);font-size:13px;white-space:nowrap;transition:background .18s,color .18s,border-color .18s}
+.retouch-controls button:hover:not(:disabled){border-color:rgba(255,255,255,.5)}
+.retouch-controls button[aria-pressed=true]{background:rgba(255,255,255,.18);border-color:rgba(255,255,255,.55);color:#fff;font-weight:600}
+.retouch-controls[data-strong=true] button[data-retouch=on][aria-pressed=true]{border-color:rgba(253,230,138,.65);background:rgba(251,191,36,.16);color:#fef3c7}
+.retouch-status{margin-top:4px!important;font-size:11px;color:var(--muted);text-align:center}
+.retouch-status[data-state=degraded],.retouch-status[data-state=auto-off],.retouch-status[data-state=unsupported]{color:#fde68a}
+.retouch-settings-block{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+.retouch-settings-block h4{margin:0 0 8px;font-size:13px;font-weight:600;color:#fff}
+.retouch-options{margin-top:0!important;gap:10px!important}
+.retouch-options .settings-field{margin-bottom:6px!important;font-size:12px!important;gap:5px!important}
+.retouch-options select{min-height:40px!important;padding:6px 10px!important;font-size:12px!important}
+@media(max-width:1050px) and (orientation:landscape){.filter-bar{gap:6px}.retouch-controls button{padding:8px 9px;font-size:12px}}
+@media(max-height:740px) and (orientation:landscape){.retouch-controls button{min-height:40px;padding:6px 10px;font-size:12px}}

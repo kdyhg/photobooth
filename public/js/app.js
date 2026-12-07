@@ -1,7 +1,8 @@
 import { readSettings, writeSettings, readFrames, writeFrames, frameSource } from './storage.js';
-import { warmCamera, startCamera, detachCamera, keepAwake, capture, prepareCameraEffects, setCameraFilter, configureRemoteCamera, setCameraSource, getCameraSource, inspectCameraStatus } from './camera.js';
+import { warmCamera, startCamera, detachCamera, keepAwake, capture, prepareCameraEffects, setCameraFilter, redrawCameraEffects, hasCameraRetouchShader, configureRemoteCamera, setCameraSource, getCameraSource, inspectCameraStatus } from './camera.js';
 import { createRemoteCamera } from './remote-camera.js';
 import { FILTERS } from './camera-effects.js';
+import { createFaceRetouchController } from './face-retouch.js';
 import { THEMES, BUILTIN_OVERLAYS, LAYOUTS, geometry, compose, toBlob, loadImage, characterCount, truncate } from './compositor.js';
 import { createHero } from './hero3d.js';
 import { createPrintStage, computeCaptionCloseup } from './print-stage.js';
@@ -16,7 +17,7 @@ import './viewport.js';
 
 const $ = selector => document.querySelector(selector);
 const CLOSE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
-const defaults = { school: '', logo: null, customFrames: [], countdown: 5, mirror: true, fillLight: false, captureMode:'pick6', showGuideGrid:false, totalTeams:0, testMode:false, remoteIdleAutoOff:true };
+const defaults = { school: '', logo: null, customFrames: [], countdown: 5, mirror: true, fillLight: false, captureMode:'pick6', showGuideGrid:false, totalTeams:0, testMode:false, remoteIdleAutoOff:true, retouchEnabled:true, retouchDefaultOn:false, retouchStrong:false, retouchPreset:'subtle' };
 let selectedIndices=[], draftUrls=[];
 let settings = { ...defaults }, draft;
 let session = { paired: false, ttlHours: 24, publicUrl: null };
@@ -42,6 +43,14 @@ const processing = createProcessing();
 const resultSession = createResultSession(resetSession);
 const video = $('#camera-video');
 let autoSelectedRoomId = '', remoteExpiryTimer, remoteExpiryHudTimer = 0, cameraSourceChangedInDialog = false;
+const faceRetouch = createFaceRetouchController({
+  onStatusChange: status => {
+    renderRetouchUI(status);
+    if (screen === 'camera' && !capturing) {
+      try { redrawCameraEffects(); } catch { /* Ignore if WebGL not active yet. */ }
+    }
+  }
+});
 const remoteCamera = createRemoteCamera({
   onStateChange: handleRemoteState,
   onStreamInterrupt: handleRemoteInterrupt
@@ -311,6 +320,7 @@ function syncWelcomeRemoteIdle(reset = true) {
     welcomeRemoteSuspended = true;
     welcomeRemoteIdleDeadline = 0;
     delete document.body.dataset.welcomeRemoteIdleExpiresAt;
+    faceRetouch.releaseWorker();
     syncRemotePower('welcome-idle-120s');
     return;
   }
@@ -320,6 +330,7 @@ function syncWelcomeRemoteIdle(reset = true) {
     welcomeRemoteSuspended = true;
     welcomeRemoteIdleDeadline = 0;
     delete document.body.dataset.welcomeRemoteIdleExpiresAt;
+    faceRetouch.releaseWorker();
     syncRemotePower('welcome-idle-120s');
   }, remaining);
 }
@@ -445,6 +456,7 @@ function showScreen(next) {
   if (screen !== next) run++;
   if (next !== 'camera') {
     remoteCamera.cancelPendingLiveGate('screen-change');
+    faceRetouch.stopTracking({ clear: true });
     detachCamera(video);
   }
   if (next !== 'welcome') {
@@ -476,7 +488,7 @@ function showScreen(next) {
 function config(shots = []) {
   return { layout: state.layout, themeId: state.themeId, overlayId:state.overlayId, datePosition:state.datePosition, captionFont:state.captionFont, message: state.message, school: settings.school, logo: settings.logo, customFrame: settings.customFrames.find(frame => frame.id === state.customId), capturedAt: state.capturedAt || Date.now(), shots };
 }
-function freshState() { return { layout: 'strip', themeId: 'white', overlayId:'none', datePosition:'bottom-right', captionFont:'gothic', customId: null, message: '', filterId: 'natural', capturedAt: null, shots: [] }; }
+function freshState() { return { layout: 'strip', themeId: 'white', overlayId:'none', datePosition:'bottom-right', captionFont:'gothic', customId: null, message: '', filterId: 'natural', retouchOn: Boolean(settings.retouchEnabled !== false && settings.retouchDefaultOn === true), capturedAt: null, shots: [] }; }
 let state = freshState();
 function fitCameraPreview() {
   if (screen !== 'camera') return;
@@ -840,6 +852,52 @@ function resetCaptureUI() {
   $('#capture-freeze').width = 0;
   document.querySelectorAll('.shot-dots i').forEach(dot=>delete dot.dataset.active);
 }
+function syncFaceRetouchConfig() {
+  faceRetouch.configure({
+    enabled: settings.retouchEnabled !== false,
+    participantOn: Boolean(settings.retouchEnabled !== false && state.retouchOn),
+    strongAllowed: settings.retouchStrong === true,
+    preset: settings.retouchPreset === 'balanced' ? 'balanced' : 'subtle'
+  });
+}
+function renderRetouchUI(status = faceRetouch.getStatus()) {
+  const wrap = $('#retouch-controls');
+  const offBtn = $('#retouch-off');
+  const onBtn = $('#retouch-on');
+  const note = $('#retouch-status');
+  if (!wrap || !offBtn || !onBtn || !note) return;
+
+  const featureEnabled = settings.retouchEnabled !== false;
+  const shaderOk = hasCameraRetouchShader();
+  const showControls = featureEnabled && shaderOk && screen === 'camera' && readyForCapture && !capturing && !preparing;
+  wrap.hidden = !featureEnabled || !shaderOk;
+  wrap.dataset.strong = String(settings.retouchStrong === true);
+  wrap.dataset.state = status.state || 'idle';
+
+  const broken = status.state === 'auto-off' || status.state === 'unsupported';
+  const effectiveOn = Boolean(featureEnabled && state.retouchOn && !broken);
+  offBtn.setAttribute('aria-pressed', String(!effectiveOn));
+  onBtn.setAttribute('aria-pressed', String(effectiveOn));
+  onBtn.disabled = broken || !shaderOk || capturing || preparing;
+  offBtn.disabled = !shaderOk || capturing || preparing;
+  onBtn.textContent = settings.retouchStrong === true ? '보정 켜기 (강하게)' : '보정 켜기';
+
+  let noteText = '';
+  let noteState = status.state || 'idle';
+  if (featureEnabled && shaderOk && (showControls || screen === 'camera')) {
+    if (status.state === 'loading' && state.retouchOn) {
+      noteText = '보정 준비 중 · 준비 전에도 바로 촬영할 수 있어요.';
+    } else if (status.state === 'degraded' && state.retouchOn) {
+      noteText = '기본 보정 적용 · 프레임 안정화를 위해 약하게 동작해요.';
+    } else if (status.state === 'auto-off' || status.state === 'unsupported') {
+      noteText = '보정 일시 해제 · 기본 색감 필터로 촬영해요.';
+    }
+  }
+  note.textContent = noteText;
+  note.dataset.state = noteState;
+  note.hidden = !noteText;
+  if (screen === 'camera') fitCameraPreview();
+}
 function renderFilters(enabled = true) {
   $('#filter-options').replaceChildren(...FILTERS.map(filter => {
     const button = document.createElement('button'); button.type = 'button';
@@ -856,9 +914,26 @@ function renderFilters(enabled = true) {
     return button;
   }));
 }
+$('#retouch-off')?.addEventListener('click', () => {
+  if (capturing || preparing) return;
+  state.retouchOn = false;
+  syncFaceRetouchConfig();
+  renderRetouchUI();
+  try { redrawCameraEffects(); } catch { /* Ignore if WebGL unavailable. */ }
+});
+$('#retouch-on')?.addEventListener('click', () => {
+  if (capturing || preparing || settings.retouchEnabled === false) return;
+  const st = faceRetouch.getStatus();
+  if (st.state === 'auto-off' || st.state === 'unsupported') return;
+  state.retouchOn = true;
+  syncFaceRetouchConfig();
+  renderRetouchUI();
+  try { redrawCameraEffects(); } catch { /* Ignore if WebGL unavailable. */ }
+});
 function cameraFailure(error) {
   $('#scene-transition').classList.remove('active'); $('#scene-transition').style.removeProperty('transition-duration');
   capturing = false; remoteCamera.setCaptureActive(false); timelapse?.cancel(); timelapse = null;
+  faceRetouch.stopTracking({ clear: true });
   state.shots.forEach(shot=>shot.width=0); state.shots=[];
   $('#settings-open').disabled = false;
   document.body.dataset.captureState = 'error';
@@ -894,20 +969,26 @@ async function prepareCapture() {
     $('#scene-transition').style.transition = 'none'; $('#scene-transition').classList.remove('active');
     void $('#scene-transition').offsetWidth; $('#scene-transition').style.removeProperty('transition');
     await startCamera(video, { teamRun: id }); ensureRun(id);
+    syncFaceRetouchConfig();
     const canvas = document.createElement('canvas'); canvas.id = 'camera-filtered';
     $('#camera-filtered').replaceWith(canvas);
-    const available = prepareCameraEffects(video,canvas,{ratio:geometry(state.layout).ratio,mirror:settings.mirror,filterId:state.filterId,onError:error => {
+    const available = prepareCameraEffects(video,canvas,{ratio:geometry(state.layout).ratio,mirror:settings.mirror,filterId:state.filterId,retouch:settings.retouchEnabled !== false ? faceRetouch : null,onError:error => {
       if (screen === 'camera') { run++; cameraFailure(error); }
+    },onRetouchError:() => {
+      // Retouch failure is strictly isolated from cameraFailure: keep 6 filters and capture working.
+      faceRetouch.triggerAutoOff('보정 셰이더를 준비하지 못해 일시 해제했어요.');
     }});
     renderFilters(available); $('#filter-note').hidden = available;
     $('#camera-placeholder').hidden = true; $('#filter-controls').hidden = false;
     $('#capture-controls').hidden = false; document.body.dataset.captureState = 'ready';
     $('#capture-start').hidden = false;
     readyForCapture = true;
+    preparing = false;
+    renderRetouchUI();
     syncCameraSourceUI();
     fitCameraPreview();
   } catch (error) { if (screen === 'camera') cameraFailure(error); else toast(error.message); }
-  finally { preparing = false; syncIdle(); $('#settings-open').disabled = capturing || screen === 'processing'; $('#scene-transition').classList.remove('active'); }
+  finally { preparing = false; renderRetouchUI(); syncIdle(); $('#settings-open').disabled = capturing || screen === 'processing'; $('#scene-transition').classList.remove('active'); }
 }
 async function beginCapture() {
   if (capturing || preparing || !readyForCapture) return;
@@ -1231,6 +1312,7 @@ const preflight = createPreflightRunner({
   getSession: () => session,
   refreshSession,
   inspectCamera: () => inspectCameraStatus(video),
+  inspectRetouch: () => ({ ...faceRetouch.getStatus(), enabled: settings.retouchEnabled !== false, strongAllowed: settings.retouchStrong === true }),
   getQueueSummary: () => uploadQueue.getSummary(),
   isTestMode: () => Boolean(settings.testMode)
 });
@@ -1556,7 +1638,9 @@ function resetSession() {
   queuedCurrentUpload = false; queueSaveError = ''; offlineQueuedResult = false;
   resultUrl = ''; resultQrDataUrl = ''; resultExpiresAt = 0; resultContinuationToken = '';
   state.shots.forEach(s=>s.width=0);clearSelection();
+  faceRetouch.resetForNewTeam();
   run++; state = freshState(); designStep = 1; previewVersion++;
+  syncFaceRetouchConfig();
   resultBlob = null; uploadId = null; uploaded = false;
   if (resultObjectUrl) URL.revokeObjectURL(resultObjectUrl); resultObjectUrl = null;
   $('#result-image').removeAttribute('src'); $('#qr-image').removeAttribute('src'); $('#next-team').disabled = false;
@@ -1584,6 +1668,7 @@ window.addEventListener('offline', () => toast('인터넷 연결이 끊겼어요
 window.addEventListener('pageshow',async event=>{if(event.persisted){try{settings.customFrames=await readFrames();framesRevision++;if(screen==='design'){renderFrames({force:true});updatePreview();}}catch{toast('기기 프레임을 불러오지 못했어요. 운영 설정을 확인해 주세요.');}}});
 window.addEventListener('pagehide', () => {
   stepTimer.stop();
+  faceRetouch.dispose();
   printStage?.dispose();
   slotSwapper?.dispose();
   uploadQueue?.dispose();
@@ -2045,6 +2130,10 @@ function openSettings() {
   $('#setting-fill-light').value = String(!!draft.fillLight);
   $('#setting-capture-mode').value=draft.captureMode;$('#setting-test-mode').value=String(!!draft.testMode);
   if ($('#setting-remote-idle-off')) $('#setting-remote-idle-off').value = String(draft.remoteIdleAutoOff !== false);
+  if ($('#setting-retouch-enabled')) $('#setting-retouch-enabled').value = String(draft.retouchEnabled !== false);
+  if ($('#setting-retouch-default')) $('#setting-retouch-default').value = String(draft.retouchDefaultOn === true);
+  if ($('#setting-retouch-strong')) $('#setting-retouch-strong').value = String(draft.retouchStrong === true);
+  if ($('#setting-retouch-preset')) $('#setting-retouch-preset').value = draft.retouchPreset === 'balanced' ? 'balanced' : 'subtle';
   $('#team-count').textContent=`오늘/누적 이용 팀 수: ${draft.totalTeams||0}팀`;
   $('#booth-pin').value = '';
   $('#settings-error').hidden = true; $('#pair-error').hidden = true; $('#remote-error').hidden = true;
@@ -2231,9 +2320,13 @@ $('#settings-form').addEventListener('submit', async event => {
   event.preventDefault();
   // Enter in the PIN field pairs, rather than silently closing the form.
   if (document.activeElement === $('#booth-pin')) { $('#pair-button').click(); return; }
-  const next = { ...draft, school: $('#setting-school').value.trim().replace(/^haegang high school$/i,'Haegang High School'), countdown: 5, mirror: $('#setting-mirror').value === 'true', fillLight: $('#setting-fill-light').value === 'true',captureMode:$('#setting-capture-mode').value,testMode:$('#setting-test-mode').value==='true', remoteIdleAutoOff: $('#setting-remote-idle-off') ? $('#setting-remote-idle-off').value !== 'false' : settings.remoteIdleAutoOff !== false };
+  const next = { ...draft, school: $('#setting-school').value.trim().replace(/^haegang high school$/i,'Haegang High School'), countdown: 5, mirror: $('#setting-mirror').value === 'true', fillLight: $('#setting-fill-light').value === 'true',captureMode:$('#setting-capture-mode').value,testMode:$('#setting-test-mode').value==='true', remoteIdleAutoOff: $('#setting-remote-idle-off') ? $('#setting-remote-idle-off').value !== 'false' : settings.remoteIdleAutoOff !== false, retouchEnabled: $('#setting-retouch-enabled') ? $('#setting-retouch-enabled').value !== 'false' : settings.retouchEnabled !== false, retouchDefaultOn: $('#setting-retouch-default') ? $('#setting-retouch-default').value === 'true' : settings.retouchDefaultOn === true, retouchStrong: $('#setting-retouch-strong') ? $('#setting-retouch-strong').value === 'true' : settings.retouchStrong === true, retouchPreset: $('#setting-retouch-preset') && $('#setting-retouch-preset').value === 'balanced' ? 'balanced' : 'subtle' };
   try {
     await writeFrames(next.customFrames);await writeSettings(next);next.customFrames=await readFrames();settings = next; framesRevision++;
+    if (!settings.retouchEnabled) state.retouchOn = false;
+    else if (screen !== 'camera') state.retouchOn = Boolean(settings.retouchDefaultOn);
+    syncFaceRetouchConfig();
+    renderRetouchUI();
     document.body.dataset.fillLight = String(!!settings.fillLight);
     if (!settings.customFrames.some(item => item.id === state.customId)) state.customId = null;
     applyBranding(); renderFrames({ force: true });
@@ -2265,6 +2358,8 @@ if ('guideMode' in settings) {
   delete settings.guideMode;
 }
 syncGuide();
+state.retouchOn = Boolean(settings.retouchEnabled !== false && settings.retouchDefaultOn === true);
+syncFaceRetouchConfig();
 settings.school = String(settings.school || '').replace(/^haegang high school$/i,'Haegang High School');
 document.body.dataset.fillLight = String(!!settings.fillLight);
 applyBranding();
