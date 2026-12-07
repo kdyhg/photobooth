@@ -25,6 +25,7 @@ export function createPreflightRunner({
   getSession,
   refreshSession,
   inspectCamera,
+  inspectRetouch = null,
   getQueueSummary,
   isTestMode = () => false
 }) {
@@ -63,6 +64,7 @@ export function createPreflightRunner({
     return [
       { id: 'auth', label: '운영 PIN 인증', status: 'running', detail: '부스 연결 세션을 확인하고 있어요...' },
       { id: 'camera', label: '카메라 · 실수신 영상', status: 'running', detail: '현재 카메라 연결과 프레임 상태를 읽고 있어요...' },
+      { id: 'retouch', label: '실시간 얼굴 보정', status: 'running', detail: '로컬 모델 자산과 워커 상태를 확인하고 있어요...' },
       { id: 'storage', label: '사진 서버 · 저장소', status: 'running', detail: '저장소 응답을 확인하고 있어요...' },
       { id: 'drive', label: 'Google Drive 접근', status: 'running', detail: 'Drive 구성과 읽기 상태를 확인하고 있어요...' },
       { id: 'gateway', label: '미디어 게이트웨이', status: 'running', detail: '게이트웨이 상태를 확인하고 있어요...' },
@@ -161,6 +163,78 @@ export function createPreflightRunner({
     }
   }
 
+  async function evaluateRetouch() {
+    try {
+      const info = typeof inspectRetouch === 'function' ? await inspectRetouch() : null;
+      if (!info || !info.enabled) {
+        return {
+          id: 'retouch',
+          label: '실시간 얼굴 보정',
+          status: 'ok',
+          detail: '운영 설정에서 꺼짐 · 모델/워커 미로드 (추가 부하 없음)'
+        };
+      }
+      const strongText = info.strongAllowed ? '강한 성형 허용됨' : '강한 성형 꺼짐(자연 보정만)';
+      if (info.state === 'unsupported' || info.state === 'auto-off') {
+        return {
+          id: 'retouch',
+          label: '실시간 얼굴 보정',
+          status: 'warn',
+          detail: `보정 일시 해제(${info.reason || '지원 불가/오류'}) · 기본 6종 필터와 촬영은 정상 동작해요.`
+        };
+      }
+      if (typeof Worker !== 'function' || typeof WebAssembly !== 'object') {
+        return {
+          id: 'retouch',
+          label: '실시간 얼굴 보정',
+          status: 'warn',
+          detail: '이 브라우저에서는 Web Worker 또는 WebAssembly를 지원하지 않아 기본 필터로 촬영돼요.'
+        };
+      }
+      const [wasmRes, modelRes] = await Promise.all([
+        fetch('/vendor/mediapipe/wasm/vision_wasm_internal.wasm', { method: 'HEAD', signal: AbortSignal.timeout(4000) }).catch(() => null),
+        fetch('/vendor/mediapipe/models/face_landmarker.task', { method: 'HEAD', signal: AbortSignal.timeout(4000) }).catch(() => null)
+      ]);
+      if (!wasmRes?.ok || !modelRes?.ok) {
+        return {
+          id: 'retouch',
+          label: '실시간 얼굴 보정',
+          status: 'warn',
+          detail: '로컬 WASM 또는 랜드마크 모델 파일에 접근하지 못했어요. 기본 6종 필터와 촬영은 정상 동작해요.'
+        };
+      }
+      if (info.state === 'degraded') {
+        return {
+          id: 'retouch',
+          label: '실시간 얼굴 보정',
+          status: 'warn',
+          detail: `기본 보정 적용 중(${info.reason || '기기 부하 완화'}) · ${strongText}`
+        };
+      }
+      if (info.state === 'ready') {
+        return {
+          id: 'retouch',
+          label: '실시간 얼굴 보정',
+          status: 'ok',
+          detail: `로컬 엔진 준비됨(${info.delegate || 'CPU'} WASM · ${strongText}${info.lastInferenceMs ? ` · 최근 추론 ${info.lastInferenceMs}ms` : ''})`
+        };
+      }
+      return {
+        id: 'retouch',
+        label: '실시간 얼굴 보정',
+        status: 'ok',
+        detail: `로컬 모델·WASM 확인됨 · 참가자가 보정 켜기를 누르면 준비돼요 (${strongText})`
+      };
+    } catch {
+      return {
+        id: 'retouch',
+        label: '실시간 얼굴 보정',
+        status: 'warn',
+        detail: '얼굴 보정 상태를 확인하지 못했어요. 기본 촬영은 정상 동작해요.'
+      };
+    }
+  }
+
   async function evaluateLocalQueue() {
     try {
       const summary = await getQueueSummary();
@@ -221,6 +295,7 @@ export function createPreflightRunner({
     try {
       // 1) Local checks run independently without interrupting streams.
       const cameraPromise = evaluateCamera().then(res => update('camera', res));
+      const retouchPromise = evaluateRetouch().then(res => update('retouch', res));
       const queuePromise = evaluateLocalQueue().then(res => update('localQueue', res));
 
       // 2) Verify session & run server-side /api/ops/preflight if paired.
@@ -294,7 +369,7 @@ export function createPreflightRunner({
         }
       }
 
-      await Promise.allSettled([cameraPromise, queuePromise]);
+      await Promise.allSettled([cameraPromise, retouchPromise, queuePromise]);
 
       const fails = state.filter(item => item.status === 'fail').length;
       const warns = state.filter(item => item.status === 'warn').length;
