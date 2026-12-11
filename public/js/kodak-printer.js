@@ -48,7 +48,7 @@ function createStore(){
       if(rows.some(r=>r.id===job.id))return false;
       const keep=rows.filter(r=>r.state==='printing'||Date.now()-r.createdAt<DAY);
       for(const r of rows)if(!keep.includes(r))s.delete(r.id);
-      if(keep.length>=MAX_JOBS||keep.reduce((n,r)=>n+(r.jpeg?.size||0),0)+job.jpeg.size>MAX_BYTES)throw Error('인쇄 저장 한도 도달 · 완료 항목을 정리해 주세요.');
+      if(keep.filter(r=>r.jpeg).length>=MAX_JOBS||keep.reduce((n,r)=>n+(r.jpeg?.size||0),0)+job.jpeg.size>MAX_BYTES)throw Error('인쇄 저장 한도 도달 · 완료 항목을 정리해 주세요.');
       s.add(job);return true;
     }),
     change:(id,allowed,patch)=>tx('readwrite',(s,rows)=>{const r=rows.find(v=>v.id===id);if(!r||!allowed.includes(r.state))return false;s.put({...r,...patch,updatedAt:Date.now()});return true;}),
@@ -63,7 +63,6 @@ function createStore(){
     }}),
     prune:()=>tx('readwrite',(s,rows)=>{for(const r of rows)if(r.state!=='printing'&&Date.now()-r.createdAt>=DAY)s.delete(r.id);}),
     clearFinished:()=>tx('readwrite',(s,rows)=>{for(const r of rows)if(['done','cancelled'].includes(r.state))s.put({...r,jpeg:null});}),
-    removeExpired:()=>tx('readwrite',(s,rows)=>{for(const r of rows)if(r.state!=='printing'&&Date.now()-r.createdAt>=DAY)s.delete(r.id);})
   };
 }
 export function createKodakPrinter({onChange=()=>{},onError=()=>{}}={}){
@@ -121,11 +120,13 @@ export function createKodakPrinter({onChange=()=>{},onError=()=>{}}={}){
   function disconnect(){if(working||connecting||checking)return;if(device?.gatt?.connected)device.gatt.disconnect();writer=reader=null;releaseLease();paused=true;notice='연결 해제됨';emit();}
   async function enqueue({id,blob,layout,createdAt}){
     if(!auto)return false;
-    await initialize();if(!ready)throw Error('인쇄 저장소를 열 수 없어요.');
-    const existing=await store.list();if(existing.some(r=>r.id===id))return false;
-    const jpeg=await makeJpeg(blob,layout);
-    const added=await store.add({id,layout,createdAt:createdAt||Date.now(),updatedAt:Date.now(),jpeg,state:'pending',manual:false,attempts:0,message:''});
-    await refresh();kick();return added;
+    try{
+      await initialize();if(!ready)throw Error('인쇄 저장소를 열 수 없어요.');
+      const existing=await store.list();if(existing.some(r=>r.id===id))return false;
+      const jpeg=await makeJpeg(blob,layout);
+      const added=await store.add({id,layout,createdAt:createdAt||Date.now(),updatedAt:Date.now(),jpeg,state:'pending',manual:false,attempts:0,message:''});
+      await refresh();kick();return added;
+    }catch(e){error(e);throw e;}
   }
   function setAuto(value){
     auto=Boolean(value);try{localStorage.setItem('four-shots-kodak-auto',String(auto));}catch{notice='자동 인쇄 설정을 영구 저장하지 못했어요.';}
@@ -138,7 +139,7 @@ export function createKodakPrinter({onChange=()=>{},onError=()=>{}}={}){
     try{const s=await status();if(s.fault)throw Error(faultMessage(s));if(s.busy)throw Error('프린터가 아직 작동 중이에요.');paused=false;notice='대기열 재개 가능';}
     catch(e){paused=true;error(e);}finally{checking=false;emit();kick();}
   }
-  async function action(id,kind){
+  async function performAction(id,kind){
     if(active===id)return;
     const r=rows.find(v=>v.id===id);if(!r)return;
     if(kind==='retry'){
@@ -154,6 +155,7 @@ export function createKodakPrinter({onChange=()=>{},onError=()=>{}}={}){
     }
     await refresh();kick();
   }
+  async function action(id,kind){try{await performAction(id,kind);}catch(e){error(e);}}
   async function printJob(job){
     let started=false;
     try{
@@ -196,18 +198,19 @@ export function createKodakPrinter({onChange=()=>{},onError=()=>{}}={}){
     }catch(e){paused=true;error(e);}
     finally{active=null;working=false;progress=0;if(!connected())releaseLease();emit();}
   }
-  function kick(){void drain();}
+  function kick(){if(!rows.some(r=>r.state==='uncertain')&&rows.some(r=>r.state==='pending'&&(auto||r.manual)))void drain();}
   // Idle status reads never overlap with the write loop.
   async function idleCheck(){
     if(!connected()||working||checking||connecting)return;
     checking=true;
     try{const s=await status();if(s.fault){paused=true;notice=faultMessage(s);emit();}else if(s.busy){paused=true;notice='프린터 작동 중 · 완료 후 재개';emit();}}
-    catch(e){paused=true;error(e);}finally{checking=false;}
+    catch(e){paused=true;error(e);}finally{checking=false;kick();}
   }
   const interval=setInterval(()=>{if(connected()&&(auto||rows.some(r=>r.state==='pending')))void idleCheck();},10000);
+  const expiryInterval=setInterval(()=>{if(!working)void store.prune().then(refresh).catch(error);},60000);
   // No device picker, print, or server request on startup.
   void initialize();
-  return {snapshot,connect,disconnect,setAuto,enqueue,resume,action,refresh,clearFinished:async()=>{await store.clearFinished();await refresh();},dispose:()=>{clearInterval(interval);disconnect();}};
+  return {snapshot,connect,disconnect,setAuto,enqueue,resume,action,refresh,clearFinished:async()=>{await store.clearFinished();await refresh();},dispose:()=>{clearInterval(interval);clearInterval(expiryInterval);disconnect();}};
 }
 // Mount only inside the existing operator dialog.
 export function mountKodakPrinter(panel,{onError=()=>{}}={}){
