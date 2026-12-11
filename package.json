@@ -12,7 +12,7 @@
     "dev": "node --watch --env-file-if-exists=.env server/index.js",
     "assets": "node scripts/generate-assets.mjs",
     "build:client": "node scripts/build-client.mjs",
-    "test": "node --test tests/server.test.js",
+    "test": "node --test tests/server.test.js tests/kodak-printer.test.js",
     "test:e2e": "playwright test"
   },
   "overrides": {
