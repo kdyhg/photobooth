@@ -14,6 +14,7 @@ import { startTimelapse } from './timelapse.js';
 import { createProcessing } from './processing.js';
 import { createResultSession } from './result-session.js';
 import './viewport.js';
+import { mountKodakPrinter } from './kodak-printer.js';
 
 const $ = selector => document.querySelector(selector);
 const CLOSE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
@@ -40,6 +41,7 @@ const stepTimer = createStepTimer({
 let timelapse, videoBlob, videoExpected = false, videoProcessing = false, videoUploading = false, videoUploaded = false, videoFailed = false;
 let videoSkipped = false, revealing = false, photoError = '', videoError = '';
 const processing = createProcessing();
+const kodakPrinter = mountKodakPrinter(document.querySelector('#settings-printer'),{onError:message=>console.warn('Kodak print:',message)});
 const resultSession = createResultSession(resetSession);
 const video = $('#camera-video');
 let autoSelectedRoomId = '', remoteExpiryTimer, remoteExpiryHudTimer = 0, cameraSourceChangedInDialog = false;
@@ -1222,6 +1224,10 @@ async function completeSelection(indices){
     if (processingRun !== run || screen !== 'processing') return;
     processing.update('composition',1);
     resultBlob = blob; uploaded = false;
+    // Printing owns its own Blob/IDB queue; never await or interrupt photo/video QR processing.
+    if (!settings.testMode && kodakPrinter?.snapshot().auto) {
+      void kodakPrinter.enqueue({id:movieId,blob,layout:finalConfig.layout,createdAt:state.capturedAt||Date.now()}).catch(error=>console.warn('Kodak enqueue:',error.message));
+    }
     if (resultObjectUrl) URL.revokeObjectURL(resultObjectUrl);
     resultObjectUrl = URL.createObjectURL(blob); $('#result-image').src = resultObjectUrl;
     $('#qr-image').hidden = true; $('#qr-placeholder').hidden = false;
@@ -2065,6 +2071,7 @@ function settingsTab(tab) {
   document.querySelectorAll('[data-settings-tab]').forEach(button => button.setAttribute('aria-selected',String(button.dataset.settingsTab === tab)));
   document.querySelectorAll('[data-settings-panel]').forEach(panel => { panel.hidden = panel.dataset.settingsPanel !== tab; });
   if (tab === 'remote') renderRemoteUI(remoteCamera.getState());
+  if (tab === 'printer') kodakPrinter?.render();
   if (tab === 'ops') { loadOpsStats({ force: false }); renderQueueOps(); }
   syncRemotePower();
 }
