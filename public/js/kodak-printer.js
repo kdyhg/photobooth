@@ -65,10 +65,10 @@ function createStore(){
     clearFinished:()=>tx('readwrite',(s,rows)=>{for(const r of rows)if(['done','cancelled'].includes(r.state))s.put({...r,jpeg:null});}),
   };
 }
-export function createKodakPrinter({onChange=()=>{},onError=()=>{}}={}){
-  const store=createStore();let auto=false,device,writer,reader,working=false,connecting=false,checking=false,paused=false,active=null,progress=0,notice='',rows=[],ready=false,init,leaseRelease=null,leasePending=false,renderVersion=0;
-  const supported=()=>Boolean(navigator.bluetooth?.requestDevice);
-  try{auto=localStorage.getItem('four-shots-kodak-auto')==='true';}catch{}
+export function createKodakPrinter({onChange=()=>{},onError=()=>{},store=createStore(),encode=makeJpeg,delay=wait,browser=globalThis.navigator,prefs}={}){
+ let auto=false,device,writer,reader,working=false,connecting=false,checking=false,paused=false,active=null,progress=0,notice='',rows=[],ready=false,init,leaseRelease=null,leasePending=false,renderVersion=0;
+  const supported=()=>Boolean(browser?.bluetooth?.requestDevice);
+  try{auto=(prefs??globalThis.localStorage)?.getItem('four-shots-kodak-auto')==='true';}catch{}
   const connected=()=>Boolean(device?.gatt?.connected&&writer&&reader);
   const snapshot=()=>({auto,connected:connected(),supported:supported(),working,connecting,paused,ready,active,progress,notice,rows});
   function emit(){try{onChange(snapshot());}catch{}}
@@ -76,11 +76,11 @@ export function createKodakPrinter({onChange=()=>{},onError=()=>{}}={}){
   function error(e){notice=e?.message||String(e);emit();try{onError(notice);}catch{}}
   async function acquireLease(){
     if(leaseRelease)return;
-    if(!navigator.locks?.request)return; // Bluefy builds without Web Locks: use only one booth tab.
+    if(!browser.locks?.request)return; // Bluefy builds without Web Locks: use only one booth tab.
     if(leasePending)throw Error('프린터 연결 중이에요.');
     leasePending=true;
     try{await new Promise((resolve,reject)=>{
-      navigator.locks.request('four-shots-kodak-printer',{ifAvailable:true},lock=>{
+      browser.locks.request('four-shots-kodak-printer',{ifAvailable:true},lock=>{
         if(!lock){reject(Error('다른 부스 탭이 프린터를 사용 중이에요.'));return;}
         return new Promise(done=>{leaseRelease=done;resolve();});
       }).catch(reject);
@@ -100,7 +100,7 @@ export function createKodakPrinter({onChange=()=>{},onError=()=>{}}={}){
     connecting=true;emit();
     try{
       // Keep the picker directly in the user gesture. No await before requestDevice.
-      const selected=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[UUID('cb')]});
+      const selected=await browser.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[UUID('cb')]});
       await initialize();if(!ready)throw Error('인쇄 저장소를 열 수 없어요.');
       await acquireLease();
       await store.recover();await refresh();
@@ -123,13 +123,13 @@ export function createKodakPrinter({onChange=()=>{},onError=()=>{}}={}){
     try{
       await initialize();if(!ready)throw Error('인쇄 저장소를 열 수 없어요.');
       const existing=await store.list();if(existing.some(r=>r.id===id))return false;
-      const jpeg=await makeJpeg(blob,layout);
+      const jpeg=await encode(blob,layout);
       const added=await store.add({id,layout,createdAt:createdAt||Date.now(),updatedAt:Date.now(),jpeg,state:'pending',manual:false,attempts:0,message:''});
       await refresh();kick();return added;
     }catch(e){error(e);throw e;}
   }
   function setAuto(value){
-    auto=Boolean(value);try{localStorage.setItem('four-shots-kodak-auto',String(auto));}catch{notice='자동 인쇄 설정을 영구 저장하지 못했어요.';}
+    auto=Boolean(value);try{(prefs??globalThis.localStorage)?.setItem('four-shots-kodak-auto',String(auto));}catch{notice='자동 인쇄 설정을 영구 저장하지 못했어요.';}
     emit();if(auto)kick();
   }
   async function resume(){
@@ -165,9 +165,9 @@ export function createKodakPrinter({onChange=()=>{},onError=()=>{}}={}){
       const b=new Uint8Array(await job.jpeg.arrayBuffer());
       if(!jpegValid(b))throw Error('JPEG 데이터 오류');
       const send=async data=>{if(!connected())throw Error('전송 중 블루투스 연결 끊김');await writer.writeValueWithoutResponse(data);};
-      started=true;await send(header(b.length));await wait(10);
+      started=true;await send(header(b.length));await delay(10);
       for(let off=0;off<b.length;off+=200){
-        await send(packet(b,off));await wait(5);
+        await send(packet(b,off));await delay(5);
         if(off%10000===0||off+200>=b.length){progress=Math.min(100,Math.round((off+200)/b.length*100));notice='사진 전송 중 '+progress+'%';emit();}
       }
       notice='사진 전송 완료 · 실제 인쇄 완료 확인 중';emit();
@@ -177,7 +177,7 @@ export function createKodakPrinter({onChange=()=>{},onError=()=>{}}={}){
         if(completed(before.raw,s.raw,busySeen)){
           await store.change(job.id,['printing'],{state:'done',manual:false,message:'프린터 완료 상태 확인'});notice='인쇄 완료';return;
         }
-        await wait(600);
+        await delay(600);
       }
       throw Error('인쇄 완료를 확인하지 못했어요.');
     }catch(e){
