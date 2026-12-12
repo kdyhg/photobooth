@@ -1,4 +1,4 @@
-// Cloudflare Workers FREE Media Transfer Gateway for "우리의 네컷"
+// Cloudflare Workers FREE Media Transfer Gateway for "해강네컷"
 // - Native Web Fetch + Web Crypto only (stays well within Free 10ms CPU limit)
 // - No image/video encoding, no full-file buffering on download, strict HMAC capabilities
 // - Fixed allowlisted upstreams (Google Drive API v3 + configured Supabase Storage origin)

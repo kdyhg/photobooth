@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "우리의 네컷 · 학교 포토부스",
-  "short_name": "우리의 네컷",
-  "description": "우리만의 프레임으로 남기는 네 장의 추억",
+  "name": "해강네컷",
+  "short_name": "해강네컷",
+  "description": "네 장에 담는, 지금 우리의 순간. 해강네컷 아이패드 학교 포토부스.",
   "lang": "ko",
   "start_url": "/",
   "scope": "/",

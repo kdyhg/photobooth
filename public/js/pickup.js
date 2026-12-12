@@ -77,7 +77,7 @@ function revokeMediaUrls() {
 function configureVideoButtons() {
   const type = videoMime();
   const ext = type === 'video/mp4' ? 'mp4' : 'webm';
-  const probe = new File([''], `우리의-타임랩스.${ext}`, { type });
+  const probe = new File([''], `해강네컷-타임랩스.${ext}`, { type });
   const supported = canShare(probe);
   const shareBtn = $('#pickup-video-share');
   const downloadLink = $('#pickup-video-download');

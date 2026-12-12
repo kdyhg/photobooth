@@ -1,4 +1,4 @@
--- School Photobooth ("우리의 네컷") — Migration 002: Google Drive primary archive & festival ops stats
+-- School Photobooth ("해강네컷") — Migration 002: Google Drive primary archive & festival ops stats
 -- Additive and idempotent: safe to run multiple times after 001_photobooth.sql.
 -- Preserves all existing rows, 24h pickup TTLs, private bucket settings, and RLS lockdown.
 
