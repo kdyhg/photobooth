@@ -3,7 +3,7 @@ import { warmCamera, startCamera, detachCamera, keepAwake, capture, prepareCamer
 import { createRemoteCamera } from './remote-camera.js';
 import { FILTERS } from './camera-effects.js';
 import { createFaceRetouchController } from './face-retouch.js';
-import { THEMES, BUILTIN_OVERLAYS, LAYOUTS, geometry, compose, toBlob, loadImage, characterCount, truncate } from './compositor.js';
+import { THEMES, BUILTIN_OVERLAYS, LAYOUTS, geometry, printOutputWidth, compose, toBlob, loadImage, characterCount, truncate } from './compositor.js';
 import { createHero } from './hero3d.js';
 import { createPrintStage, computeCaptionCloseup } from './print-stage.js';
 import { createStepTimer, fillSelectionIndices } from './step-timer.js';
@@ -1275,13 +1275,20 @@ async function completeSelection(indices){
     const finalConfig = config(state.shots);
     capturing = false; showScreen('processing'); processing.start(videoExpected);
     const processingRun = run;
-    // Fetch deterministic pickup QR first so saved PNG & printed JPEG embed the exact pickup QR at bottom-left.
+    // Fetch deterministic pickup QR once so saved 1x PNG & 2x supersampled print canvas embed the exact pickup QR at bottom-left.
     // Timelapse uses finalConfig without qrDataUrl so video stays clean.
+    const shouldAutoPrint = Boolean(!settings.testMode && kodakPrinter?.snapshot().auto);
+    const qrPromise = requestPhotoQrDataUrl(movieId);
     const photoJob = (async () => {
-      const embeddedQr = await requestPhotoQrDataUrl(movieId);
+      const embeddedQr = await qrPromise;
       const canvas = await compose({ ...finalConfig, qrDataUrl: embeddedQr }, document.createElement('canvas'));
-      return toBlob(canvas);
+      try { return await toBlob(canvas); }
+      finally { canvas.width = 0; canvas.height = 0; }
     })();
+    const printCanvasJob = shouldAutoPrint ? (async () => {
+      const embeddedQr = await qrPromise;
+      return compose({ ...finalConfig, qrDataUrl: embeddedQr }, document.createElement('canvas'), printOutputWidth(finalConfig.layout));
+    })().catch(() => null) : Promise.resolve(null);
     let movieJob = Promise.resolve();
     if (timelapse) {
       videoProcessing = true;
@@ -1356,14 +1363,28 @@ async function completeSelection(indices){
         }
       });
     }
-    Promise.allSettled([photoJob,movieJob]).then(() => finalConfig.shots.forEach(shot => { shot.width = 0; }));
+    Promise.allSettled([photoJob,movieJob,printCanvasJob]).then(() => finalConfig.shots.forEach(shot => { shot.width = 0; }));
     const blob = await photoJob;
-    if (processingRun !== run || screen !== 'processing') return;
+    if (processingRun !== run || screen !== 'processing') {
+      void printCanvasJob.then(c => { if (c) { c.width = 0; c.height = 0; } });
+      return;
+    }
     processing.update('composition',1);
     resultBlob = blob; uploaded = false;
     // Printing owns its own Blob/IDB queue; never await or interrupt photo/video QR processing.
-    if (!settings.testMode && kodakPrinter?.snapshot().auto) {
-      void kodakPrinter.enqueue({id:movieId,blob,layout:finalConfig.layout,createdAt:state.capturedAt||Date.now(),sheets:printSheetsForTeam}).catch(error=>console.warn('Kodak enqueue:',error.message));
+    if (shouldAutoPrint && !settings.testMode && kodakPrinter?.snapshot().auto) {
+      const createdAt = state.capturedAt || Date.now();
+      void printCanvasJob.then(async printCanvas => {
+        try {
+          await kodakPrinter.enqueue({ id: movieId, blob: printCanvas || blob, layout: finalConfig.layout, createdAt, sheets: printSheetsForTeam });
+        } catch (error) {
+          console.warn('Kodak enqueue:', error.message);
+        } finally {
+          if (printCanvas) { printCanvas.width = 0; printCanvas.height = 0; }
+        }
+      });
+    } else {
+      void printCanvasJob.then(c => { if (c) { c.width = 0; c.height = 0; } });
     }
     if (resultObjectUrl) URL.revokeObjectURL(resultObjectUrl);
     resultObjectUrl = URL.createObjectURL(blob); $('#result-image').src = resultObjectUrl;

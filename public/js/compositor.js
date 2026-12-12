@@ -84,10 +84,16 @@ export function loadImage(src) {
   pending.catch(() => { if (imageCache.get(src) === pending) imageCache.delete(src); });
   return pending;
 }
+export function printOutputWidth(layout) {
+  const g = geometry(layout);
+  return g.width * 2;
+}
 export function cover(ctx, image, x, y, width, height) {
   const iw = image.videoWidth || image.naturalWidth || image.width;
   const ih = image.videoHeight || image.naturalHeight || image.height;
   const scale = Math.max(width / iw, height / ih);
+  ctx.imageSmoothingEnabled = true;
+  if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(image, (iw - width / scale) / 2, (ih - height / scale) / 2, width / scale, height / scale, x, y, width, height);
 }
 function fitText(ctx, text, maxWidth, maxSize, minSize, font = 'gothic') {
@@ -255,7 +261,10 @@ export function drawCaptionGuide(ctx, { layout, themeId, customFrame, showCaptio
 export async function compose(config, canvas, outputWidth) {
   const g = geometry(config.layout), scale = outputWidth ? outputWidth / g.width : 1;
   canvas.width = Math.round(g.width * scale); canvas.height = Math.round(g.height * scale);
-  const ctx = canvas.getContext('2d'); ctx.scale(scale, scale); drawBackground(ctx, config);
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
+  ctx.scale(scale, scale); drawBackground(ctx, config);
   await drawOverlay(ctx, config); drawCaptionGuide(ctx, config); await drawFooter(ctx, config); drawCaptureDate(ctx, config, scale);
   await drawPhotoQr(ctx, config);
   return canvas;

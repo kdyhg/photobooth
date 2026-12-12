@@ -9,6 +9,10 @@ import {
   PRINT_CANVAS,
   PRINT_SAFE_INSET,
   PRINT_JPEG_QUALITY,
+  PRINT_ENHANCE_PRESETS,
+  normalizeEnhancePreset,
+  qrExclusionRects,
+  enhancePrintImageData,
   stripCutGuideSpec,
   drawStripCutGuide,
   placement,
@@ -96,6 +100,8 @@ function fixture({ failAt = 0, busyCode = 1, seed = [], postSendStatuses = null,
   const data = new Map(seed.map(x => [x.id, { ...x }]));
   const writes = [];
   let auto = false, readCount = 0, connected = false, callback = null, removed = 0, phase = 0;
+  const savedPrefs = new Map();
+  const encodeOpts = [];
   let seqIdx = 0;
   let clock = 1_700_000_000_000;
   const store = {
@@ -186,8 +192,8 @@ function fixture({ failAt = 0, busyCode = 1, seed = [], postSendStatuses = null,
   const printer = createKodakPrinter({
     store,
     browser,
-    prefs: { getItem: () => String(auto), setItem: (_, v) => { auto = v === 'true'; } },
-    encode: async b => ({ jpeg: b, thumb: b }),
+    prefs: { getItem: k => (k === 'four-shots-kodak-auto' ? String(auto) : savedPrefs.get(k) ?? null), setItem: (k, v) => { if (k === 'four-shots-kodak-auto') auto = v === 'true'; else savedPrefs.set(k, String(v)); } },
+    encode: async (b, _l, opts) => { encodeOpts.push(opts); return { jpeg: b, thumb: b }; },
     now: () => clock,
     delay: async ms => { clock += ms >= 600 ? stepMs : ms; },
     transientFaultGraceMs
@@ -195,7 +201,7 @@ function fixture({ failAt = 0, busyCode = 1, seed = [], postSendStatuses = null,
   const bytes = Uint8Array.from([255, 216, 1, 2, 3, 255, 217]);
   const image = { size: bytes.length, arrayBuffer: async () => bytes.buffer };
   const put = id => printer.enqueue({ id, blob: image, layout: 'grid', createdAt: Date.now() });
-  return { printer, writes, data, put, getRemoved: () => removed, triggerUnexpectedDisconnect: () => { connected = false; callback?.(); } };
+  return { printer, writes, data, put, encodeOpts, getRemoved: () => removed, triggerUnexpectedDisconnect: () => { connected = false; callback?.(); } };
 }
 
 async function until(fn) {
@@ -371,4 +377,79 @@ test('stripCutGuideSpec places center seam at x=620 for 1:3 dual-strip and skips
   assert.equal(strokes.length, 6);
   assert.equal(stripCutGuideSpec(placement('grid', 1200, 1800)), null);
   assert.equal(drawStripCutGuide(fakeCtx, placement('postcard', 1800, 1200)), false);
+});
+
+test('qrExclusionRects covers both 1:3 strip QR zones and rotated postcard QR zone within canvas', () => {
+  const stripRects = qrExclusionRects('strip', placement('strip', 600, 1800));
+  assert.equal(stripRects.length, 2);
+  assert.ok(stripRects[0].x < 620 && stripRects[1].x > 620);
+  assert.equal(stripRects[0].y, stripRects[1].y);
+  for (const r of stripRects) {
+    assert.ok(r.x >= 0 && r.y >= 0 && r.x + r.w <= PRINT_CANVAS.width && r.y + r.h <= PRINT_CANVAS.height);
+  }
+  const postRects = qrExclusionRects('postcard', placement('postcard', 1800, 1200));
+  assert.equal(postRects.length, 1);
+  assert.ok(postRects[0].x >= 0 && postRects[0].y >= 0);
+  assert.ok(postRects[0].x + postRects[0].w <= PRINT_CANVAS.width);
+  assert.ok(postRects[0].y + postRects[0].h <= PRINT_CANVAS.height);
+});
+
+test('enhancePrintImageData sharpens photo edges while keeping QR exclusion zone bit-identical', () => {
+  assert.equal(normalizeEnhancePreset('unknown'), 'subtle');
+  assert.equal(normalizeEnhancePreset('off'), 'off');
+  assert.equal(normalizeEnhancePreset('medium'), 'medium');
+  assert.ok(PRINT_ENHANCE_PRESETS.subtle.sharpAmount > 0 && PRINT_ENHANCE_PRESETS.medium.sharpAmount > PRINT_ENHANCE_PRESETS.subtle.sharpAmount);
+
+  const w = 16, h = 16;
+  const makePattern = () => {
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        const bright = x >= 8 ? 190 : 80;
+        data[i] = bright;
+        data[i + 1] = bright - 10;
+        data[i + 2] = bright - 20;
+        data[i + 3] = 255;
+      }
+    }
+    return { width: w, height: h, data };
+  };
+
+  // 'off' does not modify pixels.
+  const offImg = makePattern();
+  const offSnap = offImg.data.slice();
+  assert.equal(enhancePrintImageData(offImg, 'off'), false);
+  assert.deepEqual([...offImg.data], [...offSnap]);
+
+  // 'medium' boosts edge contrast outside excludeRects, leaves excludeRects untouched.
+  const img = makePattern();
+  const qrRect = { x: 0, y: 10, w: 6, h: 6 };
+  const beforeQr = [];
+  for (let y = 10; y < 16; y++) for (let x = 0; x < 6; x++) beforeQr.push(img.data[(y * w + x) * 4]);
+  assert.equal(enhancePrintImageData(img, 'medium', { bounds: { x: 0, y: 0, w, h }, excludeRects: [qrRect] }), true);
+
+  // Edge at x=8, y=4 should be brighter than original 190; x=7, y=4 darker than original 80.
+  assert.ok(img.data[(4 * w + 8) * 4] > 190);
+  assert.ok(img.data[(4 * w + 7) * 4] < 80);
+
+  // QR exclusion zone must remain bit-identical.
+  const afterQr = [];
+  for (let y = 10; y < 16; y++) for (let x = 0; x < 6; x++) afterQr.push(img.data[(y * w + x) * 4]);
+  assert.deepEqual(afterQr, beforeQr);
+});
+
+test('setEnhance persists preset and passes it into print encoder', async () => {
+  const f = fixture();
+  try {
+    await until(() => f.printer.snapshot().ready);
+    assert.equal(f.printer.snapshot().enhance, 'subtle');
+    f.printer.setEnhance('medium');
+    assert.equal(f.printer.snapshot().enhance, 'medium');
+    f.printer.setAuto(true);
+    await f.put('enhance-job');
+    assert.equal(f.encodeOpts.at(-1)?.enhance, 'medium');
+  } finally {
+    f.printer.dispose();
+  }
 });

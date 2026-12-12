@@ -1,4 +1,5 @@
 // Local-only PD460 spooler. Framing and pacing match the successful Bluefy test.
+import { geometry } from './compositor.js';
 const UUID = x => '9877e0' + x + '-a4d5-4860-a50b-ac10d83b6967';
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const DAY = 86400000, MAX_JOBS = 40, MAX_BYTES = 60 * 1024 * 1024;
@@ -11,6 +12,14 @@ const TRANSIENT_FAULT14_GRACE_MS = 10000;
 export const PRINT_CANVAS = Object.freeze({ width: 1240, height: 1864 });
 export const PRINT_SAFE_INSET = Object.freeze({ x: 48, y: 74 });
 export const PRINT_JPEG_QUALITY = 0.96;
+export const PRINT_ENHANCE_PRESETS = Object.freeze({
+  off: Object.freeze({ id: 'off', contrast: 1, saturation: 1, blackPull: 0, sharpAmount: 0, sharpThreshold: 0 }),
+  subtle: Object.freeze({ id: 'subtle', contrast: 1.07, saturation: 1.07, blackPull: 4, sharpAmount: 0.45, sharpThreshold: 5 }),
+  medium: Object.freeze({ id: 'medium', contrast: 1.13, saturation: 1.13, blackPull: 7, sharpAmount: 0.78, sharpThreshold: 4 })
+});
+export function normalizeEnhancePreset(value) {
+  return value === 'off' || value === 'medium' ? value : 'subtle';
+}
 
 const FAULT = {
   1: '리본 소진 가능',
@@ -135,10 +144,156 @@ export function drawStripCutGuide(ctx, p, edgeFill = '#fff') {
   return true;
 }
 
+
+export function qrExclusionRects(layout, p, pad = 4) {
+  if (!p) return [];
+  const g = geometry(layout);
+  const qr = g?.footer?.qr;
+  if (!qr) return [];
+  const rects = [];
+  if (p.rotated) {
+    // Postcard draw: translate(p.x + p.w, p.y) -> rotate(+90 deg) -> drawImage(img, 0, 0, p.h, p.w)
+    const u0 = qr.x / g.width;
+    const u1 = (qr.x + qr.size) / g.width;
+    const v0 = qr.y / g.height;
+    const v1 = (qr.y + qr.size) / g.height;
+    rects.push({
+      x: Math.max(0, Math.floor(p.x + p.w - v1 * p.w) - pad),
+      y: Math.max(0, Math.floor(p.y + u0 * p.h) - pad),
+      w: Math.ceil((v1 - v0) * p.w) + pad * 2,
+      h: Math.ceil((u1 - u0) * p.h) + pad * 2
+    });
+  } else {
+    const sx = p.w / g.width;
+    const sy = p.h / g.height;
+    for (let i = 0; i < p.copies; i++) {
+      const baseX = p.x + i * p.w;
+      rects.push({
+        x: Math.max(0, Math.floor(baseX + qr.x * sx) - pad),
+        y: Math.max(0, Math.floor(p.y + qr.y * sy) - pad),
+        w: Math.ceil(qr.size * sx) + pad * 2,
+        h: Math.ceil(qr.size * sy) + pad * 2
+      });
+    }
+  }
+  return rects;
+}
+
+function clampByte(v) {
+  return v <= 0 ? 0 : v >= 255 ? 255 : Math.round(v);
+}
+
+// Print-only luminance unsharp mask + subtle dye-sub tone/saturation boost.
+// Leaves QR regions (excludeRects) and pixels outside print bounds completely untouched.
+export function enhancePrintImageData(imageData, presetId = 'subtle', { bounds = null, excludeRects = [] } = {}) {
+  const preset = PRINT_ENHANCE_PRESETS[normalizeEnhancePreset(presetId)];
+  if (!preset || preset.id === 'off' || !imageData?.data) return false;
+  const width = imageData.width;
+  const height = imageData.height;
+  const data = imageData.data;
+  if (width < 3 || height < 3) return false;
+
+  const x0 = Math.max(0, Math.floor(bounds ? bounds.x : 0));
+  const y0 = Math.max(0, Math.floor(bounds ? bounds.y : 0));
+  const x1 = Math.min(width, Math.ceil(bounds ? bounds.x + bounds.w : width));
+  const y1 = Math.min(height, Math.ceil(bounds ? bounds.y + bounds.h : height));
+  const bw = x1 - x0;
+  const bh = y1 - y0;
+  if (bw < 3 || bh < 3) return false;
+
+  const { contrast, saturation, blackPull, sharpAmount, sharpThreshold } = preset;
+
+  // Build luminance buffer only for the active print bounds so memory stays compact (~7.8MB max).
+  const luma = new Float32Array(bw * bh);
+  for (let row = 0; row < bh; row++) {
+    const sy = y0 + row;
+    let srcOff = (sy * width + x0) * 4;
+    let dstOff = row * bw;
+    for (let col = 0; col < bw; col++, srcOff += 4, dstOff++) {
+      luma[dstOff] = data[srcOff] * 0.2126 + data[srcOff + 1] * 0.7152 + data[srcOff + 2] * 0.0722;
+    }
+  }
+
+  const isExcluded = (px, py) => {
+    for (let i = 0; i < excludeRects.length; i++) {
+      const r = excludeRects[i];
+      if (px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h) return true;
+    }
+    return false;
+  };
+
+  for (let row = 0; row < bh; row++) {
+    const sy = y0 + row;
+    const rUp = row > 0 ? row - 1 : 0;
+    const rDn = row + 1 < bh ? row + 1 : bh - 1;
+    const rowOff = row * bw;
+    const upOff = rUp * bw;
+    const dnOff = rDn * bw;
+
+    for (let col = 0; col < bw; col++) {
+      const sx = x0 + col;
+      if (excludeRects.length && isExcluded(sx, sy)) continue;
+
+      const idx = (sy * width + sx) * 4;
+      let r = data[idx];
+      let g = data[idx + 1];
+      let b = data[idx + 2];
+
+      // 1) Luminance-only 3x3 Gaussian unsharp mask (prevents color fringing & preserves smooth skin via threshold).
+      if (sharpAmount > 0) {
+        const cLt = col > 0 ? col - 1 : 0;
+        const cRt = col + 1 < bw ? col + 1 : bw - 1;
+        const centerY = luma[rowOff + col];
+        const blurY = (
+          luma[upOff + cLt] + luma[upOff + col] * 2 + luma[upOff + cRt] +
+          luma[rowOff + cLt] * 2 + centerY * 4 + luma[rowOff + cRt] * 2 +
+          luma[dnOff + cLt] + luma[dnOff + col] * 2 + luma[dnOff + cRt]
+        ) * 0.0625;
+        const diff = centerY - blurY;
+        const absDiff = diff < 0 ? -diff : diff;
+        if (absDiff > sharpThreshold) {
+          const effective = (diff > 0 ? (absDiff - sharpThreshold) : -(absDiff - sharpThreshold)) * sharpAmount;
+          const clampedDelta = effective > 32 ? 32 : effective < -32 ? -32 : effective;
+          r += clampedDelta;
+          g += clampedDelta;
+          b += clampedDelta;
+        }
+      }
+
+      // 2) Smooth shadow-toe pull (counteracts lifted blacks on reflective dye-sub paper without crushing deep shadows).
+      if (blackPull > 0) {
+        const yNorm = Math.max(0, Math.min(1, (r * 0.2126 + g * 0.7152 + b * 0.0722) / 255));
+        const toe = blackPull * (1 - yNorm) * (1 - yNorm);
+        r -= toe;
+        g -= toe;
+        b -= toe;
+      }
+
+      // 3) Mild contrast & saturation boost around neutral mid-gray.
+      if (contrast !== 1) {
+        r = (r - 127.5) * contrast + 127.5;
+        g = (g - 127.5) * contrast + 127.5;
+        b = (b - 127.5) * contrast + 127.5;
+      }
+      if (saturation !== 1) {
+        const y = r * 0.2126 + g * 0.7152 + b * 0.0722;
+        r = y + (r - y) * saturation;
+        g = y + (g - y) * saturation;
+        b = y + (b - y) * saturation;
+      }
+
+      data[idx] = clampByte(r);
+      data[idx + 1] = clampByte(g);
+      data[idx + 2] = clampByte(b);
+    }
+  }
+  return true;
+}
+
 function sampleEdgeFill(img) {
   try {
-    const sw = Math.min(img.naturalWidth || 0, 120);
-    const sh = Math.min(img.naturalHeight || 0, 180);
+    const sw = Math.min(img.naturalWidth || img.width || 0, 120);
+    const sh = Math.min(img.naturalHeight || img.height || 0, 180);
     if (sw < 8 || sh < 8) return '#fff';
     const c = document.createElement('canvas');
     c.width = sw;
@@ -196,8 +351,10 @@ export function planStorageAdd(rows, job, { now = Date.now(), maxJobs = MAX_JOBS
   return { duplicate: false, removeIds, evictIds };
 }
 
-async function makeJpeg(blob, layout) {
-  const url = URL.createObjectURL(blob), img = new Image();
+async function makeJpeg(source, layout, { enhance = 'subtle' } = {}) {
+  const isCanvas = Boolean(source && typeof source.getContext === 'function' && source.width > 0 && source.height > 0);
+  const url = isCanvas ? '' : URL.createObjectURL(source);
+  const img = isCanvas ? source : new Image();
   const canvas = document.createElement('canvas');
   canvas.width = PRINT_CANVAS.width;
   canvas.height = PRINT_CANVAS.height;
@@ -205,12 +362,19 @@ async function makeJpeg(blob, layout) {
   thumbCanvas.width = THUMB_W;
   thumbCanvas.height = THUMB_H;
   try {
-    await new Promise((resolve, reject) => {
-      img.onload = resolve;
-      img.onerror = () => reject(Error('완성 사진을 읽을 수 없어요.'));
-      img.src = url;
-    });
-    const p = placement(layout, img.naturalWidth, img.naturalHeight), ctx = canvas.getContext('2d');
+    if (!isCanvas) {
+      await new Promise((resolve, reject) => {
+        img.onload = resolve;
+        img.onerror = () => reject(Error('완성 사진을 읽을 수 없어요.'));
+        img.src = url;
+      });
+    }
+    const srcW = img.naturalWidth || img.width;
+    const srcH = img.naturalHeight || img.height;
+    const p = placement(layout, srcW, srcH);
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.imageSmoothingEnabled = true;
+    if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
     const edgeFill = sampleEdgeFill(img);
     ctx.fillStyle = edgeFill;
     ctx.fillRect(0, 0, PRINT_CANVAS.width, PRINT_CANVAS.height);
@@ -218,12 +382,23 @@ async function makeJpeg(blob, layout) {
       ctx.save();
       ctx.translate(p.x + p.w, p.y);
       ctx.rotate(Math.PI / 2);
+      ctx.imageSmoothingEnabled = true;
+      if ('imageSmoothingQuality' in ctx) ctx.imageSmoothingQuality = 'high';
       ctx.drawImage(img, 0, 0, p.h, p.w);
       ctx.restore();
     } else {
       for (let i = 0; i < p.copies; i++) ctx.drawImage(img, p.x + i * p.w, p.y, p.w, p.h);
-      drawStripCutGuide(ctx, p, edgeFill);
     }
+    const presetId = normalizeEnhancePreset(enhance);
+    if (presetId !== 'off') {
+      const imgData = ctx.getImageData(0, 0, PRINT_CANVAS.width, PRINT_CANVAS.height);
+      enhancePrintImageData(imgData, presetId, {
+        bounds: { x: p.x, y: p.y, w: p.w * p.copies, h: p.h },
+        excludeRects: qrExclusionRects(layout, p)
+      });
+      ctx.putImageData(imgData, 0, 0);
+    }
+    if (!p.rotated) drawStripCutGuide(ctx, p, edgeFill);
     const jpeg = await new Promise((resolve, reject) =>
       canvas.toBlob(b => (b ? resolve(b) : reject(Error('JPEG 변환 실패'))), 'image/jpeg', PRINT_JPEG_QUALITY)
     );
@@ -239,7 +414,7 @@ async function makeJpeg(blob, layout) {
     }
     return { jpeg, thumb };
   } finally {
-    URL.revokeObjectURL(url);
+    if (url) URL.revokeObjectURL(url);
     canvas.width = canvas.height = 0;
     thumbCanvas.width = thumbCanvas.height = 0;
   }
@@ -339,14 +514,19 @@ export function createKodakPrinter({
   browser = globalThis.navigator,
   prefs
 } = {}) {
-  let auto = false, device = null, writer = null, reader = null;
+  let auto = false, enhance = 'subtle', device = null, writer = null, reader = null;
   let working = false, connecting = false, checking = false, paused = false;
   let active = null, progress = 0, notice = '', rows = [], ready = false, init = null;
   let leaseRelease = null, leasePending = false, renderVersion = 0;
   let manualDisconnect = false, alertError = false;
 
   const supported = () => Boolean(browser?.bluetooth?.requestDevice);
-  try { auto = (prefs ?? globalThis.localStorage)?.getItem('four-shots-kodak-auto') === 'true'; } catch {}
+  try {
+    const storePrefs = prefs ?? globalThis.localStorage;
+    auto = storePrefs?.getItem('four-shots-kodak-auto') === 'true';
+    const savedEnhance = storePrefs?.getItem('four-shots-kodak-enhance');
+    if (savedEnhance) enhance = normalizeEnhancePreset(savedEnhance);
+  } catch {}
   const connected = () => Boolean(device?.gatt?.connected && writer && reader);
   const needsAttention = () => Boolean(
     alertError ||
@@ -355,6 +535,7 @@ export function createKodakPrinter({
   );
   const snapshot = () => ({
     auto,
+    enhance,
     connected: connected(),
     supported: supported(),
     working,
@@ -529,7 +710,7 @@ export function createKodakPrinter({
       if (!ready) throw Error('인쇄 저장소를 열 수 없어요.');
       const existing = await store.list();
       if (jobIds.some(jobId => existing.some(r => r.id === jobId))) return false;
-      const encoded = await encode(blob, layout);
+      const encoded = await encode(blob, layout, { enhance });
       const jpeg = encoded && typeof encoded === 'object' && 'jpeg' in encoded ? encoded.jpeg : encoded;
       const thumb = encoded && typeof encoded === 'object' && 'thumb' in encoded ? encoded.thumb : null;
       const baseTime = createdAt || Date.now();
@@ -567,6 +748,13 @@ export function createKodakPrinter({
     catch { notice = '자동 인쇄 설정을 영구 저장하지 못했어요.'; }
     emit();
     if (auto) kick();
+  }
+
+  function setEnhance(value) {
+    enhance = normalizeEnhancePreset(value);
+    try { (prefs ?? globalThis.localStorage)?.setItem('four-shots-kodak-enhance', enhance); }
+    catch { notice = '인쇄 보정 설정을 영구 저장하지 못했어요.'; }
+    emit();
   }
 
   async function resume() {
@@ -784,6 +972,7 @@ export function createKodakPrinter({
     connect,
     disconnect: () => disconnect(false),
     setAuto,
+    setEnhance,
     enqueue,
     resume,
     action,
@@ -843,6 +1032,8 @@ export function mountKodakPrinter(panel, { onError = () => {}, onStateChange = (
     try { onStateChange(s); } catch {}
     if (alertDot) alertDot.hidden = !s.needsAttention;
     $('kodak-auto').checked = s.auto;
+    const enhanceSel = $('kodak-enhance');
+    if (enhanceSel) enhanceSel.value = s.enhance || 'subtle';
     $('kodak-connect').disabled = !s.supported || !s.ready || s.connecting || s.working || s.connected;
     $('kodak-disconnect').disabled = !s.connected || s.working || s.connecting;
     $('kodak-resume').disabled = !s.connected || s.working || s.connecting;
@@ -993,6 +1184,7 @@ export function mountKodakPrinter(panel, { onError = () => {}, onStateChange = (
   window.addEventListener('pagehide', onPageHide);
 
   $('kodak-auto').addEventListener('change', e => api.setAuto(e.target.checked));
+  $('kodak-enhance')?.addEventListener('change', e => api.setEnhance(e.target.value));
   $('kodak-connect').addEventListener('click', () => { confirmKey = null; void api.connect(); });
   $('kodak-disconnect').addEventListener('click', () => { confirmKey = null; api.disconnect(); });
   $('kodak-resume').addEventListener('click', () => { confirmKey = null; void api.resume(); });
