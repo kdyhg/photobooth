@@ -18,7 +18,7 @@ import { mountKodakPrinter } from './kodak-printer.js';
 
 const $ = selector => document.querySelector(selector);
 const CLOSE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
-const defaults = { school: '', logo: null, customFrames: [], countdown: 5, mirror: true, fillLight: false, captureMode:'pick6', showGuideGrid:false, totalTeams:0, testMode:false, remoteIdleAutoOff:true, retouchEnabled:true, retouchDefaultOn:false, retouchStrong:false, retouchPreset:'subtle' };
+const defaults = { school: '', logo: null, customFrames: [], countdown: 5, mirror: true, fillLight: false, captureMode:'pick6', showGuideGrid:false, totalTeams:0, testMode:false, stripOnlyMode:false, remoteIdleAutoOff:true, retouchEnabled:true, retouchDefaultOn:false, retouchStrong:false, retouchPreset:'subtle' };
 let selectedIndices=[], draftUrls=[];
 let settings = { ...defaults }, draft;
 let session = { paired: false, ttlHours: 24, publicUrl: null };
@@ -41,7 +41,49 @@ const stepTimer = createStepTimer({
 let timelapse, videoBlob, videoExpected = false, videoProcessing = false, videoUploading = false, videoUploaded = false, videoFailed = false;
 let videoSkipped = false, revealing = false, photoError = '', videoError = '';
 const processing = createProcessing();
-const kodakPrinter = mountKodakPrinter(document.querySelector('#settings-printer'),{onError:message=>console.warn('Kodak print:',message)});
+let latestPrinterAuto = false;
+function isStripOnlyMode() { return settings.stripOnlyMode === true; }
+function firstDesignStep() { return isStripOnlyMode() ? 2 : 1; }
+function shouldShowPrintCopiesStep() { return Boolean(!settings.testMode && latestPrinterAuto); }
+function syncDesignWizardMeta() {
+  const stripOnly = isStripOnlyMode();
+  const hasCopies = shouldShowPrintCopiesStep();
+  const steps = [...(stripOnly ? [] : [1]), 2, 3, ...(hasCopies ? [4] : [])];
+  const total = steps.length;
+  steps.forEach((stepNum, idx) => {
+    const el = $(`#design-substep-${stepNum}`);
+    if (el) {
+      el.textContent = `${idx + 1} / ${total}`;
+      el.setAttribute('aria-label', `꾸미기 ${idx + 1} / ${total}`);
+    }
+  });
+  const frameHome = $('#frame-home');
+  const frameSpacer = $('#frame-spacer');
+  if (frameHome && frameSpacer) {
+    frameHome.hidden = !stripOnly;
+    frameSpacer.hidden = stripOnly;
+  }
+  const designNext = $('#design-next');
+  if (designNext) {
+    designNext.textContent = hasCopies ? '다음' : '촬영하기';
+  }
+  if (screen === 'design') {
+    if (stripOnly && designStep === 1) {
+      state.layout = 'strip';
+      state.customId = null;
+      setDesignStep(2, { instant: true });
+    } else if (!hasCopies && designStep === 4) {
+      setDesignStep(3, { instant: true });
+    }
+  }
+}
+const kodakPrinter = mountKodakPrinter(document.querySelector('#settings-printer'), {
+  onError: message => console.warn('Kodak print:', message),
+  onStateChange: s => {
+    latestPrinterAuto = Boolean(s?.auto);
+    syncDesignWizardMeta();
+  }
+});
 const resultSession = createResultSession(resetSession);
 const video = $('#camera-video');
 let autoSelectedRoomId = '', remoteExpiryTimer, remoteExpiryHudTimer = 0, cameraSourceChangedInDialog = false;
@@ -399,7 +441,12 @@ function handleStepTimerExpire(key) {
   if (screen === 'design') {
     if (key === 'design-1' && designStep === 1) { setDesignStep(2); return; }
     if (key === 'design-2' && designStep === 2) { setDesignStep(3); return; }
-    if (key === 'design-3' && designStep === 3) { prepareCapture(); return; }
+    if (key === 'design-3' && designStep === 3) {
+      if (shouldShowPrintCopiesStep()) setDesignStep(4);
+      else prepareCapture();
+      return;
+    }
+    if (key === 'design-4' && designStep === 4) { prepareCapture(); return; }
   } else if (screen === 'select' && key === 'select' && !completingSelection) {
     slotSwapper?.cancelPending();
     const finalIndices = fillSelectionIndices(selectedIndices, state.shots.length, 4);
@@ -545,9 +592,13 @@ function applyBranding() {
   const isStrip = state.layout === 'strip';
   document.querySelectorAll('[data-print-sheets]').forEach(b => {
     const sheets = Number(b.dataset.printSheets) === 2 ? 2 : 1;
-    b.textContent = isStrip ? `${sheets * 2}장` : `${sheets}장`;
-    b.setAttribute('aria-pressed', String(state.printSheets === sheets));
+    const selected = state.printSheets === sheets;
+    const labelEl = b.querySelector('[data-copies-label]') || b;
+    labelEl.textContent = isStrip ? `${sheets * 2}장` : `${sheets}장`;
+    b.classList.toggle('selected', selected);
+    b.setAttribute('aria-pressed', String(selected));
   });
+  syncDesignWizardMeta();
   if (screen === 'design' && designStep === 3) syncCaptionCloseupCSS();
 }
 async function updatePreview({ pulse = false } = {}) {
@@ -687,7 +738,7 @@ function syncDesignStageForStep(step, { prevStep, fromRect, instant = false } = 
   const omitted = config().customFrame?.showCaption === false;
   const webgl = Boolean(printStage?.isWebGL());
   document.body.dataset.printStageWebgl = String(webgl);
-  if (step === 1) {
+  if (step === 1 || step === 4) {
     if (stageEl) stageEl.dataset.flying = 'false';
     delete document.body.dataset.printStageVisible;
     printStage?.setActive(false);
@@ -750,6 +801,16 @@ function syncDesignStageForStep(step, { prevStep, fromRect, instant = false } = 
   }
 }
 function setDesignStep(step, { instant = false } = {}) {
+  if (step === 1 && isStripOnlyMode()) {
+    state.layout = 'strip';
+    state.customId = null;
+    step = 2;
+    instant = true;
+  }
+  if (step === 4 && !shouldShowPrintCopiesStep()) {
+    step = 3;
+    instant = true;
+  }
   const prevStep = designStep;
   const myToken = ++stepTransitionToken;
   let fromRect = null;
@@ -772,9 +833,9 @@ function setDesignStep(step, { instant = false } = {}) {
     syncRemotePower(step >= 3 ? 'design-prewarm' : 'design');
   }
   const stageArgs = { prevStep, fromRect, instant };
-  if (step === 1) {
-    syncDesignStageForStep(1, stageArgs);
-    updatePreview();
+  if (step === 1 || step === 4) {
+    syncDesignStageForStep(step, stageArgs);
+    if (step === 1) updatePreview();
   } else {
     updatePreview().then(ok => {
       if (!ok || myToken !== stepTransitionToken || screen !== 'design' || designStep !== step) return;
@@ -835,7 +896,11 @@ function beginWelcome() {
   welcomeRemoteSuspended = false;
   unlockAudio();
   warmCamera().catch(() => {});
-  enterDesign(1);
+  if (isStripOnlyMode()) {
+    state.layout = 'strip';
+    state.customId = null;
+  }
+  enterDesign(firstDesignStep());
 }
 // The whole idle screen, including blank edges, is the start target.
 document.addEventListener('click', event => {
@@ -874,6 +939,7 @@ $('#message').addEventListener('keydown', event => {
   if (event.key === 'Enter' && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); event.target.blur(); }
 });
 $('#design-home').addEventListener('click', () => { if (!preparing && !capturing) resetSession(); });
+$('#frame-home')?.addEventListener('click', () => { if (!preparing && !capturing) resetSession(); });
 $('#shape-next').addEventListener('click', () => { if (!preparing && !capturing && screen === 'design' && designStep === 1) setDesignStep(2); });
 $('#frame-next').addEventListener('click', () => { if (!preparing && !capturing && screen === 'design' && designStep === 2) setDesignStep(3); });
 const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
@@ -1352,7 +1418,19 @@ document.addEventListener('keydown',event=>{
     }
   }
 });
-$('#design-next').addEventListener('click',prepareCapture);
+$('#design-next').addEventListener('click', () => {
+  if (preparing || capturing || screen !== 'design' || designStep !== 3) return;
+  if (shouldShowPrintCopiesStep()) {
+    $('#message').blur();
+    setDesignStep(4);
+  } else {
+    prepareCapture();
+  }
+});
+$('#copies-next')?.addEventListener('click', () => {
+  if (preparing || capturing || screen !== 'design' || designStep !== 4) return;
+  prepareCapture();
+});
 $('#camera-retry').addEventListener('click', async () => {
   if (getCameraSource() === 'remote') {
     const rs = remoteCamera.getState();
@@ -2158,7 +2236,7 @@ $('#settings-dialog').addEventListener('close', () => {
   hero?.setActive(screen === 'welcome');
   if (!document.querySelector('dialog[open]')) {
     stepTimer.resume();
-    if (screen === 'design' && designStep >= 2) {
+    if (screen === 'design' && (designStep === 2 || designStep === 3)) {
       syncDesignStageForStep(designStep, { instant: true });
     }
   }
@@ -2211,7 +2289,7 @@ function openSettings() {
   $('#setting-school').value = draft.school;
   $('#setting-mirror').value = String(draft.mirror);
   $('#setting-fill-light').value = String(!!draft.fillLight);
-  $('#setting-capture-mode').value=draft.captureMode;$('#setting-test-mode').value=String(!!draft.testMode);
+  $('#setting-capture-mode').value=draft.captureMode;$('#setting-test-mode').value=String(!!draft.testMode);if($('#setting-strip-only'))$('#setting-strip-only').value=String(draft.stripOnlyMode===true);
   if ($('#setting-remote-idle-off')) $('#setting-remote-idle-off').value = String(draft.remoteIdleAutoOff !== false);
   if ($('#setting-retouch-enabled')) $('#setting-retouch-enabled').value = String(draft.retouchEnabled !== false);
   if ($('#setting-retouch-default')) $('#setting-retouch-default').value = String(draft.retouchDefaultOn === true);
@@ -2403,7 +2481,7 @@ $('#settings-form').addEventListener('submit', async event => {
   event.preventDefault();
   // Enter in the PIN field pairs, rather than silently closing the form.
   if (document.activeElement === $('#booth-pin')) { $('#pair-button').click(); return; }
-  const next = { ...draft, school: $('#setting-school').value.trim().replace(/^haegang high school$/i,'Haegang High School'), countdown: 5, mirror: $('#setting-mirror').value === 'true', fillLight: $('#setting-fill-light').value === 'true',captureMode:$('#setting-capture-mode').value,testMode:$('#setting-test-mode').value==='true', remoteIdleAutoOff: $('#setting-remote-idle-off') ? $('#setting-remote-idle-off').value !== 'false' : settings.remoteIdleAutoOff !== false, retouchEnabled: $('#setting-retouch-enabled') ? $('#setting-retouch-enabled').value !== 'false' : settings.retouchEnabled !== false, retouchDefaultOn: $('#setting-retouch-default') ? $('#setting-retouch-default').value === 'true' : settings.retouchDefaultOn === true, retouchStrong: $('#setting-retouch-strong') ? $('#setting-retouch-strong').value === 'true' : settings.retouchStrong === true, retouchPreset: $('#setting-retouch-preset') && $('#setting-retouch-preset').value === 'balanced' ? 'balanced' : 'subtle' };
+  const next = { ...draft, school: $('#setting-school').value.trim().replace(/^haegang high school$/i,'Haegang High School'), countdown: 5, mirror: $('#setting-mirror').value === 'true', fillLight: $('#setting-fill-light').value === 'true',captureMode:$('#setting-capture-mode').value,testMode:$('#setting-test-mode').value==='true',stripOnlyMode:$('#setting-strip-only')?$('#setting-strip-only').value==='true':settings.stripOnlyMode===true, remoteIdleAutoOff: $('#setting-remote-idle-off') ? $('#setting-remote-idle-off').value !== 'false' : settings.remoteIdleAutoOff !== false, retouchEnabled: $('#setting-retouch-enabled') ? $('#setting-retouch-enabled').value !== 'false' : settings.retouchEnabled !== false, retouchDefaultOn: $('#setting-retouch-default') ? $('#setting-retouch-default').value === 'true' : settings.retouchDefaultOn === true, retouchStrong: $('#setting-retouch-strong') ? $('#setting-retouch-strong').value === 'true' : settings.retouchStrong === true, retouchPreset: $('#setting-retouch-preset') && $('#setting-retouch-preset').value === 'balanced' ? 'balanced' : 'subtle' };
   try {
     await writeFrames(next.customFrames);await writeSettings(next);next.customFrames=await readFrames();settings = next; framesRevision++;
     if (!settings.retouchEnabled) state.retouchOn = false;
@@ -2411,6 +2489,7 @@ $('#settings-form').addEventListener('submit', async event => {
     syncFaceRetouchConfig();
     renderRetouchUI();
     document.body.dataset.fillLight = String(!!settings.fillLight);
+    if (settings.stripOnlyMode && state.layout !== 'strip') { state.layout = 'strip'; state.customId = null; }
     if (!settings.customFrames.some(item => item.id === state.customId)) state.customId = null;
     applyBranding(); renderFrames({ force: true });
     if (screen === 'design') updatePreview();

@@ -8,6 +8,9 @@ import {
   isTransientPostSendFault,
   PRINT_CANVAS,
   PRINT_SAFE_INSET,
+  PRINT_JPEG_QUALITY,
+  stripCutGuideSpec,
+  drawStripCutGuide,
   placement,
   planStorageAdd,
   createKodakPrinter
@@ -345,4 +348,27 @@ test('multi-sheet enqueue (sheets=2 for 4 strips) queues two sequential 1-sheet 
   } finally {
     f.printer.dispose();
   }
+});
+
+test('stripCutGuideSpec places center seam at x=620 for 1:3 dual-strip and skips single-copy layouts', () => {
+  assert.equal(PRINT_JPEG_QUALITY, 0.96);
+  const stripP = placement('strip', 600, 1800);
+  const spec = stripCutGuideSpec(stripP);
+  assert.ok(spec);
+  assert.equal(spec.x, 620);
+  assert.ok(spec.topMark.y1 < spec.topMark.y2 && spec.topMark.y2 < stripP.y);
+  assert.ok(spec.bottomMark.y1 > stripP.y + stripP.h && spec.bottomMark.y1 < spec.bottomMark.y2);
+  assert.equal(spec.centerLine.y1, stripP.y + 8);
+  assert.equal(spec.centerLine.y2, stripP.y + stripP.h - 8);
+
+  const strokes = [];
+  const fakeCtx = {
+    save() {}, restore() {},
+    beginPath() {}, moveTo(x, y) { strokes.push(['M', x, y]); }, lineTo(x, y) { strokes.push(['L', x, y]); },
+    setLineDash() {}, stroke() {}
+  };
+  assert.equal(drawStripCutGuide(fakeCtx, stripP, 'rgb(5,5,5)'), true);
+  assert.equal(strokes.length, 6);
+  assert.equal(stripCutGuideSpec(placement('grid', 1200, 1800)), null);
+  assert.equal(drawStripCutGuide(fakeCtx, placement('postcard', 1800, 1200)), false);
 });

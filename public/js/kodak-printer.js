@@ -10,6 +10,7 @@ const TRANSIENT_FAULT14_GRACE_MS = 10000;
 // so two 1:3 vertical strips (572 x 1716 each) sit at integer coordinates without outer/bottom crop.
 export const PRINT_CANVAS = Object.freeze({ width: 1240, height: 1864 });
 export const PRINT_SAFE_INSET = Object.freeze({ x: 48, y: 74 });
+export const PRINT_JPEG_QUALITY = 0.96;
 
 const FAULT = {
   1: '리본 소진 가능',
@@ -87,6 +88,53 @@ export function placement(layout, w, h, inset = PRINT_SAFE_INSET) {
     y: insetY + (availH - drawH) / 2
   };
 }
+
+export function stripCutGuideSpec(p) {
+  if (!p || p.copies !== 2) return null;
+  const x = Math.round(p.x + p.w);
+  const topMarkEnd = Math.max(12, Math.floor(p.y) - 10);
+  const bottomMarkStart = Math.min(PRINT_CANVAS.height - 12, Math.ceil(p.y + p.h) + 10);
+  return {
+    x,
+    topMark: { y1: 12, y2: topMarkEnd },
+    bottomMark: { y1: bottomMarkStart, y2: PRINT_CANVAS.height - 12 },
+    centerLine: { y1: Math.ceil(p.y) + 8, y2: Math.floor(p.y + p.h) - 8 }
+  };
+}
+function isDarkCssRgb(fill) {
+  if (typeof fill !== 'string') return false;
+  const m = fill.match(/rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/i);
+  if (!m) return false;
+  const lum = Number(m[1]) * 0.2126 + Number(m[2]) * 0.7152 + Number(m[3]) * 0.0722;
+  return lum < 128;
+}
+export function drawStripCutGuide(ctx, p, edgeFill = '#fff') {
+  const spec = stripCutGuideSpec(p);
+  if (!spec || !ctx) return false;
+  const dark = isDarkCssRgb(edgeFill);
+  ctx.save();
+  // Crisp outer crop marks in overscan/safe margin for scissors or paper trimmer alignment.
+  ctx.strokeStyle = dark ? 'rgba(255,255,255,0.65)' : 'rgba(60,60,60,0.55)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.moveTo(spec.x, spec.topMark.y1);
+  ctx.lineTo(spec.x, spec.topMark.y2);
+  ctx.moveTo(spec.x, spec.bottomMark.y1);
+  ctx.lineTo(spec.x, spec.bottomMark.y2);
+  ctx.stroke();
+  // Subtle 1px dashed guide along the seam between the two 1:3 strips.
+  ctx.strokeStyle = dark ? 'rgba(255,255,255,0.34)' : 'rgba(80,80,80,0.32)';
+  ctx.lineWidth = 1;
+  ctx.setLineDash([8, 10]);
+  ctx.beginPath();
+  ctx.moveTo(spec.x, spec.centerLine.y1);
+  ctx.lineTo(spec.x, spec.centerLine.y2);
+  ctx.stroke();
+  ctx.restore();
+  return true;
+}
+
 function sampleEdgeFill(img) {
   try {
     const sw = Math.min(img.naturalWidth || 0, 120);
@@ -163,7 +211,8 @@ async function makeJpeg(blob, layout) {
       img.src = url;
     });
     const p = placement(layout, img.naturalWidth, img.naturalHeight), ctx = canvas.getContext('2d');
-    ctx.fillStyle = sampleEdgeFill(img);
+    const edgeFill = sampleEdgeFill(img);
+    ctx.fillStyle = edgeFill;
     ctx.fillRect(0, 0, PRINT_CANVAS.width, PRINT_CANVAS.height);
     if (p.rotated) {
       ctx.save();
@@ -173,9 +222,10 @@ async function makeJpeg(blob, layout) {
       ctx.restore();
     } else {
       for (let i = 0; i < p.copies; i++) ctx.drawImage(img, p.x + i * p.w, p.y, p.w, p.h);
+      drawStripCutGuide(ctx, p, edgeFill);
     }
     const jpeg = await new Promise((resolve, reject) =>
-      canvas.toBlob(b => (b ? resolve(b) : reject(Error('JPEG 변환 실패'))), 'image/jpeg', 0.92)
+      canvas.toBlob(b => (b ? resolve(b) : reject(Error('JPEG 변환 실패'))), 'image/jpeg', PRINT_JPEG_QUALITY)
     );
     let thumb = null;
     try {
@@ -748,7 +798,7 @@ export function createKodakPrinter({
 }
 
 // Mount only inside the existing operator dialog.
-export function mountKodakPrinter(panel, { onError = () => {} } = {}) {
+export function mountKodakPrinter(panel, { onError = () => {}, onStateChange = () => {} } = {}) {
   if (!panel) return null;
   const $ = id => panel.querySelector('#' + id);
   const el = (tag, text, cls) => {
@@ -790,6 +840,7 @@ export function mountKodakPrinter(panel, { onError = () => {} } = {}) {
   }
 
   function render(s) {
+    try { onStateChange(s); } catch {}
     if (alertDot) alertDot.hidden = !s.needsAttention;
     $('kodak-auto').checked = s.auto;
     $('kodak-connect').disabled = !s.supported || !s.ready || s.connecting || s.working || s.connected;

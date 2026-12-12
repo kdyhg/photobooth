@@ -18,9 +18,9 @@ export function geometry(layout) {
       photoWidth: 536, photoHeight: 348,
       slots: [[32, 32], [32, 398], [32, 764], [32, 1130]],
       footer: {
-        logoY: 1524, logoH: 44, messageY: 1578, schoolY: 1622, emptySchoolY: 1586,
-        dateX: 568, dateY: 1764,
-        qr: { x: 32, y: 1648, size: 120 }
+        logoY: 1516, logoH: 38, messageY: 1564, schoolY: 1606, emptySchoolY: 1572,
+        dateX: 568, dateY: 1768,
+        qr: { x: 32, y: 1632, size: 136 }
       }
     },
     grid: {
@@ -28,9 +28,9 @@ export function geometry(layout) {
       photoWidth: 535, photoHeight: 701,
       slots: [[52, 52], [613, 52], [52, 779], [613, 779]],
       footer: {
-        logoY: 1526, logoH: 48, messageY: 1584, schoolY: 1632, emptySchoolY: 1592,
-        dateX: 1148, dateY: 1756,
-        qr: { x: 52, y: 1644, size: 120 }
+        logoY: 1520, logoH: 44, messageY: 1574, schoolY: 1618, emptySchoolY: 1582,
+        dateX: 1148, dateY: 1768,
+        qr: { x: 52, y: 1634, size: 134 }
       }
     },
     zigzag: {
@@ -38,9 +38,9 @@ export function geometry(layout) {
       photoWidth: 534, photoHeight: 640,
       slots: [[52, 72], [614, 212], [52, 740], [614, 880]],
       footer: {
-        logoY: 1550, logoH: 40, messageY: 1598, schoolY: 1638, emptySchoolY: 1604,
-        dateX: 1148, dateY: 1756,
-        qr: { x: 52, y: 1654, size: 114 }
+        logoY: 1546, logoH: 36, messageY: 1590, schoolY: 1628, emptySchoolY: 1596,
+        dateX: 1148, dateY: 1768,
+        qr: { x: 52, y: 1642, size: 126 }
       }
     },
     poster: {
@@ -48,9 +48,9 @@ export function geometry(layout) {
       photoWidth: 535, photoHeight: 682,
       slots: [[52, 130], [613, 130], [52, 838], [613, 838]],
       footer: {
-        logoY: 1550, logoH: 40, messageY: 1598, schoolY: 1638, emptySchoolY: 1604,
-        dateX: 1148, dateY: 1756,
-        qr: { x: 52, y: 1654, size: 114 }
+        logoY: 1546, logoH: 36, messageY: 1590, schoolY: 1628, emptySchoolY: 1596,
+        dateX: 1148, dateY: 1768,
+        qr: { x: 52, y: 1642, size: 126 }
       }
     },
     postcard: {
@@ -59,8 +59,8 @@ export function geometry(layout) {
       slots: [[64, 44], [912, 44], [64, 534], [912, 534]],
       footer: {
         logoY: 1042, logoH: 40, messageY: 1094, schoolY: 1138, emptySchoolY: 1096,
-        dateX: 1736, dateY: 1160,
-        qr: { x: 64, y: 1048, size: 116 }
+        dateX: 1736, dateY: 1168,
+        qr: { x: 64, y: 1036, size: 132 }
       }
     }
   };
@@ -228,7 +228,7 @@ export function drawCaptionGuide(ctx, { layout, themeId, customFrame, showCaptio
   if (!showCaptionGuide || customFrame?.showCaption === false) return;
   const g = geometry(layout), theme = themeFor({ themeId });
   const boxW = layout === 'postcard' ? g.width - 420 : g.width - g.margin * 2 - 8;
-  const boxH = layout === 'strip' ? 54 : 66;
+  const boxH = layout === 'strip' ? 50 : 62;
   const x = (g.width - boxW) / 2;
   const y = g.footer.messageY - boxH / 2;
   const r = 10;

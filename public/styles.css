@@ -282,3 +282,12 @@ body[data-paper-layout=postcard] .select-workspace{grid-template-columns:minmax(
 .caption-highlight{border:0!important;box-shadow:none!important;background:transparent!important}
 .selection-swap-status{display:none!important}
 .qr-details>p{margin-top:0}
+/* v2.12.1: Dedicated print-copies selection step (large 2장 / 4장 buttons) */
+.copies-step{grid-template-rows:auto minmax(0,1fr) auto}
+.print-copies-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:28px;width:min(760px,82%);min-height:0;margin:0 auto;align-self:center;height:min(340px,100%)}
+.print-copy-option{position:relative;border:1px solid var(--line);border-radius:16px;background:rgba(255,255,255,.02);color:var(--muted);min-height:180px;height:100%;padding:28px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;transition:border-color .18s,background-color .18s,color .18s,transform .18s}
+.print-copy-option:hover{border-color:rgba(255,255,255,.5);color:#fff}
+.print-copy-option:active{transform:scale(.98)}
+.print-copy-option.selected,.print-copy-option[aria-pressed=true]{border:2px solid #fff;background:rgba(255,255,255,.09);color:#fff;box-shadow:0 16px 44px rgba(255,255,255,.06)}
+.copies-count{font-family:var(--font-display);font-size:clamp(44px,5.4vw,76px);font-weight:500;letter-spacing:-.04em;line-height:1.1}
+@media(max-height:740px) and (orientation:landscape){.print-copies-grid{gap:18px;height:min(240px,100%)}.print-copy-option{min-height:140px;padding:18px}.copies-count{font-size:clamp(36px,4.8vw,60px)}}
