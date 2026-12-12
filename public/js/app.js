@@ -487,10 +487,38 @@ function showScreen(next) {
   syncRemotePower(`screen-${next}`);
   syncWelcomeRemoteIdle(true);
 }
-function config(shots = []) {
-  return { layout: state.layout, themeId: state.themeId, overlayId:state.overlayId, datePosition:state.datePosition, captionFont:state.captionFont, message: state.message, school: settings.school, logo: settings.logo, customFrame: settings.customFrames.find(frame => frame.id === state.customId), capturedAt: state.capturedAt || Date.now(), shots };
+function config(shots = [], extra = {}) {
+  return {
+    layout: state.layout,
+    themeId: state.themeId,
+    overlayId: state.overlayId,
+    datePosition: 'bottom-right',
+    captionFont: state.captionFont,
+    message: state.message,
+    school: settings.school,
+    logo: settings.logo,
+    customFrame: settings.customFrames.find(frame => frame.id === state.customId),
+    capturedAt: state.capturedAt || Date.now(),
+    shots,
+    ...extra
+  };
 }
-function freshState() { return { layout: 'strip', themeId: 'white', overlayId:'none', datePosition:'bottom-right', captionFont:'gothic', customId: null, message: '', filterId: 'natural', retouchOn: Boolean(settings.retouchEnabled !== false && settings.retouchDefaultOn === true), capturedAt: null, shots: [] }; }
+function freshState() {
+  return {
+    layout: 'strip',
+    themeId: 'white',
+    overlayId: 'none',
+    datePosition: 'bottom-right',
+    captionFont: 'gothic',
+    printSheets: 1,
+    customId: null,
+    message: '',
+    filterId: 'natural',
+    retouchOn: Boolean(settings.retouchEnabled !== false && settings.retouchDefaultOn === true),
+    capturedAt: null,
+    shots: []
+  };
+}
 let state = freshState();
 function fitCameraPreview() {
   if (screen !== 'camera') return;
@@ -502,27 +530,36 @@ function fitCameraPreview() {
 const cameraResize = new ResizeObserver(fitCameraPreview);
 for (const element of [document.querySelector('.camera-main'),$('#capture-controls'),$('#camera-error')]) cameraResize.observe(element);
 function applyBranding() {
-  const g=geometry(state.layout),aspect=LAYOUTS.find(l=>l.id===state.layout).aspect;
-  for (const id of ['preview-ratio','message-preview-ratio','select-preview-ratio']) {
-    const badge = $(`#${id}`);
-    if (badge) badge.textContent = aspect;
-  }
-  document.querySelectorAll('[data-paper]').forEach(paper => {paper.style.setProperty('--paper-aspect',`${g.width} / ${g.height}`);paper.style.setProperty('--caption-top',`${g.footer.messageY/g.height*100-1.8}%`);});
-  document.body.dataset.paperLayout=state.layout;
-  const omitted=config().customFrame?.showCaption===false;
-  $('#caption-note').textContent=omitted?'이 완성형 프레임에는 문구·학교명·로고가 추가되지 않아요.':'비워두면 문구 없이 완성돼요.';
-  $('.caption-highlight').hidden=omitted;$('.caption-callout').hidden=omitted;
-  document.querySelectorAll('[data-date-position]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.datePosition===state.datePosition)));
-  document.querySelectorAll('[data-caption-font]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.captionFont===state.captionFont)));
+  const g = geometry(state.layout);
+  document.querySelectorAll('[data-paper]').forEach(paper => {
+    paper.style.setProperty('--paper-aspect', `${g.width} / ${g.height}`);
+    paper.style.setProperty('--caption-top', `${g.footer.messageY / g.height * 100 - 1.8}%`);
+  });
+  document.body.dataset.paperLayout = state.layout;
+  const omitted = config().customFrame?.showCaption === false;
+  if ($('#caption-note')) $('#caption-note').textContent = omitted ? '이 완성형 프레임에는 문구·학교명·로고가 추가되지 않아요.' : '비워두면 문구 없이 완성돼요.';
+  // Caption highlight box is drawn directly on the canvas so it aligns identically in 2D and 3D WebGL closeup.
+  if ($('.caption-highlight')) $('.caption-highlight').hidden = true;
+  if ($('.caption-callout')) $('.caption-callout').hidden = omitted;
+  document.querySelectorAll('[data-caption-font]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.captionFont === state.captionFont)));
+  const isStrip = state.layout === 'strip';
+  document.querySelectorAll('[data-print-sheets]').forEach(b => {
+    const sheets = Number(b.dataset.printSheets) === 2 ? 2 : 1;
+    b.textContent = isStrip ? `${sheets * 2}장` : `${sheets}장`;
+    b.setAttribute('aria-pressed', String(state.printSheets === sheets));
+  });
   if (screen === 'design' && designStep === 3) syncCaptionCloseupCSS();
 }
 async function updatePreview({ pulse = false } = {}) {
   const version = ++previewVersion;
+  const showGuide = screen === 'design' && designStep === 3;
   try {
-    const canvas = await compose(config(), document.createElement('canvas'));
+    const canvas = await compose(config([], { showCaptionGuide: showGuide }), document.createElement('canvas'));
     if (version !== previewVersion) return null;
-    for (const id of ['design-preview','message-preview']) {
-      const target = $(`#${id}`); target.width = canvas.width; target.height = canvas.height;
+    for (const id of ['design-preview', 'message-preview']) {
+      const target = $(`#${id}`);
+      if (!target) continue;
+      target.width = canvas.width; target.height = canvas.height;
       target.getContext('2d').drawImage(canvas, 0, 0);
     }
     printStage?.setTexture(canvas, { layout: state.layout, themeId: state.themeId, pulse });
@@ -816,10 +853,10 @@ for(const layout of LAYOUTS){
   const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox',`0 0 ${g.width} ${g.height}`);svg.setAttribute('aria-hidden','true');
   svg.innerHTML=`<rect width="${g.width}" height="${g.height}" rx="12" fill="#fff"/>`+g.slots.map(({x,y})=>`<rect x="${x}" y="${y}" width="${g.photoWidth}" height="${g.photoHeight}" fill="#52525b"/>`).join('');art.append(svg);
   const name=document.createElement('span');name.className='format-name';name.textContent=layout.name;
-  const ratio=document.createElement('span');ratio.className='format-ratio';ratio.textContent=layout.aspect;button.append(art,name,ratio);$('#layout-options').append(button);
+  button.append(art,name);$('#layout-options').append(button);
 }
 document.querySelectorAll('[data-layout]').forEach(button => button.addEventListener('click', () => {
-  state.layout = button.dataset.layout; state.customId = null;state.datePosition=state.layout==='poster'?'top-center':'bottom-right'; applyBranding(); updateLayoutButtons(); updatePreview();
+  state.layout = button.dataset.layout; state.customId = null; state.datePosition = 'bottom-right'; applyBranding(); updateLayoutButtons(); updatePreview();
 }));
 function updateMessage() {
   const field = $('#message'); if (characterCount(field.value) > 20) field.value = truncate(field.value,20);
@@ -828,7 +865,8 @@ function updateMessage() {
   clearTimeout(previewTimer); previewTimer = setTimeout(updatePreview,60);
 }
 $('#message-clear').addEventListener('click',()=>{$('#message').value='';updateMessage();$('#message').focus();});
-for(const [attr,key] of [['date-position','datePosition'],['caption-font','captionFont']])document.querySelectorAll(`[data-${attr}]`).forEach(button=>button.addEventListener('click',()=>{state[key]=button.dataset[key];applyBranding();updatePreview();}));
+document.querySelectorAll('[data-caption-font]').forEach(button=>button.addEventListener('click',()=>{state.captionFont=button.dataset.captionFont;applyBranding();updatePreview();}));
+document.querySelectorAll('[data-print-sheets]').forEach(button=>button.addEventListener('click',()=>{state.printSheets=Number(button.dataset.printSheets)===2?2:1;applyBranding();}));
 document.querySelectorAll('.message-presets button').forEach(button=>button.addEventListener('click',()=>{ $('#message').value=button.textContent; updateMessage(); }));
 $('#message').addEventListener('input', event => { if (!event.isComposing) updateMessage(); });
 $('#message').addEventListener('compositionend', updateMessage);
@@ -1113,9 +1151,9 @@ function showSelection(){
   completingSelection = false;
   clearSelection();showScreen('select');applyBranding();
   state.shots.forEach((shot,i)=>{const button=document.createElement('button');button.type='button';button.className='shot-choice';button.setAttribute('aria-label',`${i+1}번째 사진`);
-    const preview=document.createElement('canvas');preview.width=Math.min(640,shot.width);preview.height=Math.round(preview.width*shot.height/shot.width);preview.getContext('2d').drawImage(shot,0,0,preview.width,preview.height);
-    const badge=document.createElement('span');badge.className='selection-order';button.append(preview,badge);
-    button.addEventListener('click',()=>{if(completingSelection)return;slotSwapper?.cancelPending();const at=selectedIndices.indexOf(i);if(at>=0)selectedIndices.splice(at,1);else if(selectedIndices.length<4)selectedIndices.push(i);renderSelection();});$('#shot-selection').append(button);
+  const preview=document.createElement('canvas');preview.width=Math.min(640,shot.width);preview.height=Math.round(preview.width*shot.height/shot.width);preview.getContext('2d').drawImage(shot,0,0,preview.width,preview.height);
+  const badge=document.createElement('span');badge.className='selection-order';button.append(preview,badge);
+  button.addEventListener('click',()=>{if(completingSelection)return;slotSwapper?.cancelPending();const at=selectedIndices.indexOf(i);if(at>=0)selectedIndices.splice(at,1);else if(selectedIndices.length<4)selectedIndices.push(i);renderSelection();});$('#shot-selection').append(button);
   });renderSelection();
   stepTimer.start(SELECT_STEP_MS, { key: 'select', warnAtMs: 10000 });
   if (document.querySelector('dialog[open]')) stepTimer.pause();
@@ -1135,18 +1173,49 @@ function processingFailure(error){
   $('#local-download-video').hidden = !videoBlob;
   $('#processing-back').hidden = false;
 }
+async function requestPhotoQrDataUrl(targetUploadId) {
+  if (settings.testMode || !session.paired || navigator.onLine === false) return '';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const response = await fetch('/api/photos/qr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uploadId: targetUploadId }),
+      signal: controller.signal
+    });
+    if (response.status === 401) {
+      session.paired = false;
+      refreshPairUI();
+      return '';
+    }
+    if (!response.ok) return '';
+    const data = await response.json().catch(() => ({}));
+    return typeof data?.qr === 'string' && data.qr.startsWith('data:image/') ? data.qr : '';
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function completeSelection(indices){
   // Release rejected stills now; finish() synchronously prunes the matching clip buffers.
   const chosen=indices.map(i=>state.shots[i]);state.shots.forEach((s,i)=>{if(!indices.includes(i))s.width=0;});state.shots=chosen;clearSelection();
   try{
     uploadId = crypto.randomUUID(); const movieId = uploadId;
+    const printSheetsForTeam = state.printSheets === 2 ? 2 : 1;
     resultUrl = ''; resultQrDataUrl = ''; resultExpiresAt = 0; resultContinuationToken = '';
     queuedCurrentUpload = false; queueSaveError = ''; offlineQueuedResult = false;
     const finalConfig = config(state.shots);
-    const expectedVideoForTeam = videoExpected;
     capturing = false; showScreen('processing'); processing.start(videoExpected);
     const processingRun = run;
-    const photoJob = compose(finalConfig,document.createElement('canvas')).then(toBlob);
+    // Fetch deterministic pickup QR first so saved PNG & printed JPEG embed the exact pickup QR at bottom-left.
+    // Timelapse uses finalConfig without qrDataUrl so video stays clean.
+    const photoJob = (async () => {
+      const embeddedQr = await requestPhotoQrDataUrl(movieId);
+      const canvas = await compose({ ...finalConfig, qrDataUrl: embeddedQr }, document.createElement('canvas'));
+      return toBlob(canvas);
+    })();
     let movieJob = Promise.resolve();
     if (timelapse) {
       videoProcessing = true;
@@ -1159,6 +1228,7 @@ async function completeSelection(indices){
             if (attachRes.saved) {
               if (screen === 'result' && offlineQueuedResult) {
                 $('#result-ready-note').textContent = '사진과 타임랩스 영상 모두 기기에 보관됐어요 · 운영 설정에서 재전송 및 QR 복구가 가능해요.';
+                $('#result-ready-note').hidden = false;
               }
               if (screen !== 'processing' && session.paired && navigator.onLine !== false) {
                 uploadQueue.drain({ manual: false });
@@ -1167,6 +1237,7 @@ async function completeSelection(indices){
               queueSaveError = attachRes.message || '영상을 기기 저장소에 보관하지 못했어요.';
               if (screen === 'result' && offlineQueuedResult) {
                 $('#result-ready-note').textContent = '사진만 기기에 보관됐어요. 영상은 용량 한도로 기기 저장에 실패해 메모리에 임시 보유 중이에요. 운영 설정에서 저장·재전송해 주세요.';
+                $('#result-ready-note').hidden = false;
               } else if (screen === 'processing') {
                 videoError = `${queueSaveError} 사진만 기기 보관 중이며 영상은 메모리에 임시 보유 중이에요. 이 기기에 영상을 직접 저장하거나 대기 항목을 정리해 주세요.`;
                 renderProcessingError();
@@ -1226,7 +1297,7 @@ async function completeSelection(indices){
     resultBlob = blob; uploaded = false;
     // Printing owns its own Blob/IDB queue; never await or interrupt photo/video QR processing.
     if (!settings.testMode && kodakPrinter?.snapshot().auto) {
-      void kodakPrinter.enqueue({id:movieId,blob,layout:finalConfig.layout,createdAt:state.capturedAt||Date.now()}).catch(error=>console.warn('Kodak enqueue:',error.message));
+      void kodakPrinter.enqueue({id:movieId,blob,layout:finalConfig.layout,createdAt:state.capturedAt||Date.now(),sheets:printSheetsForTeam}).catch(error=>console.warn('Kodak enqueue:',error.message));
     }
     if (resultObjectUrl) URL.revokeObjectURL(resultObjectUrl);
     resultObjectUrl = URL.createObjectURL(blob); $('#result-image').src = resultObjectUrl;
@@ -1379,6 +1450,7 @@ function revealOfflineQueuedResult() {
     $('#result-ready-note').textContent = videoProcessing
       ? '사진 QR이 준비됐어요. 타임랩스 영상은 마무리 후 기기에 보관돼 자동으로 전송돼요.'
       : '사진 QR이 준비됐어요. 타임랩스 영상은 기기에 보관돼 자동으로 전송돼요.';
+    $('#result-ready-note').hidden = false;
   } else {
     $('#qr-area').hidden = true;
     $('#offline-result-box').hidden = false;
@@ -1396,6 +1468,7 @@ function revealOfflineQueuedResult() {
     $('#result-ready-note').textContent = videoProcessing
       ? '사진 임시 보관 완료 · 영상 마무리 후 함께 보관돼요.'
       : '임시 보관 완료 · 운영 설정에서 재전송 및 QR 복구가 가능해요.';
+    $('#result-ready-note').hidden = false;
   }
   showScreen('result');
 }
@@ -1544,7 +1617,9 @@ async function revealResultWhenReady() {
   if (uploadId === expectedId && screen === 'processing') {
     $('#offline-result-box').hidden = true;
     $('#qr-area').hidden = settings.testMode;
-    $('#result-ready-note').textContent = settings.testMode ? '테스트 모드 (QR 미발급)' : videoExpected && !videoSkipped ? '사진과 타임랩스 영상이 함께 준비됐어요.' : '사진이 준비됐어요.';
+    const readyText = settings.testMode ? '테스트 모드 (QR 미발급)' : '';
+    $('#result-ready-note').textContent = readyText;
+    $('#result-ready-note').hidden = !readyText;
     if(!settings.testMode){settings.totalTeams=(Number(settings.totalTeams)||0)+1;writeSettings(settings).catch(()=>toast('이용 팀 수를 저장하지 못했어요.'));}
     showScreen('result');
   }
@@ -1651,6 +1726,7 @@ function resetSession() {
   if (resultObjectUrl) URL.revokeObjectURL(resultObjectUrl); resultObjectUrl = null;
   $('#result-image').removeAttribute('src'); $('#qr-image').removeAttribute('src'); $('#next-team').disabled = false;
   $('#offline-result-box').hidden = true; $('#qr-area').hidden = false;
+  if ($('#result-ready-note')) { $('#result-ready-note').textContent = ''; $('#result-ready-note').hidden = true; }
   $('#capture-freeze').hidden=true; $('#capture-freeze').width=0; $('#capture-abort').hidden=true;
   $('#message').value = ''; $('#message-count').textContent = '0 / 20';$('#message-clear').hidden=true;
   showScreen('welcome');
@@ -2421,7 +2497,5 @@ slotSwapper = createSlotSwapper({
     [selectedIndices[a], selectedIndices[b]] = [selectedIndices[b], selectedIndices[a]];
     renderSelection();
   },
-  onStatus: msg => {
-    if ($('#selection-swap-status')) $('#selection-swap-status').textContent = msg;
-  }
+  onStatus: () => {}
 });

@@ -3,6 +3,14 @@ const UUID = x => '9877e0' + x + '-a4d5-4860-a50b-ac10d83b6967';
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const DAY = 86400000, MAX_JOBS = 40, MAX_BYTES = 60 * 1024 * 1024;
 const THUMB_W = 120, THUMB_H = 180;
+const TRANSIENT_FAULT14_GRACE_MS = 10000;
+
+// PD460 4x6 borderless 4PASS dye-sub printers physically overscan ~3-3.5% on each edge.
+// 1240 x 1864 minus (48px L/R, 74px T/B) yields an exact 2:3 safe area (1144 x 1716),
+// so two 1:3 vertical strips (572 x 1716 each) sit at integer coordinates without outer/bottom crop.
+export const PRINT_CANVAS = Object.freeze({ width: 1240, height: 1864 });
+export const PRINT_SAFE_INSET = Object.freeze({ x: 48, y: 74 });
+
 const FAULT = {
   1: '리본 소진 가능',
   2: '용지 부족 가능',
@@ -49,24 +57,64 @@ export function completed(initial, current, busySeen) {
   return current[1] === 0 && current[2] === 7 && current[3] === 0 &&
     (busySeen || current[10] !== initial[10] || current[11] !== initial[11]);
 }
+// Captured successful official-app PD460 job shows brief fault=14 (0x0E) while busy in phase 5/255
+// right after JPEG transfer before clearing to 0 and completing normally (~3s).
+export function isTransientPostSendFault(s) {
+  return Boolean(s && s.busy && s.fault === 14 && (s.phase === 5 || s.phase === 255));
+}
 function faultMessage(s) {
   return '프린터 오류 ' + s.fault + ' · ' + (FAULT[s.fault] || '기기 확인 필요') + ' (코드 해석은 추정)';
 }
 function jpegValid(b) {
   return b.length > 4 && b.length <= 0xffffff && b[0] === 255 && b[1] === 216 && b[b.length - 2] === 255 && b[b.length - 1] === 217;
 }
-export function placement(layout, w, h) {
+export function placement(layout, w, h, inset = PRINT_SAFE_INSET) {
+  const insetX = Math.max(0, Number(inset?.x) || 0);
+  const insetY = Math.max(0, Number(inset?.y) || 0);
+  const availW = Math.max(1, PRINT_CANVAS.width - insetX * 2);
+  const availH = Math.max(1, PRINT_CANVAS.height - insetY * 2);
   const portrait = layout === 'postcard' ? { w: h, h: w } : { w, h };
   const copies = layout === 'strip' ? 2 : 1;
-  const scale = Math.min(1240 / (portrait.w * copies), 1864 / portrait.h);
+  const scale = Math.min(availW / (portrait.w * copies), availH / portrait.h);
+  const drawW = portrait.w * scale;
+  const drawH = portrait.h * scale;
   return {
     copies,
     rotated: layout === 'postcard',
-    w: portrait.w * scale,
-    h: portrait.h * scale,
-    x: (1240 - portrait.w * scale * copies) / 2,
-    y: (1864 - portrait.h * scale) / 2
+    w: drawW,
+    h: drawH,
+    x: insetX + (availW - drawW * copies) / 2,
+    y: insetY + (availH - drawH) / 2
   };
+}
+function sampleEdgeFill(img) {
+  try {
+    const sw = Math.min(img.naturalWidth || 0, 120);
+    const sh = Math.min(img.naturalHeight || 0, 180);
+    if (sw < 8 || sh < 8) return '#fff';
+    const c = document.createElement('canvas');
+    c.width = sw;
+    c.height = sh;
+    const x = c.getContext('2d', { willReadFrequently: true });
+    x.drawImage(img, 0, 0, sw, sh);
+    const pts = [[2, 2], [sw - 3, 2], [2, sh - 3], [sw - 3, sh - 3]];
+    const samples = pts.map(([px, py]) => x.getImageData(px, py, 1, 1).data);
+    c.width = c.height = 0;
+    if (samples.some(d => d[3] < 245)) return '#fff';
+    const base = samples[0];
+    const uniform = samples.every(d =>
+      Math.abs(d[0] - base[0]) <= 24 &&
+      Math.abs(d[1] - base[1]) <= 24 &&
+      Math.abs(d[2] - base[2]) <= 24
+    );
+    if (!uniform) return '#fff';
+    const r = Math.round(samples.reduce((s, d) => s + d[0], 0) / samples.length);
+    const g = Math.round(samples.reduce((s, d) => s + d[1], 0) / samples.length);
+    const b = Math.round(samples.reduce((s, d) => s + d[2], 0) / samples.length);
+    return `rgb(${r},${g},${b})`;
+  } catch {
+    return '#fff';
+  }
 }
 function jobBlobBytes(r) {
   return (r?.jpeg?.size || 0) + (r?.thumb?.size || 0);
@@ -103,8 +151,8 @@ export function planStorageAdd(rows, job, { now = Date.now(), maxJobs = MAX_JOBS
 async function makeJpeg(blob, layout) {
   const url = URL.createObjectURL(blob), img = new Image();
   const canvas = document.createElement('canvas');
-  canvas.width = 1240;
-  canvas.height = 1864;
+  canvas.width = PRINT_CANVAS.width;
+  canvas.height = PRINT_CANVAS.height;
   const thumbCanvas = document.createElement('canvas');
   thumbCanvas.width = THUMB_W;
   thumbCanvas.height = THUMB_H;
@@ -115,8 +163,8 @@ async function makeJpeg(blob, layout) {
       img.src = url;
     });
     const p = placement(layout, img.naturalWidth, img.naturalHeight), ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#fff';
-    ctx.fillRect(0, 0, 1240, 1864);
+    ctx.fillStyle = sampleEdgeFill(img);
+    ctx.fillRect(0, 0, PRINT_CANVAS.width, PRINT_CANVAS.height);
     if (p.rotated) {
       ctx.save();
       ctx.translate(p.x + p.w, p.y);
@@ -230,7 +278,17 @@ function createStore() {
   };
 }
 
-export function createKodakPrinter({ onChange = () => {}, onError = () => {}, store = createStore(), encode = makeJpeg, delay = wait, browser = globalThis.navigator, prefs } = {}) {
+export function createKodakPrinter({
+  onChange = () => {},
+  onError = () => {},
+  store = createStore(),
+  encode = makeJpeg,
+  delay = wait,
+  now = () => Date.now(),
+  transientFaultGraceMs = TRANSIENT_FAULT14_GRACE_MS,
+  browser = globalThis.navigator,
+  prefs
+} = {}) {
   let auto = false, device = null, writer = null, reader = null;
   let working = false, connecting = false, checking = false, paused = false;
   let active = null, progress = 0, notice = '', rows = [], ready = false, init = null;
@@ -412,31 +470,40 @@ export function createKodakPrinter({ onChange = () => {}, onError = () => {}, st
     emit();
   }
 
-  async function enqueue({ id, blob, layout, createdAt }) {
+  async function enqueue({ id, blob, layout, createdAt, sheets = 1 }) {
     if (!auto) return false;
+    const sheetCount = Math.max(1, Math.min(4, Math.trunc(Number(sheets) || 1)));
+    const jobIds = Array.from({ length: sheetCount }, (_, i) => (i === 0 ? id : `${id}#${i + 1}`));
     try {
       await initialize();
       if (!ready) throw Error('인쇄 저장소를 열 수 없어요.');
       const existing = await store.list();
-      if (existing.some(r => r.id === id)) return false;
+      if (jobIds.some(jobId => existing.some(r => r.id === jobId))) return false;
       const encoded = await encode(blob, layout);
       const jpeg = encoded && typeof encoded === 'object' && 'jpeg' in encoded ? encoded.jpeg : encoded;
       const thumb = encoded && typeof encoded === 'object' && 'thumb' in encoded ? encoded.thumb : null;
-      const added = await store.add({
-        id,
-        layout,
-        createdAt: createdAt || Date.now(),
-        updatedAt: Date.now(),
-        jpeg,
-        thumb,
-        state: 'pending',
-        manual: false,
-        attempts: 0,
-        message: ''
-      });
+      const baseTime = createdAt || Date.now();
+      let addedCount = 0;
+      for (let i = 0; i < jobIds.length; i++) {
+        const added = await store.add({
+          id: jobIds[i],
+          layout,
+          sheetIndex: i + 1,
+          sheetTotal: sheetCount,
+          createdAt: baseTime + i,
+          updatedAt: Date.now(),
+          jpeg,
+          thumb,
+          state: 'pending',
+          manual: false,
+          attempts: 0,
+          message: ''
+        });
+        if (added) addedCount++;
+      }
       await refresh();
       kick();
-      return added;
+      return addedCount > 0;
     } catch (e) {
       error(e);
       throw e;
@@ -559,11 +626,23 @@ export function createKodakPrinter({ onChange = () => {}, onError = () => {}, st
       notice = '사진 전송 완료 · 실제 인쇄 완료 확인 중';
       emit();
       let busySeen = false;
-      const deadline = Date.now() + 180000;
-      while (Date.now() < deadline) {
+      let transientFault14Since = null;
+      const deadline = now() + 180000;
+      while (now() < deadline) {
         const s = await status();
-        if (s.fault) throw Error(faultMessage(s));
         if (s.busy) busySeen = true;
+        if (s.fault) {
+          if (isTransientPostSendFault(s)) {
+            if (transientFault14Since === null) transientFault14Since = now();
+            if (now() - transientFault14Since > transientFaultGraceMs) {
+              throw Error(faultMessage(s));
+            }
+          } else {
+            throw Error(faultMessage(s));
+          }
+        } else {
+          transientFault14Since = null;
+        }
         if (completed(before.raw, s.raw, busySeen)) {
           await store.change(job.id, ['printing'], { state: 'done', manual: false, message: '프린터 완료 상태 확인' });
           alertError = false;
@@ -772,8 +851,9 @@ export function mountKodakPrinter(panel, { onError = () => {} } = {}) {
         img.alt = '인쇄용 사진 미리보기';
         row.append(img);
       }
+      const sheetTag = r.sheetTotal > 1 ? ` (${r.sheetIndex || 1}/${r.sheetTotal}매)` : '';
       meta.append(
-        el('strong', LABEL[r.state] || r.state),
+        el('strong', (LABEL[r.state] || r.state) + sheetTag),
         el('span', new Date(r.createdAt).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' }) + ' · ' + r.id.slice(0, 8), 'small-note')
       );
       if (r.message) meta.append(el('span', r.message, 'small-note'));

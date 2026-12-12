@@ -347,6 +347,14 @@ export async function createApp({ dataDir, storage, pin, secret = randomBytes(32
     if (!resolved) throw Object.assign(new Error('연결할 사진을 찾지 못했어요.'),{status:404});
     return resolved;
   }
+  // Pre-issue deterministic pickup QR before composing final PNG so both saved PNG and printed JPEG embed the exact same pickup URL.
+  app.post('/api/photos/qr', sameOrigin, requireBooth, rateLimit('upload-prepare', 180, 3600000), express.json({ limit: '2kb' }), async (req, res) => {
+    const requestId = normalizeRequestId(req.body?.uploadId);
+    const id = uploadKey(req, requestId);
+    const url = `${originFor(req)}/p/${id}`;
+    const qr = await QRCode.toDataURL(url, { width: 360, margin: 2, errorCorrectionLevel: 'M', color: { dark: '#111111', light: '#ffffff' } });
+    res.json({ url, qr });
+  });
   if (storage.mode === 'blob' || storage.mode === 'supabase' || (mediaGateway.enabled && drivePrimaryActive)) {
     app.post('/api/photos/prepare', sameOrigin, requireBooth, rateLimit('upload-prepare', 180, 3600000), express.json({ limit: '2kb' }), async (req, res) => {
       const requestId = normalizeRequestId(req.body?.uploadId);

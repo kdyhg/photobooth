@@ -33,24 +33,29 @@ export function createResultSession(onExpire) {
   const notice = document.querySelector('#result-timeout');
   const readyNote = document.querySelector('#result-ready-note');
   let cycle, fade, warning, timeout, deadline = 0;
+  function syncReadyNote() {
+    if (!readyNote) return;
+    const hasText = Boolean(readyNote.textContent && readyNote.textContent.trim());
+    readyNote.hidden = !hasText || !notice.hidden;
+  }
   function stop() {
     clearInterval(cycle); clearTimeout(fade); clearTimeout(warning); clearTimeout(timeout);
-    deadline = 0; notice.hidden = true; readyNote.hidden = false; title.classList.remove('is-leaving');
+    deadline = 0; notice.hidden = true; syncReadyNote(); title.classList.remove('is-leaving');
     delete document.querySelector('#result-screen').dataset.expiresAt;
   }
   function checkDeadline() {
     if (!deadline) return;
     const remaining = deadline - Date.now();
     if (remaining <= 0) { stop(); onExpire(); }
-    else { notice.hidden = remaining > 10000; readyNote.hidden = !notice.hidden; }
+    else { notice.hidden = remaining > 10000; syncReadyNote(); }
   }
   function schedule() {
     clearTimeout(warning); clearTimeout(timeout);
     document.querySelector('#result-screen').dataset.expiresAt = String(deadline);
     checkDeadline();
     if (!deadline) return;
-    warning = setTimeout(checkDeadline,Math.max(0,deadline-Date.now()-10000));
-    timeout = setTimeout(checkDeadline,Math.max(0,deadline-Date.now()));
+    warning = setTimeout(checkDeadline, Math.max(0, deadline - Date.now() - 10000));
+    timeout = setTimeout(checkDeadline, Math.max(0, deadline - Date.now()));
   }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) checkDeadline(); });
   return {
@@ -68,7 +73,7 @@ export function createResultSession(onExpire) {
     },
     extend(ms = 30000) {
       if (!deadline || !Number.isFinite(ms) || ms <= 0) return;
-      deadline = Math.max(deadline,Date.now())+ms; schedule();
+      deadline = Math.max(deadline, Date.now()) + ms; schedule();
     },
     stop
   };

@@ -1,6 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { header, packet, decodeStatus, completed, placement, planStorageAdd, createKodakPrinter } from '../public/js/kodak-printer.js';
+import {
+  header,
+  packet,
+  decodeStatus,
+  completed,
+  isTransientPostSendFault,
+  PRINT_CANVAS,
+  PRINT_SAFE_INSET,
+  placement,
+  planStorageAdd,
+  createKodakPrinter
+} from '../public/js/kodak-printer.js';
 
 test('captured header and 200 byte chunks', () => {
   assert.deepEqual([...header(1044467)], [15, 239, 243, 0, 0, 0, 1, 0, 0, 0]);
@@ -23,7 +34,7 @@ test('completion needs observed change; fault never completes', () => {
   assert.throws(() => decodeStatus(new Uint8Array(16)));
 });
 
-test('all five layouts fit 1240 x 1864 without crop', () => {
+test('all five layouts preserve aspect ratio inside PD460 overscan safe area', () => {
   for (const [l, w, h] of [
     ['strip', 600, 1800],
     ['grid', 1200, 1800],
@@ -32,12 +43,24 @@ test('all five layouts fit 1240 x 1864 without crop', () => {
     ['postcard', 1800, 1200]
   ]) {
     const p = placement(l, w, h);
-    assert.ok(p.x >= -1e-9 && p.y >= -1e-9);
-    assert.ok(p.x + p.w * p.copies <= 1240 + 1e-9);
-    assert.ok(p.y + p.h <= 1864 + 1e-9);
+    assert.ok(p.x >= PRINT_SAFE_INSET.x - 1e-9 && p.y >= PRINT_SAFE_INSET.y - 1e-9);
+    assert.ok(p.x + p.w * p.copies <= PRINT_CANVAS.width - PRINT_SAFE_INSET.x + 1e-9);
+    assert.ok(p.y + p.h <= PRINT_CANVAS.height - PRINT_SAFE_INSET.y + 1e-9);
     assert.equal(p.copies, l === 'strip' ? 2 : 1);
     assert.equal(p.rotated, l === 'postcard');
+    const expectedRatio = l === 'strip' ? 1 / 3 : 2 / 3;
+    assert.ok(Math.abs(p.w / p.h - expectedRatio) < 1e-9);
   }
+  const strip = placement('strip', 600, 1800);
+  assert.deepEqual({ x: strip.x, y: strip.y, w: strip.w, h: strip.h }, { x: 48, y: 74, w: 572, h: 1716 });
+});
+
+test('isTransientPostSendFault accepts only busy fault 14 in phase 5 or 255', () => {
+  assert.equal(isTransientPostSendFault({ busy: true, phase: 5, fault: 14 }), true);
+  assert.equal(isTransientPostSendFault({ busy: true, phase: 255, fault: 14 }), true);
+  assert.equal(isTransientPostSendFault({ busy: false, phase: 5, fault: 14 }), false);
+  assert.equal(isTransientPostSendFault({ busy: true, phase: 0, fault: 14 }), false);
+  assert.equal(isTransientPostSendFault({ busy: true, phase: 5, fault: 2 }), false);
 });
 
 test('storage auto-evicts oldest done/cancelled blobs at limit while keeping 24h dedup', () => {
@@ -66,10 +89,12 @@ test('storage auto-evicts oldest done/cancelled blobs at limit while keeping 24h
   assert.throws(() => planStorageAdd(activeOnly, { id: 'p3', jpeg: { size: 2000 } }, { now, maxJobs: 2, maxBytes: 10000 }));
 });
 
-function fixture({ failAt = 0, busyCode = 1, seed = [] } = {}) {
+function fixture({ failAt = 0, busyCode = 1, seed = [], postSendStatuses = null, stepMs = 600, transientFaultGraceMs = 10000 } = {}) {
   const data = new Map(seed.map(x => [x.id, { ...x }]));
   const writes = [];
   let auto = false, readCount = 0, connected = false, callback = null, removed = 0, phase = 0;
+  let seqIdx = 0;
+  let clock = 1_700_000_000_000;
   const store = {
     list: async () => [...data.values()].map(x => ({ ...x })),
     add: async j => {
@@ -106,6 +131,18 @@ function fixture({ failAt = 0, busyCode = 1, seed = [] } = {}) {
   const makeStatus = () => {
     const a = new Uint8Array(17);
     a[0] = 6;
+    if (postSendStatuses && phase > 0) {
+      const item = postSendStatuses[Math.min(seqIdx++, postSendStatuses.length - 1)];
+      a[1] = item.op;
+      a[2] = item.phase;
+      a[3] = item.fault;
+      a[10] = item.counter ?? readCount;
+      if (item.op === 0 && item.phase === 7 && item.fault === 0) {
+        a[10] = ++readCount;
+        phase = 0;
+      }
+      return new DataView(a.buffer);
+    }
     if (phase === 1) { a[1] = busyCode; phase = 2; }
     else if (phase === 2) { a[2] = 7; a[10] = ++readCount; phase = 0; }
     else a[10] = readCount;
@@ -118,7 +155,7 @@ function fixture({ failAt = 0, busyCode = 1, seed = [] } = {}) {
     writeValueWithoutResponse: async a => {
       writes.push([...a]);
       if (failAt && writes.length === failAt) throw Error('simulated write failure');
-      if (a.length === 10) phase = 1;
+      if (a.length === 10) { phase = 1; seqIdx = 0; }
     }
   };
   const gatt = {
@@ -148,7 +185,9 @@ function fixture({ failAt = 0, busyCode = 1, seed = [] } = {}) {
     browser,
     prefs: { getItem: () => String(auto), setItem: (_, v) => { auto = v === 'true'; } },
     encode: async b => ({ jpeg: b, thumb: b }),
-    delay: async () => {}
+    now: () => clock,
+    delay: async ms => { clock += ms >= 600 ? stepMs : ms; },
+    transientFaultGraceMs
   });
   const bytes = Uint8Array.from([255, 216, 1, 2, 3, 255, 217]);
   const image = { size: bytes.length, arrayBuffer: async () => bytes.buffer };
@@ -180,6 +219,50 @@ test('OFF skips registration; FIFO, same ID dedup and one transfer at a time', a
     assert.equal(f.writes.length, 4);
     assert.deepEqual([...f.data.keys()], ['one', 'two']);
     assert.equal(f.printer.snapshot().needsAttention, false);
+  } finally {
+    f.printer.dispose();
+  }
+});
+
+test('transient busy fault 14 (phase 5/255) clears within grace window and completes normally', async () => {
+  const f = fixture({
+    postSendStatuses: [
+      { op: 1, phase: 5, fault: 14 },
+      { op: 1, phase: 255, fault: 14 },
+      { op: 1, phase: 255, fault: 0 },
+      { op: 1, phase: 0, fault: 0 },
+      { op: 0, phase: 7, fault: 0 }
+    ]
+  });
+  try {
+    await until(() => f.printer.snapshot().ready);
+    f.printer.setAuto(true);
+    await f.put('transient-14');
+    await f.printer.connect();
+    await until(() => f.data.get('transient-14').state === 'done' && !f.printer.snapshot().working);
+    assert.equal(f.printer.snapshot().paused, false);
+    assert.equal(f.printer.snapshot().needsAttention, false);
+  } finally {
+    f.printer.dispose();
+  }
+});
+
+test('persistent fault 14 beyond grace window halts safely as uncertain without auto-retry', async () => {
+  const f = fixture({
+    postSendStatuses: [{ op: 1, phase: 255, fault: 14 }],
+    stepMs: 2500,
+    transientFaultGraceMs: 6000
+  });
+  try {
+    await until(() => f.printer.snapshot().ready);
+    f.printer.setAuto(true);
+    await f.put('stuck-14');
+    await f.put('next-queued');
+    await f.printer.connect();
+    await until(() => f.data.get('stuck-14').state === 'uncertain' && !f.printer.snapshot().working);
+    assert.equal(f.data.get('next-queued').state, 'pending');
+    assert.equal(f.printer.snapshot().paused, true);
+    assert.equal(f.printer.snapshot().needsAttention, true);
   } finally {
     f.printer.dispose();
   }
@@ -236,6 +319,29 @@ test('manual disconnect detaches listener and preserves disconnect notice', asyn
     assert.equal(f.printer.snapshot().connected, false);
     assert.equal(f.printer.snapshot().notice, '연결 해제됨');
     assert.equal(f.getRemoved(), 1);
+  } finally {
+    f.printer.dispose();
+  }
+});
+
+test('multi-sheet enqueue (sheets=2 for 4 strips) queues two sequential 1-sheet jobs and blocks duplicate team ID', async () => {
+  const f = fixture();
+  try {
+    await until(() => f.printer.snapshot().ready);
+    f.printer.setAuto(true);
+    const bytes = Uint8Array.from([255, 216, 1, 2, 3, 255, 217]);
+    const image = { size: bytes.length, arrayBuffer: async () => bytes.buffer };
+    assert.equal(await f.printer.enqueue({ id: 'team-4cut', blob: image, layout: 'strip', createdAt: Date.now(), sheets: 2 }), true);
+    assert.equal(await f.printer.enqueue({ id: 'team-4cut', blob: image, layout: 'strip', createdAt: Date.now(), sheets: 2 }), false);
+    assert.deepEqual([...f.data.keys()], ['team-4cut', 'team-4cut#2']);
+    assert.equal(f.data.get('team-4cut').sheetTotal, 2);
+    assert.equal(f.data.get('team-4cut#2').sheetIndex, 2);
+    await f.printer.connect();
+    await until(() => [...f.data.values()].every(x => x.state === 'done') && !f.printer.snapshot().working);
+    // Two separate jobs -> 2 headers (each with byte[6] === 1) + 2 payload chunks = 4 writes.
+    assert.equal(f.writes.length, 4);
+    assert.equal(f.writes[0][6], 1);
+    assert.equal(f.writes[2][6], 1);
   } finally {
     f.printer.dispose();
   }

@@ -145,7 +145,7 @@ export function createSlotSwapper({
     }
     pendingSlot = -1;
     onSwap(fromSlot, toSlot);
-    onStatus(`${fromSlot + 1}번 칸과 ${toSlot + 1}번 칸의 순서를 바꿨어요.`);
+    onStatus('');
     updateVisuals();
     return true;
   }
@@ -157,7 +157,7 @@ export function createSlotSwapper({
     if (pendingSlot === -1) {
       pendingSlot = slot;
       updateVisuals();
-      onStatus(`${slot + 1}번 칸 선택됨 · 바꿀 칸을 눌러 주세요.`);
+      onStatus('');
       return;
     }
     if (pendingSlot === slot) {
