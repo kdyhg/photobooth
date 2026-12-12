@@ -1,4 +1,4 @@
--- School Photobooth ("우리의 네컷") — Free-tier Supabase schema & private storage setup
+-- School Photobooth ("해강네컷") — Free-tier Supabase schema & private storage setup
 -- Safe to run multiple times (idempotent) in Supabase Dashboard -> SQL Editor.
 -- All tables enable RLS with NO anon/authenticated access: only the server-side
 -- SUPABASE_SECRET_KEY (or legacy service_role key) can read or write data.

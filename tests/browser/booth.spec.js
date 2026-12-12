@@ -6,7 +6,7 @@ import {test,storageTest,syntheticCamera,pair,openSettings,welcome,design,choose
 test('default six captures map the chosen order to both final photo and movie and release rejected stills',async({page},info)=>{
   test.setTimeout(120000);await syntheticCamera(page);await pair(page);await openSettings(page);
   await page.locator('#setting-capture-mode').selectOption('pick6');await page.getByRole('button',{name:'설정 저장',exact:true}).click();await expect(page.locator('#settings-dialog')).toBeHidden();
-  await design(page,'postcard');await page.locator('#message').fill('여섯 장 중 우리의 네컷');await chooseCamera(page);
+  await design(page,'postcard');await page.locator('#message').fill('여섯 장 중 해강네컷');await chooseCamera(page);
   await page.locator('#guide-grid-toggle').click();await expect(page.locator('#camera-guide-grid')).toBeVisible();
   await page.evaluate(()=>{window.__capturedStills=[];const blob=HTMLCanvasElement.prototype.toBlob;HTMLCanvasElement.prototype.toBlob=function(...args){if(this.width===1000&&!window.__capturedStills.includes(this))window.__capturedStills.push(this);return blob.apply(this,args);};});
   await page.locator('#capture-start').click();await expect(page.locator('#capture-progress')).toHaveText('1 / 6');await expect(page.locator('.shot-dots i')).toHaveCount(6);
